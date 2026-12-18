@@ -428,3 +428,337 @@ fn swarm_batch_forage_parallel_consistency_and_aco_pheromone_decay() {
     let w_repelled = swarm.blackboard().read().unwrap().span_weight(100);
     assert!(w_repelled < w_boosted);
 }
+
+#[test]
+fn agentgit_shared_space_enforces_exclusive_leases_1hop_deltas_and_cleanroom_rustc_gate() {
+    let tmp = std::env::temp_dir().join(format!("lunasense_space_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let space = std::sync::Arc::new(
+        lunasense::AgentGitSpace::open_or_init(&tmp, "main").expect("init space"),
+    );
+
+    // Seed blackboard from SwarmCoordinator (pruning stale epoch < 5 spans)
+    let docs = [
+        (
+            "pub struct SignalFrame { pub id: u16 }",
+            SpanMeta::new(1, 0, 5, VerificationTier::Verified),
+        ),
+        (
+            "pub struct SignalFrame { pub stream_id: u32, pub samples: Vec<i16> }",
+            SpanMeta::new(2, 5, i64::MAX, VerificationTier::Verified),
+        ),
+        (
+            "pub fn sum_signal_energy(frame: &SignalFrame) -> i64;",
+            SpanMeta::new(3, 5, i64::MAX, VerificationTier::Verified),
+        ),
+        (
+            "pub fn format_energy_tag(frame: &SignalFrame) -> String;",
+            SpanMeta::new(4, 5, i64::MAX, VerificationTier::Verified),
+        ),
+    ];
+    let swarm = std::sync::Arc::new(SwarmCoordinator::from_sharded_texts(
+        &docs,
+        2,
+        SwarmConfig::default(),
+    ));
+    space.attach_swarm(std::sync::Arc::clone(&swarm));
+    let seeded = space
+        .seed_from_swarm(
+            &swarm,
+            &[
+                SwarmModuleSpec {
+                    module_id: "types".to_string(),
+                    task_goal: "Types".to_string(),
+                    owned_prefixes: vec!["pub struct SignalFrame".to_string()],
+                    explicit_imports: vec![],
+                },
+                SwarmModuleSpec {
+                    module_id: "dsp".to_string(),
+                    task_goal: "DSP".to_string(),
+                    owned_prefixes: vec!["pub fn sum_signal_energy(".to_string()],
+                    explicit_imports: vec![],
+                },
+                SwarmModuleSpec {
+                    module_id: "report".to_string(),
+                    task_goal: "Report".to_string(),
+                    owned_prefixes: vec!["pub fn format_energy_tag(".to_string()],
+                    explicit_imports: vec!["sum_signal_energy".to_string()],
+                },
+            ],
+            5,
+        )
+        .expect("seed from swarm");
+    assert_eq!(seeded, 3);
+
+    // 3 parallel agents acquire exclusive leases
+    let f_types = space
+        .claim_and_focus(
+            "agent-types",
+            "types",
+            "Implement SignalFrame",
+            vec!["types.rs".to_string()],
+            vec!["SignalFrame".to_string()],
+            vec![],
+        )
+        .expect("claim types");
+    let f_dsp = space
+        .claim_and_focus(
+            "agent-dsp",
+            "dsp",
+            "Implement sum_signal_energy",
+            vec!["dsp.rs".to_string()],
+            vec!["sum_signal_energy".to_string()],
+            vec![],
+        )
+        .expect("claim dsp");
+    let f_rep = space
+        .claim_and_focus(
+            "agent-report",
+            "report",
+            "Implement format_energy_tag",
+            vec!["lib.rs".to_string()],
+            vec!["format_energy_tag".to_string()],
+            vec!["sum_signal_energy".to_string()],
+        )
+        .expect("claim report");
+
+    // Automatic 1-hop receptive field: `agent-report` sees both `types` and `dsp`!
+    assert_eq!(
+        f_rep.neighbor_modules,
+        vec!["dsp".to_string(), "types".to_string()]
+    );
+    assert!(f_rep.rendered_prompt.contains("stream_id: u32"));
+
+    // Duplicate claim on an already-leased file path is rejected in < 1 us!
+    let conflict = space
+        .claim_and_focus(
+            "rogue-agent",
+            "other_mod",
+            "Rogue write",
+            vec!["dsp.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .expect_err("must reject overlapping file lease");
+    assert_eq!(conflict.dimension, "file_path");
+    assert_eq!(conflict.holder_agent_id, "agent-dsp");
+
+    // 1-hop Contract Delta: `agent-dsp` updates `sum_signal_energy` -> ONLY `agent-report` is notified (`agent-types` gets 0 noise!)
+    let notified = space
+        .propose_contract_delta(
+            "agent-dsp",
+            "sum_signal_energy",
+            "pub fn sum_signal_energy(frame: &SignalFrame, scale: i64) -> i64;",
+        )
+        .expect("propose delta");
+    assert_eq!(notified, vec!["agent-report".to_string()]);
+    assert!(space.poll_agent_events("agent-types").is_empty());
+    let rep_events = space.poll_agent_events("agent-report");
+    assert_eq!(rep_events.len(), 1);
+    assert!(rep_events[0].detail.contains("scale: i64"));
+
+    // Out-of-lease file write is blocked fail-closed!
+    let illegal = space.submit_worker_changes(
+        "agent-dsp",
+        f_dsp.fencing_token,
+        &[lunasense::FileArtifact {
+            path: "types.rs".to_string(),
+            content: "// illegal".to_string(),
+        }],
+        "bad write",
+    );
+    assert!(illegal.is_err());
+
+    // Stage all 3 workers concurrently straight into Git object store (`0` working-tree files created!)
+    std::thread::scope(|s| {
+        let sp1 = std::sync::Arc::clone(&space);
+        let sp2 = std::sync::Arc::clone(&space);
+        let sp3 = std::sync::Arc::clone(&space);
+        let t1 = f_types.fencing_token;
+        let t2 = f_dsp.fencing_token;
+        let t3 = f_rep.fencing_token;
+
+        s.spawn(move || {
+            sp1.submit_worker_changes(
+                "agent-types",
+                t1,
+                &[lunasense::FileArtifact {
+                    path: "types.rs".to_string(),
+                    content: "#[derive(Clone, Debug, PartialEq, Eq)]\npub struct SignalFrame { pub stream_id: u32, pub samples: Vec<i16> }\n".to_string(),
+                }],
+                "stage types",
+            )
+            .unwrap();
+        });
+        s.spawn(move || {
+            sp2.submit_worker_changes(
+                "agent-dsp",
+                t2,
+                &[lunasense::FileArtifact {
+                    path: "dsp.rs".to_string(),
+                    content: "use crate::types::SignalFrame;\npub fn sum_signal_energy(frame: &SignalFrame, scale: i64) -> i64 {\n    frame.samples.iter().map(|&x| (x as i64) * scale).sum()\n}\n".to_string(),
+                }],
+                "stage dsp",
+            )
+            .unwrap();
+        });
+        s.spawn(move || {
+            sp3.submit_worker_changes(
+                "agent-report",
+                t3,
+                &[lunasense::FileArtifact {
+                    path: "lib.rs".to_string(),
+                    content: "pub mod types;\npub mod dsp;\nuse types::SignalFrame;\nuse dsp::sum_signal_energy;\npub fn format_energy_tag(frame: &SignalFrame) -> String {\n    format!(\"s={}:e={}\", frame.stream_id, sum_signal_energy(frame, 2))\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn e2e_cross_agent_wave() {\n        let f = SignalFrame { stream_id: 7, samples: vec![3, 4] };\n        assert_eq!(format_energy_tag(&f), \"s=7:e=14\");\n    }\n}\n".to_string(),
+                }],
+                "stage lib",
+            )
+            .unwrap();
+        });
+    });
+
+    // Working tree is STILL completely clean before wave promotion!
+    assert!(!tmp.join("types.rs").exists());
+
+    // First test fail-closed behavior with a deliberate broken submission from `agent-dsp`
+    let before_head = space.head_commit().unwrap();
+    space
+        .submit_worker_changes(
+            "agent-dsp",
+            f_dsp.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "dsp.rs".to_string(),
+                content: "pub fn broken_compile( -> i64 { }\n".to_string(),
+            }],
+            "stage broken dsp",
+        )
+        .unwrap();
+    let failed_wave = space
+        .integrate_wave(
+            Some("rustc --edition 2021 --test lib.rs -o verify_bin && ./verify_bin"),
+            false,
+        )
+        .expect("run fail-closed gate");
+    assert!(!failed_wave.passed);
+    assert_eq!(failed_wave.culprit_agents, vec!["agent-dsp".to_string()]);
+    assert_eq!(space.head_commit().unwrap(), before_head);
+
+    // Fix `agent-dsp` and run clean-room `rustc --test` wave promotion!
+    space
+        .submit_worker_changes(
+            "agent-dsp",
+            f_dsp.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "dsp.rs".to_string(),
+                content: "use crate::types::SignalFrame;\npub fn sum_signal_energy(frame: &SignalFrame, scale: i64) -> i64 {\n    frame.samples.iter().map(|&x| (x as i64) * scale).sum()\n}\n".to_string(),
+            }],
+            "stage fixed dsp",
+        )
+        .unwrap();
+
+    let passed_wave = space
+        .integrate_wave(
+            Some("rustc --edition 2021 --test lib.rs -o verify_bin && ./verify_bin"),
+            true,
+        )
+        .expect("run passing gate");
+    assert!(passed_wave.passed, "diag: {}", passed_wave.diagnostic);
+    assert_ne!(space.head_commit().unwrap(), before_head);
+    assert!(tmp.join("lib.rs").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mcp_jsonrpc_stdio_and_http_space_endpoints_coordinate_multi_agent_wave() {
+    let tmp = std::env::temp_dir().join(format!("lunasense_mcp_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let space = std::sync::Arc::new(
+        lunasense::AgentGitSpace::open_or_init(&tmp, "main").expect("init space"),
+    );
+
+    // Verify `write_agent_mcp_configs` (`agh setup` integration)
+    let cfg_files = lunasense::write_agent_mcp_configs(&tmp, "lunasense").expect("setup configs");
+    assert_eq!(cfg_files.len(), 2);
+    assert!(tmp.join(".mcp.json").is_file());
+    assert!(tmp.join(".gemini/settings.json").is_file());
+
+    let docs = [(
+        "pub fn compute_checksum_v4(data: &[u8], seed: u32) -> u32;",
+        SpanMeta::active_verified(1),
+    )];
+    let engine = LunasenseEngine::from_texts(&docs, GateConfig::default());
+    let mcp = lunasense::McpServer::new(
+        std::sync::Arc::clone(&space),
+        Some(std::sync::Arc::new(std::sync::RwLock::new(engine))),
+    );
+
+    // 1. MCP `initialize` & `tools/list`
+    let init_resp = mcp
+        .handle_jsonrpc_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .expect("init response");
+    assert!(init_resp.contains("lunasense-space-mcp"));
+
+    let list_resp = mcp
+        .handle_jsonrpc_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .expect("tools/list");
+    assert!(list_resp.contains("space_claim"));
+    assert!(list_resp.contains("space_integrate"));
+    assert!(list_resp.contains("lunasense_draft"));
+
+    // 2. MCP `lunasense_draft` + `space_crystallize` + `space_claim` + `space_submit` + `space_integrate`
+    let draft_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lunasense_draft","arguments":{"prefix":"pub fn compute_checksum_v4("}}}"#,
+        )
+        .unwrap();
+    assert!(draft_resp.contains("seed: u32"));
+
+    let _ = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"space_crystallize","arguments":{"module_id":"hash","signature":"pub fn compute_checksum_v4(data: &[u8], seed: u32) -> u32;"}}}"#,
+        )
+        .unwrap();
+
+    let claim_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"space_claim","arguments":{"agent_id":"claude-1","module_id":"hash","file_paths":["src/hash.rs"]}}}"#,
+        )
+        .unwrap();
+    assert!(claim_resp.contains("fencing_token"));
+
+    let submit_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"space_submit","arguments":{"agent_id":"claude-1","fencing_token":1,"files":[{"path":"src/hash.rs","content":"pub fn compute_checksum_v4(data: &[u8], seed: u32) -> u32 { seed + data.len() as u32 }\n"}]}}}"#,
+        )
+        .unwrap();
+    assert!(submit_resp.contains("commit_oid"));
+
+    // 3. Also test HTTP `/space/status` & `/space/integrate` on DaemonServer!
+    let srv_engine = LunasenseEngine::from_texts(&docs, GateConfig::default());
+    let server = lunasense::DaemonServer::bind_with_space(
+        "127.0.0.1:0",
+        srv_engine,
+        tmp.join("repo.lsidx"),
+        std::sync::Arc::clone(&space),
+        false,
+    )
+    .expect("bind daemon with space");
+    let addr = server.local_addr().to_string();
+    let handle = std::thread::spawn(move || {
+        server.run_blocking().unwrap();
+    });
+
+    let (st_code, st_body) =
+        lunasense::send_daemon_request(&addr, "GET", "/space/status", None).unwrap();
+    assert_eq!(st_code, 200);
+    assert!(st_body.contains("claude-1"));
+
+    let (int_code, int_body) =
+        lunasense::send_daemon_request(&addr, "POST", "/space/integrate", Some("{}")).unwrap();
+    assert_eq!(int_code, 200);
+    assert!(int_body.contains("\"passed\":true"));
+
+    let _ = lunasense::send_daemon_request(&addr, "POST", "/shutdown", Some("{}")).unwrap();
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

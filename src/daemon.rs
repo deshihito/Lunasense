@@ -1,8 +1,11 @@
 //! Zero-dependency resident loopback HTTP/JSON daemon (`127.0.0.1:18765`) keeping
-//! [`LunasenseEngine`] hot in RAM (`0` disk I/O per query, `< 10 µs` engine latency).
+//! [`LunasenseEngine`] AND [`AgentGitSpace`] hot in RAM (`0` disk I/O per query, shared
+//! multi-process Stigmergic Space across concurrent coding agents).
 
 use crate::gate::{GateConfig, GateDecision};
+use crate::json::JsonVal;
 use crate::oracle::EpochFilter;
+use crate::space::{AgentGitSpace, FileArtifact};
 use crate::tokenizer::SubwordTokenizer;
 use crate::LunasenseEngine;
 use std::fs;
@@ -16,12 +19,13 @@ use std::time::{Duration, Instant};
 /// Default loopback address for the resident Lunasense daemon.
 pub const DEFAULT_DAEMON_ADDR: &str = "127.0.0.1:18765";
 
-const MAX_HTTP_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_HTTP_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// Shared hot-resident state served by [`DaemonServer`].
 pub struct DaemonState {
     engine: RwLock<LunasenseEngine<SubwordTokenizer>>,
     index_path: RwLock<PathBuf>,
+    space: RwLock<Option<Arc<AgentGitSpace>>>,
     started_at: Instant,
     queries_served: AtomicU64,
     fires_total: AtomicU64,
@@ -34,15 +38,21 @@ impl DaemonState {
         Self {
             engine: RwLock::new(engine),
             index_path: RwLock::new(index_path),
+            space: RwLock::new(None),
             started_at: Instant::now(),
             queries_served: AtomicU64::new(0),
             fires_total: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
+
+    /// Attach a shared [`AgentGitSpace`] so multiple OS processes/agents coordinate over `/space/*`.
+    pub fn attach_space(&self, space: Arc<AgentGitSpace>) {
+        *self.space.write().expect("space write") = Some(space);
+    }
 }
 
-/// Zero-dependency loopback HTTP/1.1 JSON server for resident Push-MTP queries.
+/// Zero-dependency loopback HTTP/1.1 JSON server for resident Push-MTP & Shared Space queries.
 pub struct DaemonServer {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -78,6 +88,19 @@ impl DaemonServer {
         })
     }
 
+    /// Bind a [`DaemonServer`] with an attached [`AgentGitSpace`].
+    pub fn bind_with_space(
+        addr_str: &str,
+        engine: LunasenseEngine<SubwordTokenizer>,
+        index_path: PathBuf,
+        space: Arc<AgentGitSpace>,
+        allow_non_loopback: bool,
+    ) -> Result<Self, String> {
+        let srv = Self::bind(addr_str, engine, index_path, allow_non_loopback)?;
+        srv.state.attach_space(space);
+        Ok(srv)
+    }
+
     /// Actual bound [`SocketAddr`] (useful when binding to ephemeral port `127.0.0.1:0` in tests).
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -95,8 +118,8 @@ impl DaemonServer {
                 break;
             }
             if let Ok(mut stream) = incoming {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_nodelay(true);
                 handle_connection(&mut stream, &self.state);
                 if self.state.shutdown.load(Ordering::Acquire) {
@@ -138,12 +161,18 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
         return;
     };
 
+    if path.starts_with("/space/") {
+        handle_space_route(stream, state, &method, &path, &body);
+        return;
+    }
+
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
             let (tokens, spans) = {
                 let g = state.engine.read().expect("engine read");
                 (g.index().num_tokens(), g.index().num_spans())
             };
+            let has_space = state.space.read().expect("space read").is_some();
             let idx_disp = state
                 .index_path
                 .read()
@@ -151,7 +180,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 .display()
                 .to_string();
             let resp = format!(
-                "{{\"ok\":true,\"version\":\"{}\",\"pid\":{},\"index_path\":\"{}\",\"tokens\":{tokens},\"spans\":{spans},\"queries_served\":{},\"fires_total\":{},\"uptime_sec\":{}}}",
+                "{{\"ok\":true,\"version\":\"{}\",\"pid\":{},\"index_path\":\"{}\",\"tokens\":{tokens},\"spans\":{spans},\"space_attached\":{has_space},\"queries_served\":{},\"fires_total\":{},\"uptime_sec\":{}}}",
                 env!("CARGO_PKG_VERSION"),
                 std::process::id(),
                 escape_json(&idx_disp),
@@ -283,6 +312,195 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
     }
 }
 
+fn handle_space_route(
+    stream: &mut TcpStream,
+    state: &DaemonState,
+    method: &str,
+    path: &str,
+    body: &str,
+) {
+    let space_arc = {
+        let g = state.space.read().expect("space read");
+        g.clone()
+    };
+    let Some(space) = space_arc else {
+        let _ = write_json_response(
+            stream,
+            400,
+            "{\"ok\":false,\"error\":\"no_space_attached\"}",
+        );
+        return;
+    };
+
+    if method == "GET" && path == "/space/status" {
+        let _ = write_json_response(stream, 200, &space.status_json().to_json_string());
+        return;
+    }
+
+    let parsed = if body.trim().is_empty() {
+        JsonVal::Obj(Vec::new())
+    } else {
+        match JsonVal::parse(body) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = format!(
+                    "{{\"ok\":false,\"error\":\"invalid_json: {}\"}}",
+                    escape_json(&e)
+                );
+                let _ = write_json_response(stream, 400, &err);
+                return;
+            }
+        }
+    };
+
+    let res: Result<JsonVal, String> = match (method, path) {
+        ("POST", "/space/crystallize") => (|| {
+            let module_id = parsed.get_str("module_id").ok_or("missing `module_id`")?;
+            let mut count = 0usize;
+            if let Some(sig) = parsed.get_str("signature") {
+                space.crystallize_contract(module_id, sig)?;
+                count += 1;
+            }
+            for sig in parsed.get_str_vec("signatures") {
+                space.crystallize_contract(module_id, &sig)?;
+                count += 1;
+            }
+            if count == 0 {
+                return Err("missing `signature` or `signatures`".to_string());
+            }
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("crystallized".to_string(), JsonVal::Num(count as f64)),
+            ]))
+        })(),
+        ("POST", "/space/claim") => (|| {
+            let agent_id = parsed.get_str("agent_id").ok_or("missing `agent_id`")?;
+            let module_id = parsed.get_str("module_id").ok_or("missing `module_id`")?;
+            let goal = parsed
+                .get_str("task_goal")
+                .unwrap_or("Implement leased module");
+            let focus = space
+                .claim_and_focus(
+                    agent_id,
+                    module_id,
+                    goal,
+                    parsed.get_str_vec("file_paths"),
+                    parsed.get_str_vec("owned_symbols"),
+                    parsed.get_str_vec("imports"),
+                )
+                .map_err(|c| c.to_string())?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                (
+                    "fencing_token".to_string(),
+                    JsonVal::Num(focus.fencing_token as f64),
+                ),
+                ("wave_id".to_string(), JsonVal::Num(focus.wave_id as f64)),
+                ("base_commit".to_string(), JsonVal::Str(focus.base_commit)),
+                (
+                    "rendered_prompt".to_string(),
+                    JsonVal::Str(focus.rendered_prompt),
+                ),
+            ]))
+        })(),
+        ("POST", "/space/propose-delta") => (|| {
+            let agent_id = parsed.get_str("agent_id").ok_or("missing `agent_id`")?;
+            let symbol = parsed.get_str("symbol").ok_or("missing `symbol`")?;
+            let new_sig = parsed
+                .get_str("new_signature")
+                .ok_or("missing `new_signature`")?;
+            let notified = space.propose_contract_delta(agent_id, symbol, new_sig)?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                (
+                    "notified_agents".to_string(),
+                    JsonVal::Arr(notified.into_iter().map(JsonVal::Str).collect()),
+                ),
+            ]))
+        })(),
+        ("POST", "/space/events") => (|| {
+            let agent_id = parsed.get_str("agent_id").ok_or("missing `agent_id`")?;
+            let evs: Vec<JsonVal> = space
+                .poll_agent_events(agent_id)
+                .into_iter()
+                .map(|e| {
+                    JsonVal::Obj(vec![
+                        ("seq".to_string(), JsonVal::Num(e.seq as f64)),
+                        ("kind".to_string(), JsonVal::Str(e.kind)),
+                        ("source".to_string(), JsonVal::Str(e.source)),
+                        ("subject".to_string(), JsonVal::Str(e.subject)),
+                        ("detail".to_string(), JsonVal::Str(e.detail)),
+                    ])
+                })
+                .collect();
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("events".to_string(), JsonVal::Arr(evs)),
+            ]))
+        })(),
+        ("POST", "/space/submit") => (|| {
+            let agent_id = parsed.get_str("agent_id").ok_or("missing `agent_id`")?;
+            let token = parsed
+                .get_u64("fencing_token")
+                .ok_or("missing `fencing_token`")?;
+            let msg = parsed.get_str("message").unwrap_or("");
+            let arr = parsed
+                .get("files")
+                .and_then(JsonVal::as_arr)
+                .ok_or("missing `files`")?;
+            let mut files = Vec::with_capacity(arr.len());
+            for item in arr {
+                files.push(FileArtifact {
+                    path: item.get_str("path").ok_or("missing `path`")?.to_string(),
+                    content: item
+                        .get_str("content")
+                        .ok_or("missing `content`")?
+                        .to_string(),
+                });
+            }
+            let receipt = space.submit_worker_changes(agent_id, token, &files, msg)?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("git_ref".to_string(), JsonVal::Str(receipt.git_ref)),
+                ("commit_oid".to_string(), JsonVal::Str(receipt.commit_oid)),
+            ]))
+        })(),
+        ("POST", "/space/integrate") => (|| {
+            let verify_cmd = parsed.get_str("verify_cmd");
+            let sync_wt = parsed.get_bool("sync_worktree").unwrap_or(false);
+            let rep = space.integrate_wave(verify_cmd, sync_wt)?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(rep.passed)),
+                ("passed".to_string(), JsonVal::Bool(rep.passed)),
+                ("wave_id".to_string(), JsonVal::Num(rep.wave_id as f64)),
+                (
+                    "promoted_commit_oid".to_string(),
+                    match rep.promoted_commit_oid {
+                        Some(oid) => JsonVal::Str(oid),
+                        None => JsonVal::Null,
+                    },
+                ),
+                (
+                    "culprit_agents".to_string(),
+                    JsonVal::Arr(rep.culprit_agents.into_iter().map(JsonVal::Str).collect()),
+                ),
+                ("diagnostic".to_string(), JsonVal::Str(rep.diagnostic)),
+            ]))
+        })(),
+        _ => Err(format!("unknown space route `{method} {path}`")),
+    };
+
+    match res {
+        Ok(val) => {
+            let _ = write_json_response(stream, 200, &val.to_json_string());
+        }
+        Err(e) => {
+            let err = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
+            let _ = write_json_response(stream, 400, &err);
+        }
+    }
+}
+
 /// Load a [`LunasenseEngine`] from a `.lsidx` path on disk.
 pub fn load_engine_from_file(path: &Path) -> Result<LunasenseEngine<SubwordTokenizer>, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -300,10 +518,10 @@ pub fn send_daemon_request(
     let sock_addr: SocketAddr = addr
         .parse()
         .map_err(|e| format!("invalid daemon address `{addr}`: {e}"))?;
-    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800))
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200))
         .map_err(|e| format!("connect {sock_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_nodelay(true);
 
     let body = json_body.unwrap_or("");
@@ -411,107 +629,24 @@ fn write_json_response(
     stream.flush()
 }
 
-/// Minimal zero-dependency JSON field extractor for `"key": "string"` (handles `\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX`).
+/// Minimal zero-dependency JSON field extractor for `"key": "string"`.
 pub fn json_extract_string(json: &str, key: &str) -> Option<String> {
-    let val_slice = locate_json_value(json, key)?;
-    let (parsed, _) = parse_json_string_literal(val_slice)?;
-    Some(parsed)
+    JsonVal::parse(json)
+        .ok()
+        .and_then(|v| v.get_str(key).map(ToOwned::to_owned))
 }
 
 /// Minimal zero-dependency JSON field extractor for `"key": 123` (signed `i64`).
 pub fn json_extract_i64(json: &str, key: &str) -> Option<i64> {
-    let val_slice = locate_json_value(json, key)?.trim_start();
-    let end = val_slice
-        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-        .unwrap_or(val_slice.len());
-    if end == 0 {
-        return None;
-    }
-    val_slice[..end].parse::<i64>().ok()
+    JsonVal::parse(json).ok().and_then(|v| v.get_i64(key))
 }
 
 /// Minimal zero-dependency JSON field extractor for `"key": ["a", "b"]`.
 pub fn json_extract_string_array(json: &str, key: &str) -> Option<Vec<String>> {
-    let mut s = locate_json_value(json, key)?.trim_start();
-    if !s.starts_with('[') {
-        return None;
-    }
-    s = &s[1..];
-    let mut items = Vec::new();
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix(']') {
-            let _ = rest;
-            return Some(items);
-        }
-        let (elem, consumed) = parse_json_string_literal(s)?;
-        items.push(elem);
-        s = s[consumed..].trim_start();
-        if let Some(after_comma) = s.strip_prefix(',') {
-            s = after_comma;
-        } else if s.starts_with(']') {
-            return Some(items);
-        } else {
-            return None;
-        }
-    }
-}
-
-fn locate_json_value<'a>(json: &'a str, target_key: &str) -> Option<&'a str> {
-    let bytes = json.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let (lit, consumed) = parse_json_string_literal(&json[i..])?;
-            let after_key = json[i + consumed..].trim_start();
-            if let Some(after_colon) = after_key.strip_prefix(':') {
-                if lit == target_key {
-                    return Some(after_colon.trim_start());
-                }
-            }
-            i += consumed;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn parse_json_string_literal(s: &str) -> Option<(String, usize)> {
-    let s_trimmed = s.trim_start();
-    let leading_ws = s.len() - s_trimmed.len();
-    if !s_trimmed.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = s_trimmed[1..].char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, leading_ws + 1 + idx + 1)),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    'u' => {
-                        let mut hex = String::with_capacity(4);
-                        for _ in 0..4 {
-                            hex.push(chars.next()?.1);
-                        }
-                        let code = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
-                    }
-                    other => out.push(other),
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    None
+    let parsed = JsonVal::parse(json).ok()?;
+    parsed.get(key)?.as_arr().map(|arr| {
+        arr.iter()
+            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+            .collect()
+    })
 }

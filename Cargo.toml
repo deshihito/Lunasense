@@ -1,12 +1,12 @@
 [package]
 name = "lunasense"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Zero-dependency client-side Epistemic Push-MTP & Stigmergic Swarm engine for shortcutting cloud LLM thinking tokens"
+description = "Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm, and AgentGit Native Shared Space engine"
 license = "MIT"
 repository = "https://github.com/deshihito/Lunasense"
-keywords = ["llm", "speculative-decoding", "swarm-intelligence", "mtp", "prompt-caching"]
-categories = ["command-line-utilities", "algorithms", "concurrency"]
+keywords = ["llm", "speculative-decoding", "swarm-intelligence", "mcp", "multi-agent"]
+categories = ["command-line-utilities", "algorithms", "concurrency", "development-tools"]
 
 [dependencies]

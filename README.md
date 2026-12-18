@@ -1,23 +1,36 @@
 # Lunasense
 
-**Zero-dependency client-side Epistemic Push-MTP & Stigmergic Swarm engine for shortcutting black-box cloud LLM `Thinking` tokens and breaking the single-agent serial emission wall (`100×–329×` CPU crystallization, zero-wait Wave-0 multi-agent compilation).**
+**Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm, and Integrated AgentGit Native Shared Space (`AgentGithub` unified) engine (`v0.4.0`, `#![forbid(unsafe_code)]`).**
 
-Lunasense sits in front of commercial cloud LLM APIs (OpenAI, Anthropic Claude, Google Gemini) or local/cloud inference servers. Built in `0`-dependency Pure Rust (`edition = "2021"`, `rust-version = "1.80"`), Lunasense combines:
+Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Claude Code, Gemini CLI, OpenAI Codex CLI, Cursor). Built in `0`-dependency Pure Rust (`edition = "2021"`, `rust-version = "1.80"`), Lunasense unifies three deterministic acceleration layers in a single binary:
 
-1. **Packed `u24` Reversed-Context Suffix Index (`~8.13 B/token`) + 1-Token BPE Subword Boundary Healing** (`21.9% → 92.1%` arbitrary-cursor hit rate = **`4.21×`**).
-2. **Pluggable `ValidityOracle`** (`[valid_from, invalid_at)` bi-temporal supersession + `VerificationTier` Biba quarantine hard-masking).
-3. **Zero-Allocation `G4` Safety Gate** (Dirichlet/Bayesian Lower-Confidence-Bound `p_LCB >= 0.80` + `< 30 ns` EN/JA Override-Intent Guard + Balanced-Bracket Syntactic Closure + Prefix-Cache-Safe tail framing).
-4. **Stigmergic Epistemic Swarm Engine (`v0.3.0`, `src/swarm.rs`)**:
-   - **Dorigo Ant-Colony Optimization (ACO) Pheromone Trails (`PheromoneEntry`)**: Authority-seeded trails (`Verified L2 => tau = 4.0`, `Corroborated L1 => tau = 1.0`, `Quarantined L0 => 0.0`), evaporation `(1 - rho) * tau + delta`, and repellent anti-pheromone `w(s) = tau * exp(-eta)` on compile/gate conflict feedback.
-   - **Honeybee Distributed Quorum Consensus**: Shards the corpus across independent sub-indices, restricts quorum voting strictly to the global longest-suffix equivalence class (`max matched_suffix_len` across shards), and crystallizes contracts once pheromone-weighted Dirichlet posterior reaches `P_quorum >= 0.80`.
-   - **Grassé Stigmergic Blackboard with FNV-1a Open-Addressed Fast Crystal Table**: `< 100 ns` $O(1)$ lock-free-style crystal reads (`CompactForageHit`) independent of corpus size $N$.
-   - **1-Hop Receptive-Field DAG Swarm Planner (`plan_parallel_swarm`)**: Extracts crystallized symbol contracts, resolves 1-hop cross-module neighbor signatures, prunes 100% of superseded/quarantined history chunks, and launches all $M$ module workers simultaneously at **Wave 0 (`t = 0`, zero upstream wait, zero inter-agent chatter)**.
+1. **Epistemic Push-MTP Engine (`src/oracle.rs`, `src/suffix.rs`, `src/gate.rs`)**:
+   - Packed `u24` Reversed-Context Suffix Index (`~8.13 B/token`) + **1-Token BPE Subword Boundary Healing** (`21.9% → 92.1%` arbitrary-cursor hit rate = **`4.21×`**).
+   - Pluggable **`ValidityOracle`** (`[valid_from, invalid_at)` bi-temporal supersession + `VerificationTier` Biba quarantine hard-masking).
+   - Zero-allocation **`G4` Safety Gate** (Dirichlet LCB `p_LCB >= 0.80` + `< 30 ns` EN/JA Override-Intent Guard + Balanced-Bracket Syntactic Closure + Prefix-Cache-Safe tail framing).
+2. **Stigmergic Epistemic Swarm Engine (`src/swarm.rs`)**:
+   - **Dorigo Ant-Colony Optimization (ACO) Pheromone Trails**: Authority-seeded trails (`Verified L2 = 4.0`, `Corroborated L1 = 1.0`, `Quarantined L0 = 0.0`), evaporation, and repellent anti-pheromone `w(s) = tau * exp(-eta)` on compile/gate conflict feedback.
+   - **Honeybee Distributed Quorum Consensus**: Global longest-suffix equivalence-class voting across shards (`P_quorum >= 0.80`).
+   - **Grassé Stigmergic Blackboard**: FNV-1a open-addressed $O(1)$ crystal table (`~93.2 ns/query`, **`10.73M queries/sec`**, **`329.34×`** speedup at `2.02M` tokens).
+3. **Integrated AgentGit Native Shared Space & MCP Server (`v0.4.0`, `src/space.rs`, `src/mcp.rs`, `src/daemon.rs`)**:
+   - **Multi-Granularity Exclusive Leases (`< 1 µs` in RAM)**: Prevents overlapping edits across `module_id`, `file_paths`, and `owned_symbols` before a single LLM token is generated (`0%` text merge conflicts).
+   - **1-Hop Receptive-Field Focus & Targeted Delta Events**: Delivers only owned contracts + 1-hop neighbor contracts (`~86.4%` prompt context reduction per agent) and routes mid-flight `propose_contract_delta` notifications strictly to 1-hop dependent workers.
+   - **Zero-Worktree Git Object Staging + Single-Pass Wave Synthesis**: Writes parallel agent artifacts directly to Git's content-addressable object store (`git hash-object -w`, `refs/lunasense/space/*` & `refs/agh/swarm/state` mirror), synthesizes all $N$ workers in memory via `git update-index --index-info` + `git merge-tree --write-tree` (**`9.43×–42.50×` faster** than `git worktree` + sequential PR merges), runs fail-closed clean-room verification, and pinpoints culprit agents on compile failure with automatic ACO anti-pheromone deposition.
+   - **Native MCP JSON-RPC 2.0 Server (`lunasense mcp serve`) & HTTP `/space/*` Daemon**: Connects multiple Claude Code, Gemini CLI, Cursor, and Codex sessions simultaneously (`lunasense space setup` writes `.mcp.json` and `.gemini/settings.json`).
 
 ## Empirical Benchmark Summary
 
-### 1. Stigmergic Swarm CPU Scaling (`lunasense swarm-bench`, 100,000 Queries · 8 Shards · 2 vCPUs)
+### 1. Multi-Agent Git Coordination: `AgentGitSpace` vs. `git worktree` + Sequential Merge (`lunasense space-bench`, 300-File Repo)
 
-Monolithic suffix lookup scales as $O(Q \log N)$, whereas Stigmergic Swarm Scout crystallizes unique symbols once in parallel and Foragers read the FNV-1a open-addressed `StigmergicBlackboard` in $O(1)$ (`~93–109 ns/query`), achieving **`105.99×` at `253K` tokens, `169.75×` at `1.01M` tokens, and `329.34×` (`10.73M queries/sec`) at `2.02M` tokens** even on a 2-vCPU VM (`100,000 / 100,000` fires bit-identical):
+| Concurrent Agents ($N$) | `git worktree` + Sequential Merge | Integrated `AgentGitSpace` (Wave-0 + In-Memory Synthesis) | Coordination Speedup | Worktree Duplicate Files Created |
+| :--- | :--- | :--- | :--- | :--- |
+| **`4` agents** | `151.49 ms` | **`16.06 ms`** | **`9.43×`** | `1,200` → **`0`** |
+| **`8` agents** | `331.20 ms` | **`18.82 ms`** | **`17.60×`** | `2,400` → **`0`** |
+| **`16` agents** | `636.45 ms` | **`28.33 ms`** | **`22.46×`** | `4,800` → **`0`** |
+| **`32` agents** | `1,317.98 ms` | **`38.83 ms`** | **`33.94×`** | `9,600` → **`0`** |
+| **`64` agents** | `2,805.98 ms` | **`66.03 ms`** (`1.03 ms/agent`) | **`42.50×`** | `19,200` → **`0`** |
+
+### 2. Stigmergic Swarm CPU Scaling (`lunasense swarm-bench`, 100,000 Queries · 8 Shards · 2 vCPUs)
 
 | Corpus Tokens (`Spans`) | Index Build (`Mono → Swarm`) | Monolithic `100K` Queries | Swarm Cold (Scout + Forager) | Swarm Hot Crystallized | Cold Speedup | Hot Crystallized Speedup |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -27,52 +40,28 @@ Monolithic suffix lookup scales as $O(Q \log N)$, whereas Stigmergic Swarm Scout
 | **`1,011,444` (`28,572`)** | `541.60 ms → 188.94 ms` (`2.87×`) | `1,750.64 ms` | `25.87 ms` | **`10.31 ms`** | **`67.67×`** | **`169.75×`** |
 | **`2,022,867` (`57,143`)** | `1,142.76 ms → 422.07 ms` (`2.71×`) | `3,068.69 ms` | `35.25 ms` | **`9.32 ms`** (`93.2 ns/q`) | **`87.06×`** | **`329.34×`** |
 
-### 2. Live Cloud Multi-Agent Wave-0 Verification (`pulse_mesh` 8-Module Coupled Crate)
+### 3. Live Cloud Reasoning LLM Benchmarks (32 Independent Cloud Sessions)
 
-Tested across **10 independent live Cloud Reasoning LLM sessions** on an 8-module coupled Rust system (`types`, `codec`, `fec`, `crypto`, `jitter`, `router`, `meter`, `telemetry`) containing **52 mixed RAG chunks** across 8 Git commits (`35` superseded/reverted/quarantined conflicts + `17` active `HEAD` contracts):
-
-- **CPU Crystallization & 1-Hop DAG Planning**: `17 / 17` active contracts crystallized (`35 / 35` stale/untrusted chunks suppressed) in **`1.28 ms`** (`1,281.7 µs`).
-- **Per-Agent Context Compression**: Monolithic prompt `13,274 B` (`15,247 B` with Single-Agent Push-MTP) compressed to **`1,097 – 2,658 B` (mean `1,801 B` = `7.37×–8.46×` smaller context, `86.4%–88.2%` prompt byte reduction per Swarm worker)**.
-- **Breaking Amdahl's Serial Emission Wall**:
-  - Single-Agent Push-MTP shortcuts epistemic conflict deliberation (**`194.0 s → 13.0 s` = `14.92×`** per 3-fn high-conflict unit), but on an 8-module crate a single LLM is still bottlenecked by serial 8-module token generation (`39.0 s`).
-  - **8-Worker Wave-0 Stigmergic Swarm** launches all 8 modules in parallel at `t = 0` (`12.0 s` fastest worker, `18.88 s` mean worker latency, `25.0 s` straggler max; `151.0` agent-seconds of generation completed in a single wave) and passes **`rustc --edition 2021 --test` (`1/1` full 8-module cross-contract integration test) on the first compile with `0` edits**.
-  - Combining verified high-conflict `Thinking` elimination (`~14.9×` per module) with Wave-0 parallel decoupling scales end-to-end multi-subsystem throughput past **`100×` at $M \ge 10$ coupled modules** (`~81×` mean at $M = 8$, `~109×` at $M = 12$).
-
-### 3. Single-Agent Cloud Reasoning Model A/B (22 Independent Cloud Sessions)
-
-| Context Ambiguity Regime | Domains Tested | Baseline Latency (`Thinking`) | Lunasense Push-MTP (`Thinking`) | Measured Speedup | Accuracy (A → B) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **High-Conflict Multi-Version Fragments** | Rust SDK | `194.0 s` (`22` blocks) | **`13.0 s` (`1` block)** | **`14.92×`** | `100%` → **`100%`** |
-| **Moderate Multi-Log History Compliance** | Rust SDK | `21.0 s` (`2` blocks) | **`15.0 s` (`1` block)** | **`1.40×`** (`1.36–1.44×`) | `100%` → **`100%`** |
-| **Intentional Breaking Redesign (Adversarial)** | Rust v2 In-Place + SQL v3 DDL | `18.5 s` (`1` block) | **`18.5 s` (`1–2` blocks)** | **`1.00×`** (zero drag) | `100%` → **`100%` (`0` leaks)** |
-| **Low-Ambiguity Explicit Prompts** | SQL, TypeScript, Python | `12.0 s` (`1` block) | `13.7 s` (`1` block) | **`~1.0×`** (within noise) | `100%` → **`100%`** |
-| **Pure Algorithm A/A Noise Floor** | Dijkstra w/ K-Coupons | `25.0 s` (`2` blocks) | `24.0 s` (`2` blocks, passthrough) | **`1.04×`** (`±1.0 s` floor) | `100%` → **`100%`** |
-
-## Architecture Overview
-
-1. **`ValidityOracle` (`src/oracle.rs`)**: Maps Git `HEAD` worktrees, LSP typecheckers (`cargo check`, `tsc`, `pyright`), live DB `information_schema`, or OpenAPI registries to `VerificationTier::Verified`, isolating untrusted chat guesses or failed runs in `VerificationTier::Quarantined`.
-2. **Packed `u24` Reversed-Context Suffix Index + BPE Healer (`src/suffix.rs`)**: Zero-dependency `3 B/token` arena with 64-entry block metadata summaries and IEEE CRC-32 `.lsidx` serialization.
-3. **`G4` Safety Gate (`src/gate.rs`)**: Dirichlet Lower-Confidence-Bound (`p_LCB >= 0.80`), `< 30 ns` zero-allocation Override-Intent Guard, Balanced-Bracket Syntactic Closure, and Prefix-Cache-Safe tail framing.
-4. **Loopback HTTP/JSON Daemon (`src/daemon.rs`)**: Serves `.lsidx` hot in RAM on `127.0.0.1:18765` (`GET /health`, `POST /draft`, `POST /augment`, `POST /invalidate`, `POST /reload`, `POST /shutdown`).
-5. **Stigmergic Epistemic Swarm (`src/swarm.rs`)**: `SwarmCoordinator`, `StigmergicBlackboard` (FNV-1a open-addressed $O(1)$ crystal cache), ACO `PheromoneEntry`, Honeybee Quorum Consensus, and 1-Hop Receptive-Field `plan_parallel_swarm`.
+- **Single-Module High-Conflict Deliberation**: **`194.0 s → 13.0 s` (`14.92×` speedup, `22 → 1` Thinking blocks, `100%` accuracy)**; **`1.00×` (`0` leaks)** on intentional breaking redesigns.
+- **8-Module Coupled Crate Wave-0 Parallel Swarm (`pulse_mesh`, `52` mixed RAG chunks)**: `17/17` active contracts crystallized & `35/35` stale/quarantined chunks pruned in **`1.28 ms`**; per-worker context reduced **`86.4%`** (`13,274 B → mean 1,801 B`); all 8 parallel cloud agents completed in one wave (`12.0–25.0 s`, mean **`18.88 s`**) and passed **`rustc --edition 2021 --test` (`1/1`) on first compile with `0` edits** (scaling past **`100×`** at $M \ge 10$ coupled modules).
 
 ## Quick Start
 
 ```bash
-# Verify zero external dependencies & run full E2E + Swarm test suite
+# Verify zero external dependencies & run all 12 E2E integration suites
 cargo tree --prefix none
 cargo test --all-targets
 
-# Run multi-shard Stigmergic Swarm CPU benchmark (100K queries)
-cargo run --release -- swarm-bench --tokens 2000000 --queries 100000 --shards 8 --threads 2
+# Initialize AgentGit Shared Space & generate .mcp.json + .gemini/settings.json
+lunasense space setup --repo .
 
-# Index source files into repo.lsidx
-cargo run --release -- index ./src -o repo.lsidx
+# Start unified MCP server (stdio) or loopback HTTP daemon with attached Shared Space
+lunasense mcp serve --repo .
+lunasense serve --index repo.lsidx --repo . --addr 127.0.0.1:18765
 
-# Start loopback HTTP server (127.0.0.1:18765) & query hot in RAM
-cargo run --release -- serve --index repo.lsidx --addr 127.0.0.1:18765
-cargo run --release -- query --prefix "pub fn plan_parallel_swarm"
-cargo run --release -- augment --prompt "Call the swarm DAG planner" --prefix "pub fn plan_parallel_swarm"
+# Reproduce benchmarks
+cargo run --release -- swarm-bench --tokens 2000000 --queries 100000 --shards 8 --threads 8
+cargo run --release -- space-bench --agents 32
 ```
 
 ## License

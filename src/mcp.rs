@@ -1,0 +1,635 @@
+//! **Zero-Dependency Model Context Protocol (MCP) Server (`v0.4.0`)** — Fuses `AgentGithub`'s
+//! `agh-mcp` & `agh setup` directly with `Lunasense`'s Push-MTP engine and [`AgentGitSpace`].
+//!
+//! Supports both newline-delimited JSON-RPC 2.0 (MCP `2024-11-05` / `2025-03-26` stdio standard)
+//! and `Content-Length` framed JSON-RPC automatically, enabling Claude Code, Gemini CLI, Cursor,
+//! and OpenAI Codex CLI agents to coordinate simultaneously on one shared Stigmergic Space.
+
+use crate::gate::GateDecision;
+use crate::json::JsonVal;
+use crate::oracle::EpochFilter;
+use crate::space::{AgentGitSpace, FileArtifact};
+use crate::tokenizer::SubwordTokenizer;
+use crate::LunasenseEngine;
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+/// Unified MCP server exposing both `< 5 µs` Epistemic Push-MTP (`lunasense_draft`) and
+/// multi-agent Stigmergic Shared Space coordination (`space_*` tools).
+pub struct McpServer {
+    space: Arc<AgentGitSpace>,
+    engine: Option<Arc<RwLock<LunasenseEngine<SubwordTokenizer>>>>,
+}
+
+impl McpServer {
+    /// Construct an [`McpServer`] bound to an [`AgentGitSpace`] and optional [`LunasenseEngine`].
+    pub const fn new(
+        space: Arc<AgentGitSpace>,
+        engine: Option<Arc<RwLock<LunasenseEngine<SubwordTokenizer>>>>,
+    ) -> Self {
+        Self { space, engine }
+    }
+
+    /// Borrow the underlying [`AgentGitSpace`].
+    pub fn space(&self) -> &Arc<AgentGitSpace> {
+        &self.space
+    }
+
+    /// Run the blocking MCP stdio transport loop over `reader` and `writer`.
+    pub fn run_stdio<R: BufRead, W: Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), String> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("MCP stdin read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if trimmed
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+            {
+                let len_str = trimmed[15..].trim();
+                let content_len: usize = len_str
+                    .parse()
+                    .map_err(|_| format!("invalid Content-Length `{len_str}`"))?;
+                loop {
+                    line.clear();
+                    let hn = reader
+                        .read_line(&mut line)
+                        .map_err(|e| format!("MCP header read error: {e}"))?;
+                    if hn == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut payload_buf = vec![0u8; content_len];
+                reader
+                    .read_exact(&mut payload_buf)
+                    .map_err(|e| format!("MCP body read error: {e}"))?;
+                let body = String::from_utf8(payload_buf)
+                    .map_err(|_| "invalid UTF-8 in MCP payload".to_string())?;
+                if let Some(resp) = self.handle_jsonrpc_str(&body) {
+                    write!(writer, "Content-Length: {}\r\n\r\n{}", resp.len(), resp)
+                        .map_err(|e| format!("MCP stdout write error: {e}"))?;
+                    writer
+                        .flush()
+                        .map_err(|e| format!("MCP stdout flush error: {e}"))?;
+                }
+            } else if let Some(resp) = self.handle_jsonrpc_str(trimmed) {
+                writeln!(writer, "{resp}").map_err(|e| format!("MCP stdout write error: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("MCP stdout flush error: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Process a single JSON-RPC 2.0 request string. Returns `None` for notifications (`id` omitted).
+    pub fn handle_jsonrpc_str(&self, raw_json: &str) -> Option<String> {
+        let parsed = match JsonVal::parse(raw_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(jsonrpc_error(
+                    JsonVal::Null,
+                    -32700,
+                    &format!("parse error: {e}"),
+                ));
+            }
+        };
+
+        let id_opt = parsed.get("id").cloned();
+        let method = parsed.get_str("method").unwrap_or_default();
+
+        // Notifications (no `id`) receive no response frame per JSON-RPC 2.0.
+        let id = id_opt?;
+
+        let params = parsed
+            .get("params")
+            .cloned()
+            .unwrap_or(JsonVal::Obj(Vec::new()));
+
+        match method {
+            "initialize" => {
+                let result = JsonVal::Obj(vec![
+                    (
+                        "protocolVersion".to_string(),
+                        JsonVal::Str("2024-11-05".to_string()),
+                    ),
+                    (
+                        "capabilities".to_string(),
+                        JsonVal::Obj(vec![("tools".to_string(), JsonVal::Obj(Vec::new()))]),
+                    ),
+                    (
+                        "serverInfo".to_string(),
+                        JsonVal::Obj(vec![
+                            (
+                                "name".to_string(),
+                                JsonVal::Str("lunasense-space-mcp".to_string()),
+                            ),
+                            (
+                                "version".to_string(),
+                                JsonVal::Str(env!("CARGO_PKG_VERSION").to_string()),
+                            ),
+                        ]),
+                    ),
+                ]);
+                Some(jsonrpc_ok(id, result))
+            }
+            "ping" => Some(jsonrpc_ok(id, JsonVal::Obj(Vec::new()))),
+            "tools/list" => Some(jsonrpc_ok(id, build_tools_list())),
+            "tools/call" => {
+                let Some(tool_name) = params.get_str("name") else {
+                    return Some(jsonrpc_error(id, -32602, "missing `params.name`"));
+                };
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(JsonVal::Obj(Vec::new()));
+                match self.dispatch_tool_call(tool_name, &args) {
+                    Ok(payload) => Some(jsonrpc_ok(id, wrap_mcp_tool_content(payload, false))),
+                    Err(err_msg) => Some(jsonrpc_ok(
+                        id,
+                        wrap_mcp_tool_content(
+                            JsonVal::Obj(vec![
+                                ("ok".to_string(), JsonVal::Bool(false)),
+                                ("error".to_string(), JsonVal::Str(err_msg)),
+                            ]),
+                            true,
+                        ),
+                    )),
+                }
+            }
+            other => Some(jsonrpc_error(
+                id,
+                -32601,
+                &format!("method not found: `{other}`"),
+            )),
+        }
+    }
+
+    fn dispatch_tool_call(&self, name: &str, args: &JsonVal) -> Result<JsonVal, String> {
+        match name {
+            "space_status" => Ok(self.space.status_json()),
+            "space_intent_create" => {
+                let title = args.get_str("title").ok_or("missing `title`")?;
+                let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
+                let target_paths = args.get_str_vec("target_paths");
+                let owned_symbols = args.get_str_vec("owned_symbols");
+                let it = self
+                    .space
+                    .create_intent(title, module_id, target_paths, owned_symbols)?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("intent_id".to_string(), JsonVal::Num(it.intent_id as f64)),
+                    ("module_id".to_string(), JsonVal::Str(it.module_id)),
+                    (
+                        "status".to_string(),
+                        JsonVal::Str(it.status.as_str().to_string()),
+                    ),
+                ]))
+            }
+            "space_crystallize" => {
+                let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
+                let mut crystallized = Vec::new();
+                if let Some(sig) = args.get_str("signature") {
+                    let c = self.space.crystallize_contract(module_id, sig)?;
+                    crystallized.push(JsonVal::Obj(vec![
+                        ("symbol".to_string(), JsonVal::Str(c.symbol)),
+                        ("signature".to_string(), JsonVal::Str(c.signature)),
+                    ]));
+                }
+                for sig in args.get_str_vec("signatures") {
+                    let c = self.space.crystallize_contract(module_id, &sig)?;
+                    crystallized.push(JsonVal::Obj(vec![
+                        ("symbol".to_string(), JsonVal::Str(c.symbol)),
+                        ("signature".to_string(), JsonVal::Str(c.signature)),
+                    ]));
+                }
+                if crystallized.is_empty() {
+                    return Err("provide `signature` or `signatures`".to_string());
+                }
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("module_id".to_string(), JsonVal::Str(module_id.to_string())),
+                    ("count".to_string(), JsonVal::Num(crystallized.len() as f64)),
+                    ("contracts".to_string(), JsonVal::Arr(crystallized)),
+                ]))
+            }
+            "space_claim" => {
+                let agent_id = args.get_str("agent_id").ok_or("missing `agent_id`")?;
+                let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
+                let task_goal = args
+                    .get_str("task_goal")
+                    .unwrap_or("Implement leased module");
+                let file_paths = args.get_str_vec("file_paths");
+                let owned_symbols = args.get_str_vec("owned_symbols");
+                let imports = args.get_str_vec("imports");
+
+                let focus = self
+                    .space
+                    .claim_and_focus(
+                        agent_id,
+                        module_id,
+                        task_goal,
+                        file_paths,
+                        owned_symbols,
+                        imports,
+                    )
+                    .map_err(|c| c.to_string())?;
+
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    (
+                        "fencing_token".to_string(),
+                        JsonVal::Num(focus.fencing_token as f64),
+                    ),
+                    ("wave_id".to_string(), JsonVal::Num(focus.wave_id as f64)),
+                    ("base_commit".to_string(), JsonVal::Str(focus.base_commit)),
+                    ("module_id".to_string(), JsonVal::Str(focus.module_id)),
+                    (
+                        "neighbor_modules".to_string(),
+                        JsonVal::Arr(
+                            focus
+                                .neighbor_modules
+                                .into_iter()
+                                .map(JsonVal::Str)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "owned_contracts".to_string(),
+                        JsonVal::Arr(
+                            focus
+                                .owned_contracts
+                                .into_iter()
+                                .map(|c| JsonVal::Str(c.signature))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "neighbor_contracts".to_string(),
+                        JsonVal::Arr(
+                            focus
+                                .neighbor_contracts
+                                .into_iter()
+                                .map(|c| {
+                                    JsonVal::Obj(vec![
+                                        ("module_id".to_string(), JsonVal::Str(c.module_id)),
+                                        ("symbol".to_string(), JsonVal::Str(c.symbol)),
+                                        ("signature".to_string(), JsonVal::Str(c.signature)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "rendered_prompt".to_string(),
+                        JsonVal::Str(focus.rendered_prompt),
+                    ),
+                ]))
+            }
+            "space_propose_delta" => {
+                let agent_id = args.get_str("agent_id").ok_or("missing `agent_id`")?;
+                let symbol = args.get_str("symbol").ok_or("missing `symbol`")?;
+                let new_sig = args
+                    .get_str("new_signature")
+                    .ok_or("missing `new_signature`")?;
+                let notified = self
+                    .space
+                    .propose_contract_delta(agent_id, symbol, new_sig)?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("symbol".to_string(), JsonVal::Str(symbol.to_string())),
+                    (
+                        "notified_agents".to_string(),
+                        JsonVal::Arr(notified.into_iter().map(JsonVal::Str).collect()),
+                    ),
+                ]))
+            }
+            "space_poll_events" => {
+                let agent_id = args.get_str("agent_id").ok_or("missing `agent_id`")?;
+                let events = self.space.poll_agent_events(agent_id);
+                let arr: Vec<JsonVal> = events
+                    .into_iter()
+                    .map(|ev| {
+                        JsonVal::Obj(vec![
+                            ("seq".to_string(), JsonVal::Num(ev.seq as f64)),
+                            ("kind".to_string(), JsonVal::Str(ev.kind)),
+                            ("source".to_string(), JsonVal::Str(ev.source)),
+                            ("subject".to_string(), JsonVal::Str(ev.subject)),
+                            ("detail".to_string(), JsonVal::Str(ev.detail)),
+                        ])
+                    })
+                    .collect();
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("events".to_string(), JsonVal::Arr(arr)),
+                ]))
+            }
+            "space_submit" => {
+                let agent_id = args.get_str("agent_id").ok_or("missing `agent_id`")?;
+                let fencing_token = args
+                    .get_u64("fencing_token")
+                    .ok_or("missing `fencing_token`")?;
+                let message = args.get_str("message").unwrap_or("");
+                let files_val = args
+                    .get("files")
+                    .and_then(JsonVal::as_arr)
+                    .ok_or("missing `files` array")?;
+                let mut artifacts = Vec::with_capacity(files_val.len());
+                for item in files_val {
+                    let path = item
+                        .get_str("path")
+                        .ok_or("each file entry requires `path`")?
+                        .to_string();
+                    let content = item
+                        .get_str("content")
+                        .ok_or("each file entry requires `content`")?
+                        .to_string();
+                    artifacts.push(FileArtifact { path, content });
+                }
+                let receipt = self.space.submit_worker_changes(
+                    agent_id,
+                    fencing_token,
+                    &artifacts,
+                    message,
+                )?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("agent_id".to_string(), JsonVal::Str(receipt.agent_id)),
+                    ("git_ref".to_string(), JsonVal::Str(receipt.git_ref)),
+                    ("tree_oid".to_string(), JsonVal::Str(receipt.tree_oid)),
+                    ("commit_oid".to_string(), JsonVal::Str(receipt.commit_oid)),
+                    (
+                        "files_staged".to_string(),
+                        JsonVal::Num(receipt.files_staged as f64),
+                    ),
+                ]))
+            }
+            "space_integrate" => {
+                let verify_cmd = args.get_str("verify_cmd");
+                let sync_wt = args.get_bool("sync_worktree").unwrap_or(false);
+                let report = self.space.integrate_wave(verify_cmd, sync_wt)?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(report.passed)),
+                    ("passed".to_string(), JsonVal::Bool(report.passed)),
+                    ("wave_id".to_string(), JsonVal::Num(report.wave_id as f64)),
+                    ("target_ref".to_string(), JsonVal::Str(report.target_ref)),
+                    ("base_commit".to_string(), JsonVal::Str(report.base_commit)),
+                    (
+                        "promoted_commit_oid".to_string(),
+                        match report.promoted_commit_oid {
+                            Some(oid) => JsonVal::Str(oid),
+                            None => JsonVal::Null,
+                        },
+                    ),
+                    (
+                        "integrated_agents".to_string(),
+                        JsonVal::Arr(
+                            report
+                                .integrated_agents
+                                .into_iter()
+                                .map(JsonVal::Str)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "culprit_agents".to_string(),
+                        JsonVal::Arr(
+                            report
+                                .culprit_agents
+                                .into_iter()
+                                .map(JsonVal::Str)
+                                .collect(),
+                        ),
+                    ),
+                    ("diagnostic".to_string(), JsonVal::Str(report.diagnostic)),
+                    ("elapsed_ms".to_string(), JsonVal::Num(report.elapsed_ms)),
+                ]))
+            }
+            "lunasense_draft" => {
+                let Some(ref eng_lock) = self.engine else {
+                    return Err("no `.lsidx` Push-MTP index loaded into MCP server".to_string());
+                };
+                let prefix = args.get_str("prefix").ok_or("missing `prefix`")?;
+                let prompt = args.get_str("prompt").unwrap_or("");
+                let epoch = args.get_i64("epoch").unwrap_or(0);
+                let filter = EpochFilter::new(epoch);
+                let dec = eng_lock
+                    .read()
+                    .expect("engine read")
+                    .draft_for_prefix(prompt, prefix, &filter);
+                match dec {
+                    GateDecision::Fire {
+                        continuation,
+                        full_reference,
+                        bayesian_lcb,
+                        matched_suffix_len,
+                        used_bpe_healing,
+                    } => Ok(JsonVal::Obj(vec![
+                        ("ok".to_string(), JsonVal::Bool(true)),
+                        ("status".to_string(), JsonVal::Str("fire".to_string())),
+                        ("continuation".to_string(), JsonVal::Str(continuation)),
+                        ("full_reference".to_string(), JsonVal::Str(full_reference)),
+                        ("bayesian_lcb".to_string(), JsonVal::Num(bayesian_lcb)),
+                        (
+                            "matched_suffix_len".to_string(),
+                            JsonVal::Num(matched_suffix_len as f64),
+                        ),
+                        (
+                            "used_bpe_healing".to_string(),
+                            JsonVal::Bool(used_bpe_healing),
+                        ),
+                    ])),
+                    GateDecision::Passthrough { reason } => Ok(JsonVal::Obj(vec![
+                        ("ok".to_string(), JsonVal::Bool(true)),
+                        (
+                            "status".to_string(),
+                            JsonVal::Str("passthrough".to_string()),
+                        ),
+                        ("reason".to_string(), JsonVal::Str(reason.to_string())),
+                    ])),
+                }
+            }
+            other => Err(format!("unknown MCP tool `{other}`")),
+        }
+    }
+}
+
+/// Write ready-to-use MCP configuration files (`.mcp.json` for Claude Code / Cursor and
+/// `.gemini/settings.json` for Gemini CLI) into `repo_root` (`agh setup` port).
+pub fn write_agent_mcp_configs(
+    repo_root: &Path,
+    lunasense_bin: &str,
+) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(repo_root)
+        .map_err(|e| format!("failed to create {}: {e}", repo_root.display()))?;
+    let repo_abs = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let repo_str = repo_abs.display().to_string();
+
+    let server_entry = JsonVal::Obj(vec![
+        (
+            "command".to_string(),
+            JsonVal::Str(lunasense_bin.to_string()),
+        ),
+        (
+            "args".to_string(),
+            JsonVal::Arr(vec![
+                JsonVal::Str("mcp".to_string()),
+                JsonVal::Str("serve".to_string()),
+                JsonVal::Str("--repo".to_string()),
+                JsonVal::Str(repo_str),
+            ]),
+        ),
+    ]);
+    let mcp_doc = JsonVal::Obj(vec![(
+        "mcpServers".to_string(),
+        JsonVal::Obj(vec![("lunasense-space".to_string(), server_entry)]),
+    )])
+    .to_json_string();
+
+    let mut written = Vec::with_capacity(2);
+    let mcp_json_path = repo_root.join(".mcp.json");
+    fs::write(&mcp_json_path, format!("{mcp_doc}\n"))
+        .map_err(|e| format!("failed to write .mcp.json: {e}"))?;
+    written.push(mcp_json_path);
+
+    let gemini_dir = repo_root.join(".gemini");
+    fs::create_dir_all(&gemini_dir).map_err(|e| format!("failed to create .gemini dir: {e}"))?;
+    let gemini_path = gemini_dir.join("settings.json");
+    fs::write(&gemini_path, format!("{mcp_doc}\n"))
+        .map_err(|e| format!("failed to write .gemini/settings.json: {e}"))?;
+    written.push(gemini_path);
+
+    Ok(written)
+}
+
+fn wrap_mcp_tool_content(payload: JsonVal, is_error: bool) -> JsonVal {
+    let text = payload.to_json_string();
+    JsonVal::Obj(vec![
+        (
+            "content".to_string(),
+            JsonVal::Arr(vec![JsonVal::Obj(vec![
+                ("type".to_string(), JsonVal::Str("text".to_string())),
+                ("text".to_string(), JsonVal::Str(text)),
+            ])]),
+        ),
+        ("isError".to_string(), JsonVal::Bool(is_error)),
+    ])
+}
+
+fn jsonrpc_ok(id: JsonVal, result: JsonVal) -> String {
+    JsonVal::Obj(vec![
+        ("jsonrpc".to_string(), JsonVal::Str("2.0".to_string())),
+        ("id".to_string(), id),
+        ("result".to_string(), result),
+    ])
+    .to_json_string()
+}
+
+fn jsonrpc_error(id: JsonVal, code: i64, message: &str) -> String {
+    JsonVal::Obj(vec![
+        ("jsonrpc".to_string(), JsonVal::Str("2.0".to_string())),
+        ("id".to_string(), id),
+        (
+            "error".to_string(),
+            JsonVal::Obj(vec![
+                ("code".to_string(), JsonVal::Num(code as f64)),
+                ("message".to_string(), JsonVal::Str(message.to_string())),
+            ]),
+        ),
+    ])
+    .to_json_string()
+}
+
+fn tool_descriptor(name: &str, description: &str, required: &[&str]) -> JsonVal {
+    JsonVal::Obj(vec![
+        ("name".to_string(), JsonVal::Str(name.to_string())),
+        (
+            "description".to_string(),
+            JsonVal::Str(description.to_string()),
+        ),
+        (
+            "inputSchema".to_string(),
+            JsonVal::Obj(vec![
+                ("type".to_string(), JsonVal::Str("object".to_string())),
+                ("properties".to_string(), JsonVal::Obj(Vec::new())),
+                (
+                    "required".to_string(),
+                    JsonVal::Arr(
+                        required
+                            .iter()
+                            .map(|r| JsonVal::Str((*r).to_string()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn build_tools_list() -> JsonVal {
+    JsonVal::Obj(vec![(
+        "tools".to_string(),
+        JsonVal::Arr(vec![
+            tool_descriptor(
+                "space_status",
+                "Inspect active wave, crystallized contracts, exclusive leases, and intents in the shared Lunasense AgentGit Space.",
+                &[],
+            ),
+            tool_descriptor(
+                "space_intent_create",
+                "Register a parallel work intent bound to a module, file paths, and owned symbols.",
+                &["title", "module_id"],
+            ),
+            tool_descriptor(
+                "space_crystallize",
+                "Crystallize public struct/enum/trait/fn interface contracts onto the shared Stigmergic Blackboard before Wave-0 codegen.",
+                &["module_id"],
+            ),
+            tool_descriptor(
+                "space_claim",
+                "Atomically acquire an exclusive module/file/symbol lease and receive a 1-hop receptive-field prompt.",
+                &["agent_id", "module_id"],
+            ),
+            tool_descriptor(
+                "space_propose_delta",
+                "Propose an interface signature update on an owned symbol and notify 1-hop dependent agents.",
+                &["agent_id", "symbol", "new_signature"],
+            ),
+            tool_descriptor(
+                "space_poll_events",
+                "Drain pending 1-hop contract delta or verification feedback notifications for an agent.",
+                &["agent_id"],
+            ),
+            tool_descriptor(
+                "space_submit",
+                "Stage generated files directly into Git object store (refs/lunasense/space/workers/<agent_id>) with zero working-tree locks.",
+                &["agent_id", "fencing_token", "files"],
+            ),
+            tool_descriptor(
+                "space_integrate",
+                "Synthesize all staged worker refs in-memory via git merge-tree --write-tree, run clean-room verification, and advance target branch fail-closed.",
+                &[],
+            ),
+            tool_descriptor(
+                "lunasense_draft",
+                "Query < 5us G4 safety-gated Epistemic Push-MTP continuation from the loaded .lsidx index.",
+                &["prefix"],
+            ),
+        ]),
+    )])
+}

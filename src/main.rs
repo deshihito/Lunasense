@@ -1,12 +1,17 @@
+#![forbid(unsafe_code)]
+
 use lunasense::{
-    escape_json, load_engine_from_file, send_daemon_request, DaemonServer, EpochFilter, GateConfig,
-    GateDecision, LunasenseEngine, SpanMeta, SwarmConfig, SwarmCoordinator, VerificationTier,
-    DEFAULT_DAEMON_ADDR,
+    benchmark_space_vs_worktrees, escape_json, load_engine_from_file, send_daemon_request,
+    write_agent_mcp_configs, AgentGitSpace, DaemonServer, EpochFilter, FileArtifact, GateConfig,
+    GateDecision, LunasenseEngine, McpServer, SpanMeta, SwarmConfig, SwarmCoordinator,
+    VerificationTier, DEFAULT_DAEMON_ADDR,
 };
 use std::env;
 use std::fs;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 fn default_index_path() -> PathBuf {
@@ -15,16 +20,23 @@ fn default_index_path() -> PathBuf {
 
 fn print_usage() {
     eprintln!(
-        "Lunasense v{} — Zero-dependency Epistemic Push-MTP & Stigmergic Swarm Engine\n\n\
+        "Lunasense v{} — Zero-dependency Epistemic Push-MTP, Stigmergic Swarm & AgentGit Shared Space\n\n\
          Usage:\n  \
            lunasense index <path>... [-o <out.lsidx>] [--epoch N] [--tier verified|corroborated|quarantined]\n  \
            lunasense draft --index <in.lsidx> --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--json]\n  \
-           lunasense serve --index <in.lsidx> [--addr 127.0.0.1:18765]\n  \
+           lunasense serve --index <in.lsidx> [--repo <git_dir>] [--addr 127.0.0.1:18765]\n  \
            lunasense query --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--addr 127.0.0.1:18765]\n  \
            lunasense augment --prompt <user_prompt> --prefix <p1> [--prefix <p2> ...] [--epoch N] [--addr 127.0.0.1:18765]\n  \
            lunasense reload [--index <in.lsidx>] [--addr 127.0.0.1:18765]\n  \
+           lunasense space init|status|setup [--repo <git_dir>] [--branch main]\n  \
+           lunasense space crystallize --module <mod> --sig <signature> [--repo <git_dir>]\n  \
+           lunasense space claim --agent <id> --module <mod> [--path <file> ...] [--import <sym> ...] [--goal <txt>] [--repo <git_dir>]\n  \
+           lunasense space submit --agent <id> --token <N> --file <rel_path> [--file <rel_path2> ...] [-m <msg>] [--repo <git_dir>]\n  \
+           lunasense space integrate [--verify <cmd>] [--sync-worktree] [--repo <git_dir>]\n  \
+           lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
-           lunasense swarm-bench [--tokens N] [--queries Q] [--shards S] [--threads T]\n",
+           lunasense swarm-bench [--tokens N] [--queries Q] [--shards S] [--threads T]\n  \
+           lunasense space-bench [--agents N]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -165,6 +177,8 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut index_path = default_index_path();
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut branch = String::from("main");
     let mut addr = DEFAULT_DAEMON_ADDR.to_string();
     let mut allow_non_loopback = false;
 
@@ -174,6 +188,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--index" | "-i" => {
                 i += 1;
                 index_path = PathBuf::from(args.get(i).ok_or("missing --index value")?);
+            }
+            "--repo" => {
+                i += 1;
+                repo_dir = Some(PathBuf::from(args.get(i).ok_or("missing --repo value")?));
+            }
+            "--branch" => {
+                i += 1;
+                branch = args.get(i).ok_or("missing --branch value")?.clone();
             }
             "--addr" => {
                 i += 1;
@@ -186,7 +208,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     let engine = load_engine_from_file(&index_path)?;
-    let server = DaemonServer::bind(&addr, engine, index_path, allow_non_loopback)?;
+    let server = if let Some(rp) = repo_dir {
+        let sp = Arc::new(AgentGitSpace::open_or_init(&rp, &branch)?);
+        DaemonServer::bind_with_space(&addr, engine, index_path, sp, allow_non_loopback)?
+    } else {
+        DaemonServer::bind(&addr, engine, index_path, allow_non_loopback)?
+    };
     server.run_blocking()
 }
 
@@ -318,7 +345,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
     let mut prefix: Option<String> = None;
     let mut prompt = String::new();
     let mut epoch: i64 = 0;
-    let mut json_out = false;
+    let mut as_json = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -343,7 +370,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
                     .parse::<i64>()
                     .map_err(|_| "invalid --epoch integer")?;
             }
-            "--json" => json_out = true,
+            "--json" => as_json = true,
             other => return Err(format!("unknown option `{other}`")),
         }
         i += 1;
@@ -353,12 +380,12 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
     let pfx = prefix.ok_or("missing `--prefix <code_prefix>`")?;
     let engine = load_engine_from_file(&idx_file)?;
 
-    let filter = EpochFilter::new(epoch);
     let t0 = Instant::now();
-    let decision = engine.draft_for_prefix(&prompt, &pfx, &filter);
-    let elapsed_us = t0.elapsed().as_nanos() as f64 / 1000.0;
+    let filter = EpochFilter::new(epoch);
+    let dec = engine.draft_for_prefix(&prompt, &pfx, &filter);
+    let us = t0.elapsed().as_nanos() as f64 / 1000.0;
 
-    match decision {
+    match dec {
         GateDecision::Fire {
             continuation,
             full_reference,
@@ -366,29 +393,304 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
             matched_suffix_len,
             used_bpe_healing,
         } => {
-            if json_out {
+            if as_json {
                 println!(
-                    "{{\"status\":\"fire\",\"latency_us\":{elapsed_us:.2},\"bayesian_lcb\":{bayesian_lcb:.4},\"matched_suffix_len\":{matched_suffix_len},\"used_bpe_healing\":{used_bpe_healing},\"continuation\":\"{}\",\"full_reference\":\"{}\"}}",
+                    "{{\"status\":\"fire\",\"latency_us\":{us:.2},\"bayesian_lcb\":{bayesian_lcb:.4},\"matched_suffix_len\":{matched_suffix_len},\"used_bpe_healing\":{used_bpe_healing},\"continuation\":\"{}\",\"full_reference\":\"{}\"}}",
                     escape_json(&continuation),
                     escape_json(&full_reference)
                 );
             } else {
-                println!("{full_reference}");
+                println!(
+                    "[FIRE {us:.2} µs | p_LCB={bayesian_lcb:.3} | suffix={matched_suffix_len} tok | healed={used_bpe_healing}]\n{full_reference}"
+                );
             }
         }
         GateDecision::Passthrough { reason } => {
-            if json_out {
+            if as_json {
                 println!(
-                    "{{\"status\":\"passthrough\",\"reason\":\"{reason}\",\"latency_us\":{elapsed_us:.2}}}"
+                    "{{\"status\":\"passthrough\",\"reason\":\"{reason}\",\"latency_us\":{us:.2}}}"
                 );
+            } else {
+                println!("[PASSTHROUGH {us:.2} µs | reason={reason}]");
             }
         }
     }
     Ok(())
 }
 
+fn cmd_space(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "missing `space` action (init|status|setup|crystallize|claim|submit|integrate)"
+                .to_string(),
+        );
+    };
+    let rest = &args[1..];
+
+    let mut repo_dir = PathBuf::from(".");
+    let mut branch = String::from("main");
+    let mut bin_name = String::from("lunasense");
+    let mut module_id: Option<String> = None;
+    let mut agent_id: Option<String> = None;
+    let mut sigs: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+    let mut goal = String::from("Implement leased module");
+    let mut token: Option<u64> = None;
+    let mut message = String::new();
+    let mut verify_cmd: Option<String> = None;
+    let mut sync_wt = false;
+
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--repo" => {
+                i += 1;
+                repo_dir = PathBuf::from(rest.get(i).ok_or("missing --repo")?);
+            }
+            "--branch" => {
+                i += 1;
+                branch = rest.get(i).ok_or("missing --branch")?.clone();
+            }
+            "--bin" => {
+                i += 1;
+                bin_name = rest.get(i).ok_or("missing --bin")?.clone();
+            }
+            "--module" => {
+                i += 1;
+                module_id = Some(rest.get(i).ok_or("missing --module")?.clone());
+            }
+            "--agent" => {
+                i += 1;
+                agent_id = Some(rest.get(i).ok_or("missing --agent")?.clone());
+            }
+            "--sig" => {
+                i += 1;
+                sigs.push(rest.get(i).ok_or("missing --sig")?.clone());
+            }
+            "--path" | "--file" => {
+                i += 1;
+                paths.push(rest.get(i).ok_or("missing --path/--file")?.clone());
+            }
+            "--import" => {
+                i += 1;
+                imports.push(rest.get(i).ok_or("missing --import")?.clone());
+            }
+            "--goal" => {
+                i += 1;
+                goal = rest.get(i).ok_or("missing --goal")?.clone();
+            }
+            "--token" => {
+                i += 1;
+                token = Some(
+                    rest.get(i)
+                        .ok_or("missing --token")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --token")?,
+                );
+            }
+            "-m" | "--message" => {
+                i += 1;
+                message = rest.get(i).ok_or("missing -m value")?.clone();
+            }
+            "--verify" => {
+                i += 1;
+                verify_cmd = Some(rest.get(i).ok_or("missing --verify")?.clone());
+            }
+            "--sync-worktree" => sync_wt = true,
+            other => return Err(format!("unknown `space {sub}` option `{other}`")),
+        }
+        i += 1;
+    }
+
+    match sub {
+        "init" | "status" => {
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            if sub == "init" {
+                space.flush_state()?;
+            }
+            println!("{}", space.status_json().to_json_string());
+            Ok(())
+        }
+        "setup" => {
+            let _ = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let written = write_agent_mcp_configs(&repo_dir, &bin_name)?;
+            for p in written {
+                println!("configured: {}", p.display());
+            }
+            Ok(())
+        }
+        "crystallize" => {
+            let mid = module_id.ok_or("missing `--module <id>`")?;
+            if sigs.is_empty() {
+                return Err("missing `--sig <signature>`".to_string());
+            }
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            for s in &sigs {
+                let c = space.crystallize_contract(&mid, s)?;
+                println!(
+                    "{{\"ok\":true,\"module_id\":\"{}\",\"symbol\":\"{}\",\"signature\":\"{}\"}}",
+                    escape_json(&c.module_id),
+                    escape_json(&c.symbol),
+                    escape_json(&c.signature)
+                );
+            }
+            space.flush_state()?;
+            Ok(())
+        }
+        "claim" => {
+            let aid = agent_id.ok_or("missing `--agent <id>`")?;
+            let mid = module_id.ok_or("missing `--module <id>`")?;
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let focus = space
+                .claim_and_focus(&aid, &mid, &goal, paths, Vec::new(), imports)
+                .map_err(|c| c.to_string())?;
+            space.flush_state()?;
+            println!(
+                "{{\"ok\":true,\"fencing_token\":{},\"wave_id\":{},\"base_commit\":\"{}\",\"rendered_prompt\":\"{}\"}}",
+                focus.fencing_token,
+                focus.wave_id,
+                escape_json(&focus.base_commit),
+                escape_json(&focus.rendered_prompt)
+            );
+            Ok(())
+        }
+        "submit" => {
+            let aid = agent_id.ok_or("missing `--agent <id>`")?;
+            let tok = token.ok_or("missing `--token <N>`")?;
+            if paths.is_empty() {
+                return Err("missing `--file <rel_path>`".to_string());
+            }
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let mut artifacts = Vec::with_capacity(paths.len());
+            for rel in &paths {
+                let disk_path = repo_dir.join(rel);
+                let content = fs::read_to_string(&disk_path)
+                    .map_err(|e| format!("failed to read {}: {e}", disk_path.display()))?;
+                artifacts.push(FileArtifact {
+                    path: rel.clone(),
+                    content,
+                });
+            }
+            let receipt = space.submit_worker_changes(&aid, tok, &artifacts, &message)?;
+            space.flush_state()?;
+            println!(
+                "{{\"ok\":true,\"git_ref\":\"{}\",\"commit_oid\":\"{}\",\"files_staged\":{}}}",
+                escape_json(&receipt.git_ref),
+                escape_json(&receipt.commit_oid),
+                receipt.files_staged
+            );
+            Ok(())
+        }
+        "integrate" => {
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let rep = space.integrate_wave(verify_cmd.as_deref(), sync_wt)?;
+            println!(
+                "{{\"ok\":{},\"passed\":{},\"wave_id\":{},\"promoted_commit_oid\":{},\"elapsed_ms\":{:.2},\"diagnostic\":\"{}\"}}",
+                rep.passed,
+                rep.passed,
+                rep.wave_id,
+                match &rep.promoted_commit_oid {
+                    Some(oid) => format!("\"{}\"", escape_json(oid)),
+                    None => "null".to_string(),
+                },
+                rep.elapsed_ms,
+                escape_json(&rep.diagnostic)
+            );
+            if !rep.passed {
+                return Err("wave verification gate failed (target branch unchanged)".to_string());
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `space` action `{other}`")),
+    }
+}
+
+fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("usage: `lunasense mcp serve [--repo <dir>] [--index <in.lsidx>]`".to_string());
+    };
+    if sub != "serve" {
+        return Err(format!(
+            "unknown `mcp` subcommand `{sub}` (expected `serve`)"
+        ));
+    }
+    let mut repo_dir = PathBuf::from(".");
+    let mut branch = String::from("main");
+    let mut index_path: Option<PathBuf> = None;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                i += 1;
+                repo_dir = PathBuf::from(args.get(i).ok_or("missing --repo")?);
+            }
+            "--branch" => {
+                i += 1;
+                branch = args.get(i).ok_or("missing --branch")?.clone();
+            }
+            "--index" | "-i" => {
+                i += 1;
+                index_path = Some(PathBuf::from(args.get(i).ok_or("missing --index")?));
+            }
+            other => return Err(format!("unknown `mcp serve` option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let space = Arc::new(AgentGitSpace::open_or_init(&repo_dir, &branch)?);
+    let eng_opt = match index_path {
+        Some(p) => Some(Arc::new(RwLock::new(load_engine_from_file(&p)?))),
+        None => {
+            let def = repo_dir.join("repo.lsidx");
+            if def.is_file() {
+                load_engine_from_file(&def)
+                    .ok()
+                    .map(|e| Arc::new(RwLock::new(e)))
+            } else {
+                None
+            }
+        }
+    };
+    let server = McpServer::new(space, eng_opt);
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    server.run_stdio(BufReader::new(stdin.lock()), stdout.lock())
+}
+
+fn cmd_space_bench(args: &[String]) -> Result<(), String> {
+    let mut agents = 8usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agents" => {
+                i += 1;
+                agents = args
+                    .get(i)
+                    .ok_or("missing --agents")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --agents")?;
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    let rep = benchmark_space_vs_worktrees(agents)?;
+    println!(
+        "{{\"baseline_files\":{},\"agents\":{},\"worktree_seq_ms\":{:.2},\"space_parallel_ms\":{:.2},\"speedup_x\":{:.2},\"promoted_commit\":\"{}\"}}",
+        rep.baseline_files,
+        rep.agents,
+        rep.worktree_seq_ms,
+        rep.space_parallel_ms,
+        rep.speedup_x,
+        escape_json(&rep.promoted_commit)
+    );
+    Ok(())
+}
+
 fn cmd_bench(args: &[String]) -> Result<(), String> {
-    let mut target_tokens = 100_000usize;
+    let mut target_tokens = 200_000usize;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--tokens" {
@@ -398,59 +700,62 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 .ok_or("missing --tokens value")?
                 .parse::<usize>()
                 .map_err(|_| "invalid --tokens integer")?;
+        } else {
+            return Err(format!("unknown option `{}`", args[i]));
         }
         i += 1;
     }
 
     let mut docs = Vec::new();
     let mut sid = 1u64;
-    while docs.len() * 25 < target_tokens {
-        let k = sid % 200;
+    while docs.len() * 32 < target_tokens {
+        let k = sid % 512;
         docs.push((
             format!(
-                "pub fn open_verified_channel_{k}(endpoint: &str, lease_ticks: u64, strict_crc32: bool) -> Result<ChannelHandle, SdkError>;\n"
+                "pub fn process_pipeline_stage_{k}(stream_id: u64, payload_q15: &[i16], strict_crc: bool) -> Result<StageReceipt, PipelineError> {{\n    verify_frame_crc(stream_id, payload_q15, strict_crc)\n}}\n"
             ),
-            SpanMeta::new(sid, 2, i64::MAX, VerificationTier::Verified),
+            SpanMeta::active_verified(sid),
         ));
         sid += 1;
     }
-    let borrowed: Vec<(&str, SpanMeta)> = docs.iter().map(|(s, m)| (s.as_str(), *m)).collect();
-    let tb = Instant::now();
-    let engine = LunasenseEngine::from_texts(&borrowed, GateConfig::default());
-    let build_ms = tb.elapsed().as_secs_f64() * 1000.0;
-    let filter = EpochFilter::new(2);
 
-    let iters = 1000usize;
-    let mut lats = Vec::with_capacity(iters);
-    let mut fires = 0usize;
-    for q in 0..iters {
-        let pfx = format!("pub fn open_verified_channel_{}(endpoint: &", q % 200);
+    let t_build = Instant::now();
+    let borrowed: Vec<(&str, SpanMeta)> = docs.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+    let engine = LunasenseEngine::from_texts(&borrowed, GateConfig::default());
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+    let bytes = engine.to_lsidx_bytes();
+
+    let filter = EpochFilter::new(0);
+    let mut latencies_us = Vec::with_capacity(1000);
+    for q in 0..1000usize {
+        let probe = format!("pub fn process_pipeline_stage_{}(stream_id: u6", q % 512);
         let t0 = Instant::now();
-        let dec = engine.draft_for_prefix("Implement compliant client wrapper", &pfx, &filter);
-        lats.push(t0.elapsed().as_nanos() as u64);
-        if matches!(dec, GateDecision::Fire { .. }) {
-            fires += 1;
-        }
+        let dec = engine.draft_for_prefix("Implement pipeline caller", &probe, &filter);
+        let us = t0.elapsed().as_nanos() as f64 / 1000.0;
+        assert!(matches!(dec, GateDecision::Fire { .. }));
+        latencies_us.push(us);
     }
-    lats.sort_unstable();
+    latencies_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p50 = latencies_us[500];
+    let p95 = latencies_us[950];
+
     println!(
-        "{{\"tokens\":{},\"spans\":{},\"build_ms\":{build_ms:.2},\"iters\":{iters},\"fires\":{fires},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2}}}",
+        "{{\"tokens\":{},\"spans\":{},\"lsidx_mib\":{:.2},\"bytes_per_token\":{:.2},\"build_ms\":{build_ms:.2},\"query_p50_us\":{p50:.2},\"query_p95_us\":{p95:.2}}}",
         engine.index().num_tokens(),
         engine.index().num_spans(),
-        lats[iters / 2] as f64 / 1000.0,
-        lats[(iters * 95) / 100] as f64 / 1000.0,
-        lats[(iters * 99) / 100] as f64 / 1000.0
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        bytes.len() as f64 / (engine.index().num_tokens().max(1) as f64)
     );
     Ok(())
 }
 
 fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
     let mut target_tokens = 250_000usize;
-    let mut total_queries = 10_000usize;
+    let mut total_queries = 100_000usize;
     let mut num_shards = 8usize;
     let mut num_threads = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(8);
+        .unwrap_or(2);
 
     let mut i = 0usize;
     while i < args.len() {
@@ -496,7 +801,6 @@ fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
     let mut sid = 1u64;
     while docs.len() * 35 < target_tokens {
         let k = sid % 256;
-        // Mix superseded v1, quarantined L0, and active v2 spans
         if sid % 3 == 0 {
             docs.push((
                 format!(
@@ -531,7 +835,6 @@ fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
         .map(|p| ("Implement swarm pipeline caller", p.as_str()))
         .collect();
 
-    // 1. Monolithic single-index sequential baseline (no Stigmergic Blackboard, single thread)
     let t_mono_build = Instant::now();
     let mono_engine = LunasenseEngine::from_texts(&borrowed, GateConfig::default());
     let mono_build_ms = t_mono_build.elapsed().as_secs_f64() * 1000.0;
@@ -549,7 +852,6 @@ fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
     }
     let mono_total_ms = t_mono_run.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Sharded Stigmergic Swarm (parallel shard build + Scout Crystallization + Multi-Thread Forager)
     let swarm_cfg = SwarmConfig {
         worker_threads: num_threads.max(1),
         ..SwarmConfig::default()
@@ -558,7 +860,6 @@ fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
     let swarm = SwarmCoordinator::from_sharded_texts(&borrowed, num_shards, swarm_cfg);
     let swarm_build_ms = t_swarm_build.elapsed().as_secs_f64() * 1000.0;
 
-    // Cold Swarm Sweep (Scout Crystallization + Parallel Foragers)
     let t_swarm_cold = Instant::now();
     let cold_out = swarm.batch_forage_compact(&query_pairs, 5);
     let swarm_cold_ms = t_swarm_cold.elapsed().as_secs_f64() * 1000.0;
@@ -567,7 +868,6 @@ fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
         .filter(|d| matches!(d, lunasense::CompactForageHit::CrystalId(_)))
         .count();
 
-    // Hot Crystallized Swarm Sweep (pure Stigmergic Blackboard parallel Foragers)
     let t_swarm_hot = Instant::now();
     let hot_out = swarm.batch_forage_compact(&query_pairs, 5);
     let swarm_hot_ms = t_swarm_hot.elapsed().as_secs_f64() * 1000.0;
@@ -610,8 +910,11 @@ fn main() {
         "augment" => cmd_augment(&args[1..]),
         "reload" => cmd_reload(&args[1..]),
         "draft" => cmd_draft(&args[1..]),
+        "space" => cmd_space(&args[1..]),
+        "mcp" => cmd_mcp(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "swarm-bench" => cmd_swarm_bench(&args[1..]),
+        "space-bench" => cmd_space_bench(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`")),
     };
     if let Err(e) = res {

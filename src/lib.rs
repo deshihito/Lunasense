@@ -1,13 +1,20 @@
-//! **Lunasense** — Zero-dependency client-side Epistemic Push-MTP & Stigmergic Swarm engine.
+//! **Lunasense (`v0.4.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
+//! and Integrated **AgentGit Native Shared Space** (`AgentGithub` unified) engine.
 //!
-//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens and breaks the
-//! single-agent serial emission ceiling via **Stigmergic Contract Crystallization**,
-//! **Ant-Colony Pheromone Routing**, **Honeybee Quorum Consensus**, and **1-Hop Receptive-Field
-//! Parallel Micro-Swarm Decomposition**.
+//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens and eliminates multi-agent
+//! text/ABI conflicts via **Stigmergic Contract Crystallization**, **Ant-Colony Pheromone Routing**,
+//! **Honeybee Quorum Consensus**, **Exclusive Multi-Granularity Symbol/File Leases**, **Zero-Worktree
+//! Git Object Staging (`refs/lunasense/space/*`)**, **N-Way In-Memory `git merge-tree` Synthesis**,
+//! and a built-in **JSON-RPC 2.0 MCP Server**.
+
+#![forbid(unsafe_code)]
 
 pub mod daemon;
 pub mod gate;
+pub mod json;
+pub mod mcp;
 pub mod oracle;
+pub mod space;
 pub mod suffix;
 pub mod swarm;
 pub mod tokenizer;
@@ -20,7 +27,15 @@ pub use gate::{
     compute_bayesian_lcb, detect_override_intent, format_tail_push, truncate_to_syntactic_boundary,
     GateConfig, GateDecision, SafetyGate,
 };
+pub use json::JsonVal;
+pub use mcp::{write_agent_mcp_configs, McpServer};
 pub use oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
+pub use space::{
+    benchmark_space_vs_worktrees, AgentFocusPacket, AgentGitSpace, FileArtifact, IntentStatus,
+    LeaseConflict, SpaceBenchReport, SpaceEvent, SpaceIntent, SpaceLease, WaveIntegrationReport,
+    WorkerStageReceipt, AGH_COMPAT_STATE_REF, SPACE_STATE_REF, VERIFY_LINEAGE_PREFIX,
+    WORKER_REF_PREFIX,
+};
 pub use suffix::{crc32_ieee, InputSpan, RawDraftResult, SuffixIndex, MAX_DRAFT_DEPTH, Q16_ONE};
 pub use swarm::{
     extract_primary_symbol, CompactForageHit, ContractCrystal, ForageHit, PheromoneEntry,
