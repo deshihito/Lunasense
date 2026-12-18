@@ -620,6 +620,12 @@ fn agentgit_shared_space_enforces_exclusive_leases_1hop_deltas_and_cleanroom_rus
     assert!(!tmp.join("types.rs").exists());
 
     // First test fail-closed behavior with a deliberate broken submission from `agent-dsp`
+    let sfx = std::env::consts::EXE_SUFFIX;
+    let verify_cmd = if cfg!(windows) {
+        format!("rustc --edition 2021 --test lib.rs -o verify_bin{sfx} && .\\verify_bin{sfx}")
+    } else {
+        "rustc --edition 2021 --test lib.rs -o verify_bin && ./verify_bin".to_string()
+    };
     let before_head = space.head_commit().unwrap();
     space
         .submit_worker_changes(
@@ -633,10 +639,7 @@ fn agentgit_shared_space_enforces_exclusive_leases_1hop_deltas_and_cleanroom_rus
         )
         .unwrap();
     let failed_wave = space
-        .integrate_wave(
-            Some("rustc --edition 2021 --test lib.rs -o verify_bin && ./verify_bin"),
-            false,
-        )
+        .integrate_wave(Some(&verify_cmd), false)
         .expect("run fail-closed gate");
     assert!(!failed_wave.passed);
     assert_eq!(failed_wave.culprit_agents, vec!["agent-dsp".to_string()]);
@@ -656,10 +659,7 @@ fn agentgit_shared_space_enforces_exclusive_leases_1hop_deltas_and_cleanroom_rus
         .unwrap();
 
     let passed_wave = space
-        .integrate_wave(
-            Some("rustc --edition 2021 --test lib.rs -o verify_bin && ./verify_bin"),
-            true,
-        )
+        .integrate_wave(Some(&verify_cmd), true)
         .expect("run passing gate");
     assert!(passed_wave.passed, "diag: {}", passed_wave.diagnostic);
     assert_ne!(space.head_commit().unwrap(), before_head);
