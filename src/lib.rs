@@ -1,20 +1,32 @@
-//! **Lunasense** — Zero-dependency client-side Epistemic Push-MTP engine.
+//! **Lunasense** — Zero-dependency client-side Epistemic Push-MTP & Stigmergic Swarm engine.
 //!
-//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens by pre-drafting
-//! verified, temporally active, syntactically closed continuations in `< 10 µs` on CPU
-//! with `0 MB` GPU VRAM and `0` external crates.
+//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens and breaks the
+//! single-agent serial emission ceiling via **Stigmergic Contract Crystallization**,
+//! **Ant-Colony Pheromone Routing**, **Honeybee Quorum Consensus**, and **1-Hop Receptive-Field
+//! Parallel Micro-Swarm Decomposition**.
 
+pub mod daemon;
 pub mod gate;
 pub mod oracle;
 pub mod suffix;
+pub mod swarm;
 pub mod tokenizer;
 
+pub use daemon::{
+    escape_json, load_engine_from_file, send_daemon_request, DaemonServer, DaemonState,
+    DEFAULT_DAEMON_ADDR,
+};
 pub use gate::{
     compute_bayesian_lcb, detect_override_intent, format_tail_push, truncate_to_syntactic_boundary,
     GateConfig, GateDecision, SafetyGate,
 };
 pub use oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
 pub use suffix::{crc32_ieee, InputSpan, RawDraftResult, SuffixIndex, MAX_DRAFT_DEPTH, Q16_ONE};
+pub use swarm::{
+    extract_primary_symbol, CompactForageHit, ContractCrystal, ForageHit, PheromoneEntry,
+    StigmergicBlackboard, SwarmConfig, SwarmCoordinator, SwarmExecutionPlan, SwarmModuleSpec,
+    SwarmWorkerAssignment,
+};
 pub use tokenizer::{SubwordTokenizer, TokenId, Tokenizer};
 
 /// High-level standalone Push-MTP engine bundling a [`Tokenizer`], [`SuffixIndex`], and [`SafetyGate`].

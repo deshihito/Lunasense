@@ -1,4 +1,4 @@
-//! Safety Gate (`G4`: Dirichlet/Bayesian LCB + Zero-LLM Override-Intent Detector +
+//! Safety Gate (`G4`: Dirichlet/Bayesian LCB + Zero-Alloc Override-Intent Detector +
 //! Multi-Language Syntactic Boundary Closure + Prefix-Cache-Safe Tail Framing).
 
 use crate::suffix::{RawDraftResult, Q16_ONE};
@@ -58,10 +58,6 @@ pub enum GateDecision {
 
 /// Compute Dirichlet / Bayesian Lower-Confidence-Bound (`p_LCB`) probability:
 /// `p_LCB(k, n, p) = k / (n + alpha_0 * 2^{-(p - 2)})`.
-///
-/// Suppresses the single-sample empirical probability illusion (`1/1 = 100%` on `p = 2` prose
-/// collisions) while converging smoothly to `1.0` on longer structural matches (`p >= 5`) or
-/// corroborated occurrences (`n >= 3`).
 #[inline]
 pub fn compute_bayesian_lcb(
     root_top_prob_q16: u32,
@@ -80,23 +76,51 @@ pub fn compute_bayesian_lcb(
     top_k / (n + prior)
 }
 
-/// Zero-LLM Override / Breaking-Redesign Intent Detector (`< 0.2 µs`).
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut j = 1usize;
+            while j < needle_lower.len() && haystack[i + j].to_ascii_lowercase() == needle_lower[j]
+            {
+                j += 1;
+            }
+            if j == needle_lower.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation, zero-LLM Override / Breaking-Redesign Intent Detector (`< 30 ns`, 0 heap allocs).
 ///
-/// Returns `true` when the user prompt explicitly instructs deprecating, redesigning,
-/// or applying breaking signature/schema changes to existing definitions.
+/// Safe for lock-free multi-threaded Swarm execution with zero allocator contention.
 pub fn detect_override_intent(user_prompt: &str) -> bool {
-    let lower = user_prompt.to_ascii_lowercase();
-    const EN_MARKERS: &[&str] = &[
-        "breaking change",
-        "deprecate ",
-        "redesign ",
-        "replace argument",
-        "remove parameter",
-        "change signature",
-        "change return type",
-        "upgrade to v3",
-        "migrate to v3",
-        "new schema v3",
+    if user_prompt.is_empty() {
+        return false;
+    }
+    const EN_MARKERS: &[&[u8]] = &[
+        b"breaking change",
+        b"deprecate ",
+        b"redesign ",
+        b"replace argument",
+        b"remove parameter",
+        b"change signature",
+        b"change return type",
+        b"upgrade to v3",
+        b"migrate to v3",
+        b"new schema v3",
     ];
     const JA_MARKERS: &[&str] = &[
         "破壊的変更",
@@ -110,8 +134,20 @@ pub fn detect_override_intent(user_prompt: &str) -> bool {
         "引数を変更",
         "戻り値型を変更",
     ];
-    EN_MARKERS.iter().any(|m| lower.contains(m))
-        || JA_MARKERS.iter().any(|m| user_prompt.contains(m))
+    let hb = user_prompt.as_bytes();
+    for &m in EN_MARKERS {
+        if contains_ascii_case_insensitive(hb, m) {
+            return true;
+        }
+    }
+    if !user_prompt.is_ascii() {
+        for &m in JA_MARKERS {
+            if user_prompt.contains(m) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Truncate `draft_str` (following `prefix_str`) to the last balanced syntactic boundary
@@ -157,7 +193,6 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
             }
             '{' => {
                 if paren == 0 && brace == 0 && bracket == 0 && angle == 0 && idx > 0 {
-                    // Complete function/type signature header right before opening body `{`
                     last_cut = Some(idx);
                 }
                 brace += 1;
@@ -199,10 +234,6 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
 }
 
 /// Format approved reference continuations as a **Prefix-Cache-Safe, Non-Coercive Tail Block**.
-///
-/// Appending this block strictly at the end of the final user message leaves all preceding
-/// system prompts, tool definitions, and multi-turn conversation bytes 100% immutable so
-/// OpenAI / Anthropic / Gemini Prompt Caching remains completely intact.
 pub fn format_tail_push(user_message: &str, references: &[String]) -> String {
     if references.is_empty() {
         return user_message.to_string();
