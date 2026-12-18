@@ -1,0 +1,12 @@
+[package]
+name = "lunasense"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Zero-dependency client-side Epistemic Push-MTP engine for shortcutting cloud LLM thinking tokens without accuracy degradation"
+license = "MIT"
+repository = "https://github.com/deshihito/Lunasense"
+keywords = ["llm", "speculative-decoding", "reasoning", "mtp", "prompt-caching"]
+categories = ["command-line-utilities", "algorithms", "text-processing"]
+
+[dependencies]
