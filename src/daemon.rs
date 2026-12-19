@@ -450,13 +450,16 @@ fn handle_space_route(
                 .ok_or("missing `files`")?;
             let mut files = Vec::with_capacity(arr.len());
             for item in arr {
-                files.push(FileArtifact {
-                    path: item.get_str("path").ok_or("missing `path`")?.to_string(),
-                    content: item
-                        .get_str("content")
-                        .ok_or("missing `content`")?
-                        .to_string(),
-                });
+                let rel = item.get_str("path").ok_or("missing `path`")?.to_string();
+                let content = if let Some(c) = item.get_str("content") {
+                    c.to_string()
+                } else if let Some(sp) = item.get_str("src_path") {
+                    fs::read_to_string(sp)
+                        .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?
+                } else {
+                    return Err("each file requires `content` or `src_path`".to_string());
+                };
+                files.push(FileArtifact { path: rel, content });
             }
             let receipt = space.submit_worker_changes(agent_id, token, &files, msg)?;
             Ok(JsonVal::Obj(vec![
@@ -485,6 +488,55 @@ fn handle_space_route(
                     JsonVal::Arr(rep.culprit_agents.into_iter().map(JsonVal::Str).collect()),
                 ),
                 ("diagnostic".to_string(), JsonVal::Str(rep.diagnostic)),
+            ]))
+        })(),
+        ("POST", "/space/register-oracle") => (|| {
+            let slot_id = parsed.get_str("slot_id").ok_or("missing `slot_id`")?;
+            let module_id = parsed.get_str("module_id").ok_or("missing `module_id`")?;
+            let target_path = parsed
+                .get_str("target_path")
+                .ok_or("missing `target_path`")?;
+            let placeholder = parsed
+                .get_str("placeholder")
+                .unwrap_or("DEFERRED_ORACLE_SLOT");
+            let slot = space.register_oracle_slot(slot_id, module_id, target_path, placeholder)?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("slot_id".to_string(), JsonVal::Str(slot.slot_id)),
+                (
+                    "fencing_token".to_string(),
+                    JsonVal::Num(slot.fencing_token as f64),
+                ),
+            ]))
+        })(),
+        ("POST", "/space/bind-oracle") => (|| {
+            let slot_id = parsed.get_str("slot_id").ok_or("missing `slot_id`")?;
+            let val = parsed.get_str("value");
+            let full_override = match parsed.get_str("src_path") {
+                Some(sp) => Some(
+                    fs::read_to_string(sp)
+                        .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?,
+                ),
+                None => parsed.get_str("content").map(ToOwned::to_owned),
+            };
+            let receipt = space.bind_oracle_slot(slot_id, val, full_override.as_deref())?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("git_ref".to_string(), JsonVal::Str(receipt.git_ref)),
+                ("commit_oid".to_string(), JsonVal::Str(receipt.commit_oid)),
+            ]))
+        })(),
+        ("POST", "/space/abort") => (|| {
+            let aborted = if let Some(sid) = parsed.get_str("slot_id") {
+                space.abort_oracle_slot(sid)?
+            } else if let Some(aid) = parsed.get_str("agent_id") {
+                space.abort_worker(aid)?
+            } else {
+                return Err("missing `agent_id` or `slot_id`".to_string());
+            };
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("aborted".to_string(), JsonVal::Bool(aborted)),
             ]))
         })(),
         _ => Err(format!("unknown space route `{method} {path}`")),

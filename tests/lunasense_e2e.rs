@@ -762,3 +762,283 @@ fn mcp_jsonrpc_stdio_and_http_space_endpoints_coordinate_multi_agent_wave() {
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn e2e_cli_zero_worktree_map_staging_and_deferred_oracle_overlap() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_oracle_map_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    let repo = base_tmp.join("repo");
+    let ext_scratch = base_tmp.join("ext_scratch");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&ext_scratch).unwrap();
+
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["config", "user.name", "E2E"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["config", "user.email", "e2e@lunasense.local"])
+        .status();
+
+    std::fs::write(
+        repo.join("src/config.rs"),
+        "pub const LIVE_TAG: &str = \"DEFERRED_ORACLE_SLOT\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod config;\npub fn tag() -> &'static str { config::LIVE_TAG }\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["commit", "-m", "baseline with deferred slot"])
+        .status()
+        .unwrap()
+        .success());
+
+    let reg_out = Command::new(bin)
+        .args([
+            "space",
+            "register-oracle",
+            "--slot",
+            "serde_ver",
+            "--module",
+            "oracle_cfg",
+            "--path",
+            "src/config.rs",
+            "--placeholder",
+            "DEFERRED_ORACLE_SLOT",
+            "--repo",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        reg_out.status.success(),
+        "register-oracle stderr: {}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+
+    let claim_out = Command::new(bin)
+        .args([
+            "space",
+            "claim",
+            "--agent",
+            "wave0-worker",
+            "--module",
+            "core_lib",
+            "--path",
+            "src/lib.rs",
+            "--repo",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(claim_out.status.success());
+    let claim_json =
+        lunasense::JsonVal::parse(&String::from_utf8_lossy(&claim_out.stdout)).unwrap();
+    let tok = claim_json.get_u64("fencing_token").unwrap();
+
+    let ext_lib = ext_scratch.join("staged_lib.rs");
+    std::fs::write(
+        &ext_lib,
+        "pub mod config;\npub fn resolved_banner() -> String { format!(\"serde@{}\", config::LIVE_TAG) }\n",
+    )
+    .unwrap();
+    let map_arg = format!("src/lib.rs={}", ext_lib.display());
+
+    let sub_out = Command::new(bin)
+        .args([
+            "space",
+            "submit",
+            "--agent",
+            "wave0-worker",
+            "--token",
+            &tok.to_string(),
+            "--map",
+            &map_arg,
+            "-m",
+            "zero-worktree external map stage",
+            "--repo",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        sub_out.status.success(),
+        "submit --map stderr: {}",
+        String::from_utf8_lossy(&sub_out.stderr)
+    );
+
+    let wt_status_1 = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&wt_status_1.stdout)
+            .trim()
+            .is_empty(),
+        "working tree must remain 100% clean during --map staging"
+    );
+
+    let bind_out = Command::new(bin)
+        .args([
+            "space",
+            "bind-oracle",
+            "--slot",
+            "serde_ver",
+            "--value",
+            "v1.0.230",
+            "--repo",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        bind_out.status.success(),
+        "bind-oracle stderr: {}",
+        String::from_utf8_lossy(&bind_out.stderr)
+    );
+
+    let wt_status_2 = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&wt_status_2.stdout)
+            .trim()
+            .is_empty(),
+        "working tree must remain 100% clean after bind-oracle prior to CAS promotion"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/config.rs"))
+        .unwrap()
+        .contains("DEFERRED_ORACLE_SLOT"));
+
+    let int_out = Command::new(bin)
+        .args(["space", "integrate", "--sync-worktree", "--repo"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        int_out.status.success(),
+        "integrate stderr: {}",
+        String::from_utf8_lossy(&int_out.stderr)
+    );
+
+    let promoted_cfg = std::fs::read_to_string(repo.join("src/config.rs")).unwrap();
+    let promoted_lib = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(promoted_cfg.contains("\"v1.0.230\""));
+    assert!(!promoted_cfg.contains("DEFERRED_ORACLE_SLOT"));
+    assert!(promoted_lib.contains("resolved_banner"));
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn e2e_speculative_abort_leaves_worktree_and_head_untouched() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_spec_abort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    let repo = base_tmp.join("repo");
+    let ext_scratch = base_tmp.join("ext");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&ext_scratch).unwrap();
+
+    let space = lunasense::AgentGitSpace::open_or_init(&repo, "main").unwrap();
+    let initial_head = space.head_commit().unwrap();
+
+    let slot = space
+        .register_oracle_slot(
+            "oauth_client",
+            "auth_cfg",
+            "src/auth.rs",
+            "DEFERRED_CLIENT_ID",
+        )
+        .unwrap();
+    assert_eq!(slot.slot_id, "oauth_client");
+
+    let focus = space
+        .claim_and_focus(
+            "spec-worker-1",
+            "api_client",
+            "Speculative client build while waiting for user confirmation",
+            vec!["src/client.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+
+    let ext_client = ext_scratch.join("client.rs");
+    std::fs::write(&ext_client, "pub fn connect() -> bool { true }\n").unwrap();
+    space.flush_state().unwrap();
+
+    let map_arg = format!("src/client.rs={}", ext_client.display());
+    assert!(Command::new(bin)
+        .args([
+            "space",
+            "submit",
+            "--agent",
+            "spec-worker-1",
+            "--token",
+            &focus.fencing_token.to_string(),
+            "--map",
+            &map_arg,
+            "--repo",
+        ])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new(bin)
+        .args(["space", "abort", "--agent", "spec-worker-1", "--repo"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
+        .args(["space", "abort", "--slot", "oauth_client", "--repo"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let reopened = lunasense::AgentGitSpace::open_or_init(&repo, "main").unwrap();
+    assert_eq!(reopened.head_commit().unwrap(), initial_head);
+    let st = reopened.status_json();
+    assert_eq!(st.get_u64("active_leases_count"), Some(0));
+    assert_eq!(st.get_u64("oracle_slots_count"), Some(0));
+    assert!(!repo.join("src/client.rs").exists());
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}

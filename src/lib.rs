@@ -31,10 +31,10 @@ pub use json::JsonVal;
 pub use mcp::{write_agent_mcp_configs, McpServer};
 pub use oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
 pub use space::{
-    benchmark_space_vs_worktrees, AgentFocusPacket, AgentGitSpace, FileArtifact, IntentStatus,
-    LeaseConflict, SpaceBenchReport, SpaceEvent, SpaceIntent, SpaceLease, WaveIntegrationReport,
-    WorkerStageReceipt, AGH_COMPAT_STATE_REF, SPACE_STATE_REF, VERIFY_LINEAGE_PREFIX,
-    WORKER_REF_PREFIX,
+    benchmark_space_vs_worktrees, AgentFocusPacket, AgentGitSpace, DeferredOracleSlot,
+    FileArtifact, IntentStatus, LeaseConflict, SpaceBenchReport, SpaceEvent, SpaceIntent,
+    SpaceLease, WaveIntegrationReport, WorkerStageReceipt, AGH_COMPAT_STATE_REF, SPACE_STATE_REF,
+    VERIFY_LINEAGE_PREFIX, WORKER_REF_PREFIX,
 };
 pub use suffix::{crc32_ieee, InputSpan, RawDraftResult, SuffixIndex, MAX_DRAFT_DEPTH, Q16_ONE};
 pub use swarm::{

@@ -355,10 +355,14 @@ impl McpServer {
                         .get_str("path")
                         .ok_or("each file entry requires `path`")?
                         .to_string();
-                    let content = item
-                        .get_str("content")
-                        .ok_or("each file entry requires `content`")?
-                        .to_string();
+                    let content = if let Some(c) = item.get_str("content") {
+                        c.to_string()
+                    } else if let Some(sp) = item.get_str("src_path") {
+                        fs::read_to_string(sp)
+                            .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?
+                    } else {
+                        return Err("each file entry requires `content` or `src_path`".to_string());
+                    };
                     artifacts.push(FileArtifact { path, content });
                 }
                 let receipt = self.space.submit_worker_changes(
@@ -418,6 +422,66 @@ impl McpServer {
                     ),
                     ("diagnostic".to_string(), JsonVal::Str(report.diagnostic)),
                     ("elapsed_ms".to_string(), JsonVal::Num(report.elapsed_ms)),
+                ]))
+            }
+            "space_register_oracle" => {
+                let slot_id = args.get_str("slot_id").ok_or("missing `slot_id`")?;
+                let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
+                let target_path = args.get_str("target_path").ok_or("missing `target_path`")?;
+                let placeholder = args
+                    .get_str("placeholder")
+                    .unwrap_or("DEFERRED_ORACLE_SLOT");
+                let slot = self.space.register_oracle_slot(
+                    slot_id,
+                    module_id,
+                    target_path,
+                    placeholder,
+                )?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("slot_id".to_string(), JsonVal::Str(slot.slot_id)),
+                    ("target_path".to_string(), JsonVal::Str(slot.target_path)),
+                    (
+                        "holder_agent_id".to_string(),
+                        JsonVal::Str(slot.holder_agent_id),
+                    ),
+                    (
+                        "fencing_token".to_string(),
+                        JsonVal::Num(slot.fencing_token as f64),
+                    ),
+                ]))
+            }
+            "space_bind_oracle" => {
+                let slot_id = args.get_str("slot_id").ok_or("missing `slot_id`")?;
+                let val = args.get_str("value");
+                let full_override = match args.get_str("src_path") {
+                    Some(sp) => Some(
+                        fs::read_to_string(sp)
+                            .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?,
+                    ),
+                    None => args.get_str("content").map(ToOwned::to_owned),
+                };
+                let receipt =
+                    self.space
+                        .bind_oracle_slot(slot_id, val, full_override.as_deref())?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("slot_id".to_string(), JsonVal::Str(slot_id.to_string())),
+                    ("git_ref".to_string(), JsonVal::Str(receipt.git_ref)),
+                    ("commit_oid".to_string(), JsonVal::Str(receipt.commit_oid)),
+                ]))
+            }
+            "space_abort" => {
+                let aborted = if let Some(sid) = args.get_str("slot_id") {
+                    self.space.abort_oracle_slot(sid)?
+                } else if let Some(aid) = args.get_str("agent_id") {
+                    self.space.abort_worker(aid)?
+                } else {
+                    return Err("provide `agent_id` or `slot_id`".to_string());
+                };
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("aborted".to_string(), JsonVal::Bool(aborted)),
                 ]))
             }
             "lunasense_draft" => {
@@ -619,6 +683,21 @@ fn build_tools_list() -> JsonVal {
                 "space_submit",
                 "Stage generated files directly into Git object store (refs/lunasense/space/workers/<agent_id>) with zero working-tree locks.",
                 &["agent_id", "fencing_token", "files"],
+            ),
+            tool_descriptor(
+                "space_register_oracle",
+                "Reserve a target file with a DeferredOracleSlot placeholder while slow Computer Use or human confirmation runs in parallel with Wave-0 workers.",
+                &["slot_id", "module_id", "target_path"],
+            ),
+            tool_descriptor(
+                "space_bind_oracle",
+                "Bind the resolved live value (or external file) into a DeferredOracleSlot directly inside Git's object store with zero working-tree touches.",
+                &["slot_id"],
+            ),
+            tool_descriptor(
+                "space_abort",
+                "Abort a speculative worker or oracle slot in < 1ms with zero working-tree cleanup when an external check or confirmation is cancelled.",
+                &[],
             ),
             tool_descriptor(
                 "space_integrate",

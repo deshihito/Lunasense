@@ -31,7 +31,10 @@ fn print_usage() {
            lunasense space init|status|setup [--repo <git_dir>] [--branch main]\n  \
            lunasense space crystallize --module <mod> --sig <signature> [--repo <git_dir>]\n  \
            lunasense space claim --agent <id> --module <mod> [--path <file> ...] [--import <sym> ...] [--goal <txt>] [--repo <git_dir>]\n  \
-           lunasense space submit --agent <id> --token <N> --file <rel_path> [--file <rel_path2> ...] [-m <msg>] [--repo <git_dir>]\n  \
+           lunasense space submit --agent <id> --token <N> [--file <rel_path> ...] [--map <rel_path>=<src_file> ...] [-m <msg>] [--repo <git_dir>]\n  \
+           lunasense space register-oracle --slot <id> --module <mod> --path <rel_path> [--placeholder <tok>] [--repo <git_dir>]\n  \
+           lunasense space bind-oracle --slot <id> [--value <val>] [--from-file <src_file>] [--repo <git_dir>]\n  \
+           lunasense space abort [--agent <id> | --slot <id>] [--repo <git_dir>]\n  \
            lunasense space integrate [--verify <cmd>] [--sync-worktree] [--repo <git_dir>]\n  \
            lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
@@ -421,7 +424,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
 fn cmd_space(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "missing `space` action (init|status|setup|crystallize|claim|submit|integrate)"
+            "missing `space` action (init|status|setup|crystallize|claim|submit|register-oracle|bind-oracle|abort|integrate)"
                 .to_string(),
         );
     };
@@ -434,12 +437,17 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
     let mut agent_id: Option<String> = None;
     let mut sigs: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
+    let mut mapped_files: Vec<(String, PathBuf)> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
     let mut goal = String::from("Implement leased module");
     let mut token: Option<u64> = None;
     let mut message = String::new();
     let mut verify_cmd: Option<String> = None;
     let mut sync_wt = false;
+    let mut slot_id: Option<String> = None;
+    let mut placeholder = String::from("DEFERRED_ORACLE_SLOT");
+    let mut oracle_value: Option<String> = None;
+    let mut from_file: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -471,6 +479,33 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
             "--path" | "--file" => {
                 i += 1;
                 paths.push(rest.get(i).ok_or("missing --path/--file")?.clone());
+            }
+            "--map" => {
+                i += 1;
+                let spec = rest.get(i).ok_or("missing --map <rel_path>=<src_file>")?;
+                let (rel, ext_src) = spec
+                    .split_once('=')
+                    .ok_or("invalid --map format (expected `<rel_path>=<src_file>`)")?;
+                if rel.trim().is_empty() || ext_src.trim().is_empty() {
+                    return Err("invalid --map format (empty path or source file)".to_string());
+                }
+                mapped_files.push((rel.trim().to_string(), PathBuf::from(ext_src.trim())));
+            }
+            "--slot" => {
+                i += 1;
+                slot_id = Some(rest.get(i).ok_or("missing --slot")?.clone());
+            }
+            "--placeholder" => {
+                i += 1;
+                placeholder = rest.get(i).ok_or("missing --placeholder")?.clone();
+            }
+            "--value" => {
+                i += 1;
+                oracle_value = Some(rest.get(i).ok_or("missing --value")?.clone());
+            }
+            "--from-file" => {
+                i += 1;
+                from_file = Some(PathBuf::from(rest.get(i).ok_or("missing --from-file")?));
             }
             "--import" => {
                 i += 1;
@@ -558,15 +593,26 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
         "submit" => {
             let aid = agent_id.ok_or("missing `--agent <id>`")?;
             let tok = token.ok_or("missing `--token <N>`")?;
-            if paths.is_empty() {
-                return Err("missing `--file <rel_path>`".to_string());
+            if paths.is_empty() && mapped_files.is_empty() {
+                return Err(
+                    "missing `--file <rel_path>` or `--map <rel_path>=<src_file>`".to_string(),
+                );
             }
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let mut artifacts = Vec::with_capacity(paths.len());
+            let mut artifacts = Vec::with_capacity(paths.len() + mapped_files.len());
             for rel in &paths {
                 let disk_path = repo_dir.join(rel);
                 let content = fs::read_to_string(&disk_path)
                     .map_err(|e| format!("failed to read {}: {e}", disk_path.display()))?;
+                artifacts.push(FileArtifact {
+                    path: rel.clone(),
+                    content,
+                });
+            }
+            for (rel, ext_path) in &mapped_files {
+                let content = fs::read_to_string(ext_path).map_err(|e| {
+                    format!("failed to read mapped source {}: {e}", ext_path.display())
+                })?;
                 artifacts.push(FileArtifact {
                     path: rel.clone(),
                     content,
@@ -580,6 +626,64 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 escape_json(&receipt.commit_oid),
                 receipt.files_staged
             );
+            Ok(())
+        }
+        "register-oracle" => {
+            let sid = slot_id.ok_or("missing `--slot <id>`")?;
+            let mid = module_id.ok_or("missing `--module <id>`")?;
+            let target = paths
+                .first()
+                .ok_or("missing `--path <rel_path>` for oracle target file")?;
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let slot = space.register_oracle_slot(&sid, &mid, target, &placeholder)?;
+            space.flush_state()?;
+            println!(
+                "{{\"ok\":true,\"slot_id\":\"{}\",\"module_id\":\"{}\",\"target_path\":\"{}\",\"placeholder\":\"{}\",\"holder_agent_id\":\"{}\",\"fencing_token\":{}}}",
+                escape_json(&slot.slot_id),
+                escape_json(&slot.module_id),
+                escape_json(&slot.target_path),
+                escape_json(&slot.placeholder),
+                escape_json(&slot.holder_agent_id),
+                slot.fencing_token
+            );
+            Ok(())
+        }
+        "bind-oracle" => {
+            let sid = slot_id.ok_or("missing `--slot <id>`")?;
+            let override_content = match &from_file {
+                Some(p) => Some(
+                    fs::read_to_string(p)
+                        .map_err(|e| format!("failed to read {}: {e}", p.display()))?,
+                ),
+                None => None,
+            };
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let receipt = space.bind_oracle_slot(
+                &sid,
+                oracle_value.as_deref(),
+                override_content.as_deref(),
+            )?;
+            space.flush_state()?;
+            println!(
+                "{{\"ok\":true,\"slot_id\":\"{}\",\"git_ref\":\"{}\",\"commit_oid\":\"{}\",\"files_staged\":{}}}",
+                escape_json(&sid),
+                escape_json(&receipt.git_ref),
+                escape_json(&receipt.commit_oid),
+                receipt.files_staged
+            );
+            Ok(())
+        }
+        "abort" => {
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let aborted = if let Some(sid) = &slot_id {
+                space.abort_oracle_slot(sid)?
+            } else if let Some(aid) = &agent_id {
+                space.abort_worker(aid)?
+            } else {
+                return Err("missing `--agent <id>` or `--slot <id>` for `space abort`".to_string());
+            };
+            space.flush_state()?;
+            println!("{{\"ok\":true,\"aborted\":{aborted}}}");
             Ok(())
         }
         "integrate" => {

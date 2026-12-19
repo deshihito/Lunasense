@@ -78,6 +78,27 @@ pub struct SpaceIntent {
     pub assignee: Option<String>,
 }
 
+/// Deferred Oracle Slot reserving a target file for a slow external dependency (such as
+/// Computer Use browser actuation, human approval cards, or live API schema checks) while
+/// parallel Wave-0 workers build and stage dependent modules speculatively.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredOracleSlot {
+    /// Unique oracle slot identifier (e.g. `"crates_serde_tag"`).
+    pub slot_id: String,
+    /// Owning module identifier (e.g. `"oracle_config"`).
+    pub module_id: String,
+    /// Exclusively reserved repo-relative file path (e.g. `"src/config.rs"`).
+    pub target_path: String,
+    /// Placeholder token in the baseline file replaced on [`AgentGitSpace::bind_oracle_slot`].
+    pub placeholder: String,
+    /// Bound live value once the external oracle completes, if resolved.
+    pub resolved_value: Option<String>,
+    /// Internal lease holder agent ID (`"oracle:<slot_id>"`) protecting `target_path`.
+    pub holder_agent_id: String,
+    /// Monotonic fencing token bound to the oracle's exclusive file lease.
+    pub fencing_token: u64,
+}
+
 /// Exclusive multi-granularity ownership lease preventing text & symbol collisions before codegen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceLease {
@@ -239,6 +260,7 @@ struct SpaceInner {
     cached_head_commit: String,
     contracts_by_symbol: HashMap<String, ContractCrystal>,
     leases_by_agent: HashMap<String, SpaceLease>,
+    oracle_slots: HashMap<String, DeferredOracleSlot>,
     intents: Vec<SpaceIntent>,
     agent_mailboxes: HashMap<String, Vec<SpaceEvent>>,
     hook_audit_log: Vec<String>,
@@ -607,6 +629,168 @@ impl AgentGitSpace {
     pub fn release_lease(&self, agent_id: &str) -> bool {
         let mut g = self.inner.write().expect("space write");
         g.leases_by_agent.remove(agent_id).is_some()
+    }
+
+    /// Abort a speculative worker cleanly in `< 1 ms`: releases its exclusive lease, resets any
+    /// claimed/staged intents back to `Open`, and deletes `refs/lunasense/space/workers/<agent_id>`
+    /// without touching the repository working tree or `HEAD`.
+    pub fn abort_worker(&self, agent_id: &str) -> Result<bool, String> {
+        let existed = {
+            let mut g = self.inner.write().expect("space write");
+            let removed = g.leases_by_agent.remove(agent_id).is_some();
+            if let Some(slot_id) = agent_id.strip_prefix("oracle:") {
+                g.oracle_slots.remove(slot_id);
+            }
+            for intent in &mut g.intents {
+                if intent.assignee.as_deref() == Some(agent_id)
+                    && matches!(intent.status, IntentStatus::Claimed | IntentStatus::Staged)
+                {
+                    intent.status = IntentStatus::Open;
+                    intent.assignee = None;
+                }
+            }
+            removed
+        };
+        let worker_ref = format!("{WORKER_REF_PREFIX}{}", sanitize_ref_token(agent_id));
+        let _ = run_git(&self.repo_root, &["update-ref", "-d", &worker_ref], None);
+        if existed {
+            self.dispatch_hook("on_worker_aborted", agent_id, &worker_ref);
+        }
+        Ok(existed)
+    }
+
+    /// Abort a registered [`DeferredOracleSlot`] and release its reserved file lease with zero
+    /// working-tree mutations.
+    pub fn abort_oracle_slot(&self, slot_id: &str) -> Result<bool, String> {
+        let holder = {
+            let mut g = self.inner.write().expect("space write");
+            g.oracle_slots
+                .remove(slot_id)
+                .map(|s| s.holder_agent_id)
+                .unwrap_or_else(|| format!("oracle:{slot_id}"))
+        };
+        self.abort_worker(&holder)
+    }
+
+    /// Register a [`DeferredOracleSlot`] before launching a slow external task (such as Computer Use
+    /// browser actuation or a confirmation gate), exclusively reserving `target_path` so parallel
+    /// Wave-0 workers can build and stage sibling modules without colliding.
+    pub fn register_oracle_slot(
+        &self,
+        slot_id: &str,
+        module_id: &str,
+        target_path: &str,
+        placeholder: &str,
+    ) -> Result<DeferredOracleSlot, String> {
+        let clean_slot = slot_id.trim();
+        if clean_slot.is_empty() {
+            return Err("oracle `slot_id` cannot be empty".to_string());
+        }
+        let clean_placeholder = placeholder.trim();
+        if clean_placeholder.is_empty() {
+            return Err("oracle `placeholder` cannot be empty".to_string());
+        }
+        let norm_path = normalize_rel_path(target_path)?;
+        let holder_agent = format!("oracle:{clean_slot}");
+
+        let focus = self
+            .claim_and_focus(
+                &holder_agent,
+                module_id,
+                &format!("Deferred oracle reservation for `{clean_slot}`"),
+                vec![norm_path.clone()],
+                Vec::new(),
+                Vec::new(),
+            )
+            .map_err(|c| c.to_string())?;
+
+        let slot = DeferredOracleSlot {
+            slot_id: clean_slot.to_string(),
+            module_id: module_id.to_string(),
+            target_path: norm_path,
+            placeholder: clean_placeholder.to_string(),
+            resolved_value: None,
+            holder_agent_id: holder_agent,
+            fencing_token: focus.fencing_token,
+        };
+        {
+            let mut g = self.inner.write().expect("space write");
+            g.oracle_slots.insert(clean_slot.to_string(), slot.clone());
+        }
+        self.dispatch_hook("on_oracle_registered", clean_slot, &slot.target_path);
+        Ok(slot)
+    }
+
+    /// Bind a resolved live value (or full replacement file payload) into a [`DeferredOracleSlot`]
+    /// directly inside Git's lock-free object store (`0` working-tree writes), preparing the wave
+    /// for immediate `< 5 ms` synthesis via [`AgentGitSpace::integrate_wave`].
+    pub fn bind_oracle_slot(
+        &self,
+        slot_id: &str,
+        resolved_value: Option<&str>,
+        full_file_override: Option<&str>,
+    ) -> Result<WorkerStageReceipt, String> {
+        let (slot, base_commit) = {
+            let g = self.inner.read().expect("space read");
+            let s = g
+                .oracle_slots
+                .get(slot_id)
+                .cloned()
+                .ok_or_else(|| format!("unknown oracle slot `{slot_id}`"))?;
+            let base = g
+                .leases_by_agent
+                .get(&s.holder_agent_id)
+                .map(|l| l.base_commit.clone())
+                .unwrap_or_else(|| g.cached_head_commit.clone());
+            (s, base)
+        };
+
+        let rendered_content = if let Some(full) = full_file_override {
+            full.to_string()
+        } else {
+            let val = resolved_value.ok_or_else(|| {
+                format!("`bind_oracle_slot` for `{slot_id}` requires either `resolved_value` or `full_file_override`")
+            })?;
+            let git_spec = format!("{base_commit}:{}", slot.target_path);
+            let template = match run_git(&self.repo_root, &["cat-file", "-p", &git_spec], None) {
+                Ok(blob_txt) => blob_txt,
+                Err(_) => {
+                    fs::read_to_string(self.repo_root.join(&slot.target_path)).map_err(|e| {
+                        format!(
+                            "failed to read baseline template `{}` from Git or disk: {e}",
+                            slot.target_path
+                        )
+                    })?
+                }
+            };
+            if !template.contains(&slot.placeholder) {
+                return Err(format!(
+                    "placeholder `{}` not found in `{}`",
+                    slot.placeholder, slot.target_path
+                ));
+            }
+            template.replace(&slot.placeholder, val)
+        };
+
+        let receipt = self.submit_worker_changes(
+            &slot.holder_agent_id,
+            slot.fencing_token,
+            &[FileArtifact {
+                path: slot.target_path.clone(),
+                content: rendered_content,
+            }],
+            &format!("bind oracle slot `{slot_id}`"),
+        )?;
+
+        {
+            let mut g = self.inner.write().expect("space write");
+            if let Some(entry) = g.oracle_slots.get_mut(slot_id) {
+                entry.resolved_value =
+                    Some(resolved_value.unwrap_or("<full_file_override>").to_string());
+            }
+        }
+        self.dispatch_hook("on_oracle_bound", slot_id, &receipt.commit_oid);
+        Ok(receipt)
     }
 
     /// Propose a mid-flight contract delta on an owned symbol and deliver targeted notifications
@@ -1040,6 +1224,9 @@ impl AgentGitSpace {
             let mut g = self.inner.write().expect("space write");
             for (agent_id, _, _) in &staged_workers {
                 g.leases_by_agent.remove(agent_id);
+                if let Some(slot_id) = agent_id.strip_prefix("oracle:") {
+                    g.oracle_slots.remove(slot_id);
+                }
             }
             for intent in &mut g.intents {
                 if intent.status == IntentStatus::Staged {
@@ -1180,9 +1367,48 @@ impl AgentGitSpace {
                 "active_leases_count".to_string(),
                 JsonVal::Num(leases_arr.len() as f64),
             ),
+            (
+                "oracle_slots_count".to_string(),
+                JsonVal::Num(g.oracle_slots.len() as f64),
+            ),
             ("contracts".to_string(), JsonVal::Arr(contracts_arr)),
             ("leases".to_string(), JsonVal::Arr(leases_arr)),
             ("intents".to_string(), JsonVal::Arr(intents_arr)),
+            (
+                "oracle_slots".to_string(),
+                JsonVal::Arr({
+                    let mut slots: Vec<&DeferredOracleSlot> = g.oracle_slots.values().collect();
+                    slots.sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id));
+                    slots
+                        .into_iter()
+                        .map(|s| {
+                            JsonVal::Obj(vec![
+                                ("slot_id".to_string(), JsonVal::Str(s.slot_id.clone())),
+                                ("module_id".to_string(), JsonVal::Str(s.module_id.clone())),
+                                (
+                                    "target_path".to_string(),
+                                    JsonVal::Str(s.target_path.clone()),
+                                ),
+                                (
+                                    "placeholder".to_string(),
+                                    JsonVal::Str(s.placeholder.clone()),
+                                ),
+                                (
+                                    "resolved_value".to_string(),
+                                    match &s.resolved_value {
+                                        Some(v) => JsonVal::Str(v.clone()),
+                                        None => JsonVal::Null,
+                                    },
+                                ),
+                                (
+                                    "fencing_token".to_string(),
+                                    JsonVal::Num(s.fencing_token as f64),
+                                ),
+                            ])
+                        })
+                        .collect()
+                }),
+            ),
             (
                 "hooks_recorded".to_string(),
                 JsonVal::Num(g.hook_audit_log.len() as f64),
@@ -1425,6 +1651,43 @@ impl AgentGitSpace {
                 ("contracts".to_string(), JsonVal::Arr(contracts)),
                 ("leases".to_string(), JsonVal::Arr(leases)),
                 ("intents".to_string(), JsonVal::Arr(intents)),
+                (
+                    "oracle_slots".to_string(),
+                    JsonVal::Arr(
+                        g.oracle_slots
+                            .values()
+                            .map(|s| {
+                                JsonVal::Obj(vec![
+                                    ("slot_id".to_string(), JsonVal::Str(s.slot_id.clone())),
+                                    ("module_id".to_string(), JsonVal::Str(s.module_id.clone())),
+                                    (
+                                        "target_path".to_string(),
+                                        JsonVal::Str(s.target_path.clone()),
+                                    ),
+                                    (
+                                        "placeholder".to_string(),
+                                        JsonVal::Str(s.placeholder.clone()),
+                                    ),
+                                    (
+                                        "resolved_value".to_string(),
+                                        match &s.resolved_value {
+                                            Some(v) => JsonVal::Str(v.clone()),
+                                            None => JsonVal::Null,
+                                        },
+                                    ),
+                                    (
+                                        "holder_agent_id".to_string(),
+                                        JsonVal::Str(s.holder_agent_id.clone()),
+                                    ),
+                                    (
+                                        "fencing_token".to_string(),
+                                        JsonVal::Num(s.fencing_token as f64),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ])
             .to_json_string()
         };
@@ -1538,6 +1801,33 @@ impl AgentGitSpace {
                     status: IntentStatus::from_str(item.get_str("status").unwrap_or("open")),
                     assignee: item.get_str("assignee").map(ToOwned::to_owned),
                 });
+            }
+        }
+        if let Some(oarr) = parsed.get("oracle_slots").and_then(JsonVal::as_arr) {
+            g.oracle_slots.clear();
+            for item in oarr {
+                let sid = item.get_str("slot_id").unwrap_or_default().to_string();
+                if sid.is_empty() {
+                    continue;
+                }
+                g.oracle_slots.insert(
+                    sid.clone(),
+                    DeferredOracleSlot {
+                        slot_id: sid.clone(),
+                        module_id: item.get_str("module_id").unwrap_or_default().to_string(),
+                        target_path: item.get_str("target_path").unwrap_or_default().to_string(),
+                        placeholder: item
+                            .get_str("placeholder")
+                            .unwrap_or("DEFERRED_ORACLE_SLOT")
+                            .to_string(),
+                        resolved_value: item.get_str("resolved_value").map(ToOwned::to_owned),
+                        holder_agent_id: item
+                            .get_str("holder_agent_id")
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("oracle:{sid}")),
+                        fencing_token: item.get_u64("fencing_token").unwrap_or(1),
+                    },
+                );
             }
         }
         Ok(())
