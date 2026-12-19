@@ -1,6 +1,7 @@
 # AGENTS.md — Lunasense `v0.5.0` Universal Multi-Agent Contract
 
-> **Scope**: Repository-root contract automatically loaded by **OpenAI Codex CLI**, **Claude Code**, **Cursor**, and **Gemini CLI / Gemini subagent harness**.
+> **100% Runtime-Agnostic CLI Design (Zero Vendor / Cloud Lock-In)**: `Lunasense` + `deshihito/AgentGithub` (`agh` `v0.2.1`) works identically across **Claude Code** (`CLAUDE.md` + `.mcp.json`), **OpenAI Codex CLI** (`AGENTS.md`), **Cursor** (`.mcp.json` + `AGENTS.md`), and **Gemini CLI** (`.gemini/settings.json` + `AGENTS.md`).
+> Running `lunasense space setup --zero-shot --repo .` automatically scaffolds `.mcp.json`, `.gemini/settings.json`, `AGENTS.md`, and `CLAUDE.md` (via `render_zero_shot_claude_md` / `render_zero_shot_agents_md`), preserving existing files unless `--force-agents-md` is passed.
 > Every AI coding agent inspecting this repository MUST follow these rules on the first turn to reproduce genuine parallel Wave-0 execution with `Lunasense AgentGitSpace` (inner loop) and `deshihito/AgentGithub` `agh` v0.2.1 (outer loop).
 
 ---
@@ -10,15 +11,18 @@
 - **FORBIDDEN**: Simulating multiple workers (`worker-1`, `worker-2`, …) sequentially inside a single agent turn or single process and labeling the output as "parallel multi-agent execution".
 - **MANDATORY**: Whenever a task touches **`>= 2` orthogonal modules or disjoint file sets**, the orchestrator **MUST**:
   1. Acquire exclusive pre-write leases via `lunasense space claim` (one lease per worker, receiving a monotonic `fencing_token`).
-  2. Spawn **real parallel subagents / independent worker processes** in Wave 0 (e.g., Claude Code parallel `Task` tool calls, Gemini parallel subagent invocations, Codex parallel background sessions, or Cursor parallel agent panes).
+  2. Spawn **real parallel subagents / independent worker processes** in Wave 0 (e.g., Claude Code parallel `Task` tool calls, OpenAI Codex CLI parallel background sessions, Cursor parallel agent panes, or Gemini CLI parallel subagent invocations).
   3. Pass each worker **only** its assigned `fencing_token`, leased file list, and 1-hop `rendered_prompt` — never dumping the whole repo.
 
-## Hard Rule #2 — Zero Shared-Worktree Contention (`--map` / `src_path` Object-Store Staging)
+## Hard Rule #2 — Zero Shared-Worktree Contention (`--map` / `src_path` Object-Store Staging + Mechanical Guard)
 
 - **FORBIDDEN**: Parallel workers editing files directly inside the shared repository working tree (causes dirty-tree races, partial reads, and merge conflicts).
 - **MANDATORY**: Every worker writes its edited files into its own **isolated scratch directory** (e.g., `/tmp/ls_worker_<agent_id>/` or its harness sandbox directory) and stages directly into `.git/objects` via:
   - **CLI**: `lunasense space submit --agent <id> --token <N> --map <repo_rel_path>=<isolated_scratch_file>`
   - **MCP**: `space_submit` with `src_path` pointing at the isolated scratch file.
+- **Mechanical Anti-Cheating Worktree Guard**: `AgentGitSpace::ensure_leased_worktree_clean(strict_all_tracked: bool)` enforces isolation mechanically at integration time:
+  - Any `--sync-worktree` integration **automatically rejects** dirty working-tree modifications on leased file paths.
+  - Passing `--strict-clean-worktree` (MCP: `strict_clean_worktree: true`) rejects integration if **any tracked file** in the repository worktree is dirty.
 - All staging goes straight into Git's content-addressable object store (`git hash-object -w`, `refs/lunasense/space/*`, mirrored to `refs/agh/swarm/state`). Only the orchestrator updates the working tree via `--sync-worktree` after clean-room verification passes.
 
 ---
@@ -30,7 +34,7 @@ Copy and run these exact steps verbatim (replace `<repo>` with `.` or your repos
 ### Step 1 — Orchestrator Setup, Crystallize & Exclusive Leases
 
 ```bash
-# Optional: emit the zero-shot MCP/agent config & print live orchestration guide
+# Emit .mcp.json, .gemini/settings.json, AGENTS.md, and CLAUDE.md (non-clobber unless --force-agents-md)
 lunasense space setup --zero-shot --repo <repo>
 lunasense space guide
 
@@ -84,14 +88,16 @@ Once all Wave-0 workers return their `WorkerStageReceipt` JSON (`commit_oid`, `g
 ```bash
 lunasense space integrate --repo <repo> --branch <branch> \
   --verify "cargo test --all-targets" \
+  --strict-clean-worktree \
   --sync-worktree
 ```
 
 What `integrate` executes atomically:
-1. **`< 50 µs` UNSAT Pre-Gate**: Checks leased path/symbol disjointness and contract constraints before touching Git or `rustc`.
-2. **In-Memory Tree Synthesis**: Merges all $N$ worker commits via `git update-index --index-info` and `git merge-tree --write-tree` (no duplicate worktrees).
-3. **Clean-Room Verification**: Runs `--verify` against the synthesized tree; on compile/test failure, pinpoints the culprit worker and deposits ACO anti-pheromone.
-4. **Atomic Ref Advance**: Commits via `git update-ref --stdin` and syncs the working tree only after verification passes.
+1. **Mechanical Worktree Guard (`ensure_leased_worktree_clean`)**: Automatic dirty-worktree rejection on leased paths during `--sync-worktree`, plus full tracked-file check when `--strict-clean-worktree` is set (MCP: `strict_clean_worktree: true`).
+2. **`< 50 µs` UNSAT Pre-Gate**: Checks leased path/symbol disjointness and contract constraints before touching Git or `rustc`.
+3. **In-Memory Tree Synthesis**: Merges all $N$ worker commits via `git update-index --index-info` and `git merge-tree --write-tree` (no duplicate worktrees).
+4. **Clean-Room Verification**: Runs `--verify` against the synthesized tree; on compile/test failure, pinpoints the culprit worker and deposits ACO anti-pheromone.
+5. **Atomic Ref Advance**: Commits via `git update-ref --stdin` and syncs the working tree only after verification passes.
 
 ### Step 4 — `AgentGithub` (`agh` v0.2.1) Outer-Loop Governance Interop
 
@@ -100,15 +106,21 @@ What `integrate` executes atomically:
 [`deshihito/AgentGithub`](https://github.com/deshihito/AgentGithub) (`agh` v0.2.1) is the **local-first outer-loop governance forge** (`refs/agh/*`, `.git/agh/cache.redb`):
 
 ```bash
-# 1. Install agh v0.2.1 (prebuilt release binary or from source)
+# 1. Install agh v0.2.1 (glibc-safe / architecture fallback for Ubuntu 22.04 glibc 2.35+)
 TAG="$(gh release view --repo deshihito/AgentGithub --json tagName -q .tagName)"
-gh release download "$TAG" --repo deshihito/AgentGithub \
-  --pattern "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz" --pattern "SHA256SUMS.txt"
-grep "x86_64-unknown-linux-gnu" SHA256SUMS.txt | sha256sum -c -
-tar -xzf "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
-install -m 0755 agh ~/.local/bin/agh
-# Or from source (requires Rust 1.85+ / Git 2.38+):
-#   cargo install --git https://github.com/deshihito/AgentGithub agh-cli
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)  ARCH="x86_64-unknown-linux-gnu";  SUM="sha256sum -c -" ;;
+  Darwin-arm64)  ARCH="aarch64-apple-darwin";      SUM="shasum -a 256 -c -" ;;
+  *)             ARCH="" ;;
+esac
+if [ -n "$ARCH" ] && gh release download "$TAG" --repo deshihito/AgentGithub \
+    --pattern "agh-${TAG}-${ARCH}.tar.gz" --pattern "SHA256SUMS.txt"; then
+  grep "$ARCH" SHA256SUMS.txt | $SUM
+  tar -xzf "agh-${TAG}-${ARCH}.tar.gz" && install -m 0755 agh ~/.local/bin/agh
+fi
+# Automatic fallback if binary fails on older glibc (e.g., Ubuntu 22.04 glibc 2.35 vs GLIBC_2.39) or unsupported arch:
+~/.local/bin/agh --version >/dev/null 2>&1 || \
+  cargo install --git https://github.com/deshihito/AgentGithub agh-cli
 
 # 2. Initialize refs/agh/* and configure your coding client MCP server + hooks
 agh init
@@ -149,6 +161,7 @@ Every commit and Wave-0 integration MUST satisfy all three invariants:
 
 ## Related Documentation
 
+- [`CLAUDE.md`](./CLAUDE.md) — Claude Code Turn-0 entrypoint (`@AGENTS.md` + parallel `Task` recipe)
 - [`README.md`](./README.md) — Overview, benchmarks, and quick start
 - [`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md) / [`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md) — Full zero-shot multi-agent playbook (EN / JA)
 - [`docs/SPEC_V0_5_0.md`](./docs/SPEC_V0_5_0.md) / [`docs/SPEC_V0_5_0.ja.md`](./docs/SPEC_V0_5_0.ja.md) — `v0.5.0` Babelea-Fusion specification (EN / JA)

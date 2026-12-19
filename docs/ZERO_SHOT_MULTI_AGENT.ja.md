@@ -6,7 +6,7 @@
 - **連携フォージ**: `deshihito/AgentGithub`（`agh` `v0.2.1`）
 - **関連仕様書**: [`docs/SPEC_V0_5_0.md`](./SPEC_V0_5_0.md) | [`docs/SPEC_V0_5_0.ja.md`](./SPEC_V0_5_0.ja.md)
 
-本プレイブックは、任意の自律コーディング・ハーネス（**Gemini Subagents**、**Claude Code**、**Gemini CLI**、**OpenAI Codex CLI**、**Cursor**、またはマルチプロセス CLI ワーカー）が、人間の細かな介入なしに **ワーキングツリー競合 0%**、**150 µs 未満の反実仮想ブラスト半径検査**、および **`AgentGithub`（`agh`）との 2 層連携** を備えた **本物の Wave-0 並列マルチエージェント開発** をゼロショットで実行するための手順書です。
+本プレイブックは、任意のローカルまたはクラウド CLI コーディング・エージェント（**Claude Code**、**OpenAI Codex CLI**、**Cursor**、**Gemini CLI**、またはマルチプロセス CLI ワーカー — **100% ランタイム非依存・特定ベンダー／クラウドへのロックインなし**）が、人間の細かな介入なしに **ワーキングツリー競合 0%**、**150 µs 未満の反実仮想ブラスト半径検査**、および **`AgentGithub`（`agh`）との 2 層連携** を備えた **本物の Wave-0 並列マルチエージェント開発** をゼロショットで実行するための手順書です。
 
 ---
 
@@ -26,7 +26,18 @@ Lunasense および `AgentGithub` のすべての協調メタデータは Git �
 | `refs/agh/lineage/*` | `agh lineage` | `agh plan-queue` が参照する競合・検証リネージ記録。 |
 | `.git/lunasense/hooks.toml` または `.git/agh/hooks.toml` | 共通フック・ディスパッチ | `on_contract_crystallized`、`on_intent_created`、`on_lease_claimed`、`on_worker_aborted`、`on_oracle_registered`、`on_oracle_bound`、`on_contract_delta`、`on_constraint_registered`、`on_worker_staged`、`on_wave_integrated` の各イベントで発火するローカルフック設定。 |
 
-> **原子性・フェンシング保証**: `space claim` は毎回単調増加する `fencing_token` を発行します。`space submit` は古いトークンによるゾンビ書き込みを拒否し、`space integrate` はメモリ内 `git merge-tree --write-tree` とクリーンルーム検証コマンドの両方が成功した場合にのみ `refs/heads/<target_branch>` を前進させます。
+> **原子性・フェンシング保証**: `space claim` は毎回単調増加する `fencing_token` を発行します。`space submit` は古いトークンによるゾンビ書き込みを拒否し、`space integrate` は `ensure_leased_worktree_clean`（`--strict-clean-worktree` / リース対象パスの汚れ検知）、メモリ内 `git merge-tree --write-tree`、およびクリーンルーム検証コマンドのすべてが成功した場合にのみ `refs/heads/<target_branch>` を前進させます。
+
+### 0.1 ランタイム非依存クライアント対応マトリクス（ロックインなし）
+
+`lunasense space setup --zero-shot --repo .` は `.mcp.json`・`.gemini/settings.json`・`AGENTS.md`・`CLAUDE.md`（`render_zero_shot_claude_md(repo_name, lunasense_bin)` および `render_zero_shot_agents_md()`）を一括生成します（既存ファイルは `--force-agents-md` 指定時を除き保護）。
+
+| コーディング・クライアント | 自動読み込みエントリポイント | MCP 設定パス | 並列ワーカー実行機構 | 期待ローカル高速化・昇格 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | `CLAUDE.md`（`@AGENTS.md` 自動取り込み） | `.mcp.json` | 同一ターン内での並列 `Task` サブエージェント呼び出し | `4×–8×` 高速化 + ネイティブ `git push` / `agh promote` |
+| **OpenAI Codex CLI** | `AGENTS.md` | CLI（`lunasense` / `mcp`） | 並列バックグラウンド Codex CLI セッション | `4×–8×` 高速化 + ネイティブ `git push` / `agh promote` |
+| **Cursor** | `AGENTS.md` | `.mcp.json` | 並列 Cursor エージェントペイン / バックグラウンド実行 | `4×–8×` 高速化 + ネイティブ `git push` / `agh promote` |
+| **Gemini CLI** | `AGENTS.md` | `.gemini/settings.json` | 並列サブエージェント起動 / マルチプロセス・シェル | `4×–8×` 高速化 + ネイティブ `git push` / `agh promote` |
 
 ---
 
@@ -41,20 +52,20 @@ Lunasense および `AgentGithub` のすべての協調メタデータは Git �
 | 1 つのエージェントが同じシェル内で `worker-a` / `worker-b` / `worker-c` の `claim` を直列実行する | 実行時間が短縮されず、共有コンテキストが他モジュールへ混入し、単一エージェントの盲点を全モジュールが共有する | `1` つの親オーケストレーターが `crystallize` + `claim` を行い、**`N >= 2` 個の独立した Subagent / MCP プロセス** を並列起動する |
 | 複数ワーカーが共有リポジトリのワーキングツリーを直接編集する | レースコンディション、途中書き込み、`index.lock` 競合、`git diff` の汚染 | 各ワーカーは **自分専用の隔離スクラッチディレクトリのみ** に書き込み、`--map <rel_path>=<isolated_scratch_file>`（または MCP `src_path`）でステージングする |
 | 兄弟モジュールのソース全文を毎回のプロンプトに貼り付ける | コンテキスト肥大化、プロンプトキャッシュ無効化、古いシグネチャへのドリフト | 安定したタスク接頭辞の末尾に、コンパクトな **1-hop `rendered_prompt` ブロック**（`[Lunasense AgentGit Shared Space ...]`）のみを注入する |
-| テストファイルが書き換えられた実ワーキングツリー上で `cargo test` を実行する | 報酬ハッキングや未追跡ファイルによる偽陽性 | クリーンルーム `space integrate --verify "..."`（内側ループ）＋ Admin 分離 `agh verify gate`（外側ループ）で検証する |
+| テストファイルが書き換えられた実ワーキングツリー上で `cargo test` を実行する | 報酬ハッキングや未追跡ファイルによる偽陽性 | クリーンルーム `space integrate --strict-clean-worktree --verify "..."`（内側ループ、`ensure_leased_worktree_clean` で機械的強制）＋ Admin 分離 `agh verify gate`（外側ループ）で検証する |
 
 ### 1.2 オーケストレーター向け一人芝居防止ルール
 
 1. **所有境界を先に結晶化する**: 共有公開シグネチャ（`struct` / `enum` / `trait` / `fn`）を `lunasense space crystallize` で確定する前にワーカーを起動しない。
 2. **1 プロセス = 1 リース = 1 `fencing_token`**: 各サブエージェントには自身の `agent_id`、`fencing_token`、リース対象ファイル一覧、隔離スクラッチパスのみを渡す。
-3. **ワーカーから `<shared_repo>` を直接編集させない**: ワーカーは `<scratch>/<agent_id>/...` に出力し、`lunasense space submit --map` または MCP `space_submit`（`src_path`）経由のみで提出する。
+3. **ワーカーから `<shared_repo>` を直接編集させない**: ワーカーは `<scratch>/<agent_id>/...` に出力し、`lunasense space submit --map` または MCP `space_submit`（`src_path`）経由のみで提出する。これは `AgentGitSpace::ensure_leased_worktree_clean(strict_all_tracked: bool)`（`--strict-clean-worktree` / MCP `strict_clean_worktree: true`、および `--sync-worktree` 時のリース対象パス自動汚れ検知）で機械的に強制される。
 4. **Wave ごとの統合は 1 回だけ**: `lunasense space integrate` を実行できるのは親オーケストレーター（または Review ロールの MCP エージェント）のみ。
 
 ---
 
-## 2. レシピ A — サブエージェント・ハーネス協調（Gemini Subagents / マルチプロセス CLI ワーカー）
+## 2. レシピ A — サブエージェント・ハーネス協調（Claude Code `Task` / Codex / Cursor / Gemini Subagents）
 
-1 つの親オーケストレーターが、同一ディスク上の Git リポジトリを共有する `N >= 2` 個の独立サブエージェントプロセス（Gemini サブエージェント、バックグラウンド CLI エージェント、並列 CI ランナーなど）を起動する場合の手順です。
+1 つの親オーケストレーターが、同一ディスク上の Git リポジトリを共有する `N >= 2` 個の独立サブエージェントプロセス（Claude Code 並列 `Task` サブエージェント、Codex バックグラウンド CLI、Cursor 並列エージェント、Gemini サブエージェント、並列 CI ランナーなど）を起動する場合の手順です。
 
 ### Step 1: 親オーケストレーターによる初期化・契約結晶化・制約登録
 
@@ -119,17 +130,17 @@ LUNASENSE="${LUNASENSE:-$HOME/.local/bin/lunasense}"
 ### Step 3: Prompt-Cache-Safe 末尾ブロックと `--map` を用いた並列ディスパッチ
 
 両サブエージェントを **同時に並列起動** します（1 シェル内での直列実行は禁止）。各サブエージェントへ以下を渡します:
-1. 隔離スクラッチディレクトリ（例: `/tmp/scratch/worker-codec`、`/tmp/scratch/worker-router`）。
+1. 隔離スクラッチディレクトリ（例: `/tmp/ls_worker_worker-codec`、`/tmp/ls_worker_worker-router`）。
 2. `rendered_prompt` 内の `[Lunasense AgentGit Shared Space ...]` 末尾ブロック。
 3. Git オブジェクトストア（`refs/lunasense/space/workers/<agent_id>`）へ直接ステージングするための `lunasense space submit --map` コマンド。
 
 **サブエージェント 2（`worker-router`）** へのディスパッチプロンプト例:
 
 ```text
-隔離スクラッチディレクトリ `/tmp/scratch/worker-router/` のみに書き込んでください。
+隔離スクラッチディレクトリ `/tmp/ls_worker_worker-router/` のみに書き込んでください。
 `/abs/path/to/my-repo` を直接編集しないでください。
 
-`/tmp/scratch/worker-router/router.rs` に `dispatch_packet` を実装し、
+`/tmp/ls_worker_worker-router/router.rs` に `dispatch_packet` を実装し、
 以下のコマンドで Lunasense のロックフリー Git オブジェクトストアへステージングしてください:
 
   ~/.local/bin/lunasense space submit \
@@ -137,7 +148,7 @@ LUNASENSE="${LUNASENSE:-$HOME/.local/bin/lunasense}"
     --branch feat/wave0-pipeline \
     --agent worker-router \
     --token 2 \
-    --map src/router.rs=/tmp/scratch/worker-router/router.rs \
+    --map src/router.rs=/tmp/ls_worker_worker-router/router.rs \
     -m "feat(router): implement dispatch_packet against codec contract"
 
 返却された JSON レシート（`git_ref`、`commit_oid`、`files_staged`）を報告してください。
@@ -190,37 +201,39 @@ Owned Active Contracts (implement exact signatures):
 - `refs/lunasense/space/state` を一切変更せず、また兄弟エージェントへノイズを送らずに、`1..=3` ホップの影響呼び出し元シンボル（`SymbolMaskBank`）と `[UNSAT #cA vs #cB]` 最小充足不能コア（MUC）を返します。
 - `--budget`（`100..=500` トークン）で下流ワーカーへの通知量を上限管理できます。
 
-### Step 6: オーケストレーターによる Wave 統合（`integrate --verify --sync-worktree`）
+### Step 6: オーケストレーターによる Wave 統合（`integrate --verify --strict-clean-worktree --sync-worktree`）
 
 全 Wave-0 ワーカー（およびオラクル・スロット）のステージング完了後、単一パス N-way メモリ内マージ＋クリーンルーム検証を実行します。
 
 ```bash
 "$LUNASENSE" space integrate --repo "$REPO" --branch "$BRANCH" \
   --verify "cargo test --all-targets" \
+  --strict-clean-worktree \
   --sync-worktree
 ```
 
 動作フロー:
-1. **クリーンルーム前高速失敗ゲート（`< 50 µs`）**: 全 `staged_blobs` に跨がる制約の充足可能性を検査。`UNSAT` 時は `refs/heads/<branch>` を一切触らず即中断し、MUC トレースを `refs/lunasense/verify/runs/wave-<N>` に記録します。
-2. **メモリ内 N-way 合成**: `git update-index --index-info` ＋ `git merge-tree --write-tree` で全 `refs/lunasense/space/workers/*` の blob を統合。
-3. **フェイルクローズ・クリーンルーム検証**: 隔離一時ディレクトリへマージツリーを展開し、`--verify` を実行。**`passed == true` の場合のみ** `refs/heads/<branch>` を前進させ、`--sync-worktree` でワーキングツリーを同期します。
+1. **機械的ダーティ・ワーキングツリー拒否（`ensure_leased_worktree_clean`）**: `--sync-worktree` 時はリース対象パスの変更を自動拒否し、`--strict-clean-worktree`（MCP: `strict_clean_worktree: true`）指定時は **全追跡ファイル** の変更を拒否します。
+2. **クリーンルーム前高速失敗ゲート（`< 50 µs`）**: 全 `staged_blobs` に跨がる制約の充足可能性を検査。`UNSAT` 時は `refs/heads/<branch>` を一切触らず即中断し、MUC トレースを `refs/lunasense/verify/runs/wave-<N>` に記録します。
+3. **メモリ内 N-way 合成**: `git update-index --index-info` ＋ `git merge-tree --write-tree` で全 `refs/lunasense/space/workers/*` の blob を統合。
+4. **フェイルクローズ・クリーンルーム検証**: 隔離一時ディレクトリへマージツリーを展開し、`--verify` を実行。**`passed == true` の場合のみ** `refs/heads/<branch>` を前進させ、`--sync-worktree` でワーキングツリーを同期します。
 
 ---
 
-## 3. レシピ B — マルチクライアント MCP スウォーム（Claude Code + Gemini CLI + Codex CLI + Cursor 同時接続）
+## 3. レシピ B — マルチクライアント MCP スウォーム（Claude Code + OpenAI Codex CLI + Cursor + Gemini CLI 同時接続）
 
 異種の AI コーディングクライアントを同一リポジトリへ同時接続する場合の手順です。
 
 ### 3.1 ワンコマンド・クライアント設定（`space setup`）
 
 ```bash
-# .mcp.json（Claude Code / Cursor）と .gemini/settings.json（Gemini CLI）を生成
-# v0.5.0+ `--zero-shot` 対応ビルドでは未作成時に AGENTS.md も生成
+# .mcp.json（Claude Code / Cursor）、.gemini/settings.json（Gemini CLI）、
+# AGENTS.md（共通契約）、および CLAUDE.md（@AGENTS.md 自動取り込み）を生成
 lunasense space setup --zero-shot --repo .
 ```
 
 > **既存ファイル保護（`--zero-shot` と `--force-agents-md`）**:
-> `lunasense space setup --zero-shot --repo .` は `render_zero_shot_agents_md()`（`src/mcp.rs`）を呼び出し、**`AGENTS.md` が未作成の場合のみ** 新規生成して既存リポジトリの規約を保護します。既存の `AGENTS.md` を上書き再生成する場合は `--force-agents-md` を追加し、標準出力や JSON で規約全文を参照する場合は `lunasense space guide [--json]` を実行してください。
+> `lunasense space setup --zero-shot --repo .` は `render_zero_shot_agents_md()` および `render_zero_shot_claude_md(repo_name, lunasense_bin)`（`src/mcp.rs`）を呼び出し、**`AGENTS.md` / `CLAUDE.md` が未作成の場合のみ** 新規生成して既存リポジトリの規約を保護します。既存ファイルを上書き再生成する場合は `--force-agents-md` を追加し、標準出力や JSON で規約全文を参照する場合は `lunasense space guide [--json]` を実行してください。
 
 生成される `.mcp.json` / `.gemini/settings.json`（`src/mcp.rs` の `write_agent_mcp_configs` 出力）:
 
@@ -263,7 +276,7 @@ lunasense serve --index repo.lsidx --repo . --branch main --addr 127.0.0.1:18765
 - `POST /space/abort`
 - `POST /space/what-if`
 - `POST /space/add-constraint`
-- `POST /space/integrate`（`partial: true` による健全ワーカーの1パス部分昇格に対応）
+- `POST /space/integrate`（`partial: true` と `strict_clean_worktree: true` に対応）
 - `POST /space/verify-mux`（K候補を単一 `rustc` で一括検証する Super-Crate 多重検証器）
 - `POST /graft-bin`（ゼロ JSON バイナリ IPC フレーム: `LGBQ` リクエスト -> `LGBR` レスポンス）
 
@@ -302,7 +315,7 @@ MCP クライアントが `lunasense mcp serve` に接続すると、サーバ�
 | 8 | `space_register_oracle` | `slot_id`, `module_id`, `target_path` | 低速外部タスク中に対象ファイルを `DeferredOracleSlot` で排他予約。 | `< 1 µs` RAM |
 | 9 | `space_bind_oracle` | `slot_id`（+ `value` / `src_path` / `content`） | 解決済みオラクル値を Git オブジェクトストアへ直接バインド。 | worktree ゼロ |
 | 10 | `space_abort` | `agent_id` または `slot_id` | 投機ワーカーまたはオラクル・スロットを中止し、worker ref を削除。 | `< 1 ms` |
-| 11 | `space_integrate` | *(なし; 任意 `verify_cmd`, `sync_worktree`)* | 全ステージ ref を `git merge-tree --write-tree` で合成し、クリーンルーム検証通過時のみ target ref を前進。 | Wave ゲート |
+| 11 | `space_integrate` | *(なし; 任意 `verify_cmd`, `strict_clean_worktree`, `sync_worktree`)* | ダーティ・ワーキングツリーを拒否し、全ステージ ref を `git merge-tree --write-tree` で合成、クリーンルーム検証通過時のみ target ref を前進。 | Wave ゲート |
 | 12 | `lunasense_draft` | `prefix` | `.lsidx` から `G4` 安全ゲート付き Epistemic Push-MTP 継続を取得。 | `< 5 µs` |
 | 13 | `lunasense_graft` | *(任意 `prefix` / `prefix_tokens`, `mtp_branches`)* | `<= 128` ノード `GraftedDraftTree` ＋ `128` ビット因果ツリーマスクを合成。 | `< 20 µs` |
 | 14 | `lunasense_dfa_mask` | `agent_id`（+ 任意 `state`, `recent`） | `25,000B` `ContractDecodingDfa` 許可語彙ビットマスクと負の抗フェロモン隔離を評価。 | `< 15 µs` |
@@ -320,10 +333,10 @@ MCP クライアントが `lunasense mcp serve` に接続すると、サーバ�
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"space_what_if","arguments":{"change":"sig:encode_frame=pub fn encode_frame(payload: &[u8], strict_crc: bool) -> Vec<u8>","budget_tokens":250,"max_caller_hops":3}}}
 
 // 3. 隔離スクラッチファイルを `src_path` で提出（巨大な inline `content` 文字列より推奨）
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"space_submit","arguments":{"agent_id":"cursor-ui","fencing_token":3,"message":"feat(ui): render status badge","files":[{"path":"src/ui.rs","src_path":"/tmp/scratch/cursor-ui/ui.rs"}]}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"space_submit","arguments":{"agent_id":"cursor-ui","fencing_token":3,"message":"feat(ui): render status badge","files":[{"path":"src/ui.rs","src_path":"/tmp/ls_worker_cursor-ui/ui.rs"}]}}}
 
-// 4. オーケストレーターによるフェイルクローズ Wave 統合
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"space_integrate","arguments":{"verify_cmd":"cargo test --all-targets","sync_worktree":true}}}
+// 4. オーケストレーターによるフェイルクローズ Wave 統合（機械的ダーティ・ワーキングツリー拒否付き）
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"space_integrate","arguments":{"verify_cmd":"cargo test --all-targets","strict_clean_worktree":true,"sync_worktree":true}}}
 ```
 
 ---
@@ -332,37 +345,36 @@ MCP クライアントが `lunasense mcp serve` に接続すると、サーバ�
 
 `lunasense space`（内側マイクロ秒 Wave-0 合成）と `deshihito/AgentGithub`（`agh` `v0.2.1`、外側 Git ネイティブフォージ統治）を組み合わせることで、GitHub API レート制限 0 かつ報酬ハッキング耐性のある自律開発ループを実現できます。
 
-### 4.1 `agh` v0.2.1 ワンコマンド導入（`SHA256SUMS.txt` 検証付き）
+### 4.1 `agh` v0.2.1 ワンコマンド導入（`SHA256SUMS.txt` 検証＋`glibc` 自動フォールバック）
 
-`deshihito/AgentGithub` GitHub Releases にて Linux（`x86_64-unknown-linux-gnu`）、macOS Apple Silicon（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）向けバイナリが配布されています。
+`deshihito/AgentGithub` GitHub Releases にて Linux（`x86_64-unknown-linux-gnu`）、macOS Apple Silicon（`aarch64-apple-darwin`）、Windows（`x86_64-pc-windows-msvc`）向けバイナリが配布されています。Ubuntu 22.04（`glibc 2.35`）等の古いコンテナで `GLIBC_2.39` エラーが出た場合は自動的にソースビルドへフォールバックします:
 
 ```bash
-# Linux (x86_64)
+# Linux x86_64 / macOS Apple Silicon (aarch64-apple-darwin) 自動判定
 TAG="$(gh release view --repo deshihito/AgentGithub --json tagName -q .tagName)"
-gh release download "$TAG" --repo deshihito/AgentGithub \
-  --pattern "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz" --pattern "SHA256SUMS.txt"
-grep "x86_64-unknown-linux-gnu" SHA256SUMS.txt | sha256sum -c -
-tar -xzf "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
-install -m 0755 agh ~/.local/bin/agh
-agh --version
-
-# macOS (Apple Silicon)
-# TAG="$(gh release view --repo deshihito/AgentGithub --json tagName -q .tagName)"
-# gh release download "$TAG" --repo deshihito/AgentGithub \
-#   --pattern "agh-${TAG}-aarch64-apple-darwin.tar.gz" --pattern "SHA256SUMS.txt"
-# grep "aarch64-apple-darwin" SHA256SUMS.txt | shasum -a 256 -c -
-# tar -xzf "agh-${TAG}-aarch64-apple-darwin.tar.gz"
-# install -m 0755 agh /usr/local/bin/agh
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)  ARCH="x86_64-unknown-linux-gnu";  SUM="sha256sum -c -" ;;
+  Darwin-arm64)  ARCH="aarch64-apple-darwin";      SUM="shasum -a 256 -c -" ;;
+  *)             ARCH="" ;;
+esac
+if [ -n "$ARCH" ] && gh release download "$TAG" --repo deshihito/AgentGithub \
+    --pattern "agh-${TAG}-${ARCH}.tar.gz" --pattern "SHA256SUMS.txt"; then
+  grep "$ARCH" SHA256SUMS.txt | $SUM
+  tar -xzf "agh-${TAG}-${ARCH}.tar.gz"
+  install -m 0755 agh ~/.local/bin/agh
+fi
+# glibc / アーキテクチャ自動フォールバック（要 Rust 1.85+ / Git 2.38+）:
+~/.local/bin/agh --version >/dev/null 2>&1 || \
+  cargo install --git https://github.com/deshihito/AgentGithub agh-cli
+~/.local/bin/agh --version
 ```
-
-*（ソースビルド代替・要 Rust 1.85+ / Git 2.38+: `cargo install --git https://github.com/deshihito/AgentGithub agh-cli`）*
 
 ### 4.2 責務分担と共有 Git 状態
 
 | 層 | ツール | 担当責務 | Git Ref / 生成物 |
 | :--- | :--- | :--- | :--- |
 | **外側フォージループ** | `agh` (`v0.2.1`) | • ローカル Git ネイティブ Issue（`agh issue create`）<br>• worktree 分離ローカル PR（`agh pr create`）<br>• Admin 分離型・報酬ハッキング防止テストゲート（`agh verify gate`、`env_clear()` ＋ 不変テストオーバーレイ）<br>• ペアワイズ競合リプレイ＆ Wave スケジューリング（`agh verify replay-all`、`agh plan-queue`）<br>• 単一コミットでの上流 GitHub PR 昇格（`agh promote`） | `refs/agh/issues/*`<br>`refs/agh/prs/*`<br>`refs/agh/verify/suite`<br>`refs/agh/lineage/*`<br>`.git/agh/cache.redb` |
-| **内側マイクロ秒 Wave-0 ループ** | `lunasense space` (`v0.5.0`) | • 20 µs 未満 Push-MTP / Tree Grafting（`lunasense_draft`, `lunasense_graft`）<br>• `25,000B` `ContractDecodingDfa` ビットマスク＆負の抗フェロモン隔離（`lunasense_dfa_mask`）<br>• `< 10 µs` UNSAT/MUC ＋ `< 150 µs` `SymbolMaskBank` What-If（`space_what_if`）<br>• worktree ゼロの N ワーカー blob ステージング＆ N-way `git merge-tree --write-tree` 合成 | `refs/lunasense/space/state`<br>**`refs/agh/swarm/state` へライブミラー**<br>`refs/lunasense/space/workers/<agent>`<br>`refs/lunasense/verify/runs/wave-<N>` |
+| **内側マイクロ秒 Wave-0 ループ** | `lunasense space` (`v0.5.0`) | • 20 µs 未満 Push-MTP / Tree Grafting（`lunasense_draft`, `lunasense_graft`）<br>• `25,000B` `ContractDecodingDfa` ビットマスク＆負の抗フェロモン隔離（`lunasense_dfa_mask`）<br>• `< 10 µs` UNSAT/MUC ＋ `< 150 µs` `SymbolMaskBank` What-If（`space_what_if`）<br>• 機械的ダーティ・ワーキングツリー拒否（`ensure_leased_worktree_clean` / `--strict-clean-worktree`）<br>• worktree ゼロの N ワーカー blob ステージング＆ N-way `git merge-tree --write-tree` 合成 | `refs/lunasense/space/state`<br>**`refs/agh/swarm/state` へライブミラー**<br>`refs/lunasense/space/workers/<agent>`<br>`refs/lunasense/verify/runs/wave-<N>` |
 
 ### 4.3 エンドツーエンド 2 層ワークフロー
 
@@ -383,7 +395,7 @@ lunasense space crystallize --repo . --branch feat/wave0-protocol --module route
 lunasense space what-if --repo . --branch feat/wave0-protocol \
   --change "sig:encode_frame=pub fn encode_frame(payload: &[u8]) -> Vec<u8>"
 lunasense space integrate --repo . --branch feat/wave0-protocol \
-  --verify "cargo test --all-targets" --sync-worktree
+  --verify "cargo test --all-targets" --strict-clean-worktree --sync-worktree
 
 # ── 外側フォージ検証・キュー計画・上流 PR 昇格 ────────────────────────────────
 agh pr create --title "feat: framed codec & router" --head feat/wave0-protocol --base main --issue 1
@@ -419,5 +431,7 @@ on_wave_integrated       = "append:events.log"
 | :--- | :--- | :--- |
 | `lease conflict on file_path '...' (held by '...' @ token N)` | 別のアクティブワーカー（または `oracle:<slot_id>`）がそのファイルを排他保持している。 | 非重複ファイルを選ぶか、Wave 統合を待つか、古い保持者を `lunasense space abort --agent <id>` で解放する。 |
 | `fencing token mismatch` / 古い書き込みの拒否 | 新しいリースによって旧セッションが失効している。 | `space claim` で新しいリースを取得し、新しい `fencing_token` で再提出する。 |
+| `ensure_leased_worktree_clean` / `--strict-clean-worktree` による拒否 | ワーカーが `/tmp/ls_worker_<agent_id>/` ではなく共有ワーキングツリーを直接編集した。 | `git checkout -- <path>` 等で変更を戻し、隔離スクラッチから `--map` または MCP `src_path` で再提出する。 |
+| Ubuntu 22.04 で `agh` 実行時に `GLIBC_2.39 not found` | ホストコンテナの `glibc` が `2.35`。 | `~/.local/bin/agh --version >/dev/null 2>&1 || cargo install --git https://github.com/deshihito/AgentGithub agh-cli` を実行する。 |
 | `wave verification gate failed (target branch unchanged)` | クリーンルーム `--verify` または `< 50 µs` UNSAT 事前ゲートが失敗した。 | `refs/lunasense/verify/runs/wave-<N>` または JSON の `culprit_agents` を確認し、原因モジュールのみ修正・再提出する。 |
 | `no .lsidx Push-MTP index loaded into MCP server` | `--index` なしで `lunasense_draft` / `lunasense_graft` を呼び出した。 | `lunasense index src/ -o repo.lsidx` を実行し、`lunasense mcp serve --repo . --index repo.lsidx` で起動する。 |

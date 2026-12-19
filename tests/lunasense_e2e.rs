@@ -1723,8 +1723,9 @@ fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
 #[test]
 fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
     use lunasense::{
-        render_zero_shot_agents_md, zero_shot_orchestration_instructions, AgentGitSpace, JsonVal,
-        McpServer, AGH_COMPAT_STATE_REF,
+        render_zero_shot_agents_md, render_zero_shot_claude_md,
+        zero_shot_orchestration_instructions, AgentGitSpace, JsonVal, McpServer,
+        AGH_COMPAT_STATE_REF,
     };
     use std::process::Command;
     use std::sync::Arc;
@@ -1738,6 +1739,8 @@ fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
     assert!(!instr.is_empty());
     assert!(instr.contains("--map"));
     assert!(instr.contains("src_path"));
+    assert!(instr.contains("CLAUDE.md"));
+    assert!(instr.contains("--strict-clean-worktree"));
     assert!(instr.contains(AGH_COMPAT_STATE_REF));
     assert!(instr.contains("space_crystallize"));
     assert!(instr.contains("space_claim"));
@@ -1749,6 +1752,12 @@ fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
     assert!(rendered.contains("demo-repo"));
     assert!(rendered.contains("refs/agh/swarm/state"));
     assert!(rendered.contains("lunasense space submit"));
+
+    let rendered_claude = render_zero_shot_claude_md("demo-repo", "lunasense");
+    assert!(rendered_claude.starts_with("@AGENTS.md\n\n"));
+    assert!(rendered_claude.contains("demo-repo"));
+    assert!(rendered_claude.contains("lunasense space submit"));
+    assert!(rendered_claude.contains("--strict-clean-worktree"));
 
     // 2. MCP `initialize` auto-delivers `result.instructions` and `space_guide` succeeds
     let space = Arc::new(AgentGitSpace::open_or_init(&tmp, "main").unwrap());
@@ -1794,7 +1803,7 @@ fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
         .unwrap()
         .contains("space_integrate"));
 
-    // 3. CLI `space guide` and `space setup --zero-shot` (preserving existing AGENTS.md unless `--force-agents-md`)
+    // 3. CLI `space guide` and `space setup --zero-shot` (preserving existing AGENTS.md & CLAUDE.md unless `--force-agents-md`)
     let bin = env!("CARGO_BIN_EXE_lunasense");
     let guide_out = Command::new(bin)
         .args(["space", "guide"])
@@ -1820,16 +1829,40 @@ fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
         "stderr: {}",
         String::from_utf8_lossy(&setup_out.stderr)
     );
+    let setup_stdout = String::from_utf8_lossy(&setup_out.stdout);
+    let receipt_line = setup_stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with('{'))
+        .expect("JSON receipt line must be printed");
+    let receipt_val = JsonVal::parse(receipt_line).unwrap();
+    assert_eq!(receipt_val.get_bool("agents_md_written"), Some(true));
+    assert_eq!(receipt_val.get_bool("claude_md_written"), Some(true));
+    assert!(receipt_val
+        .get_str("agents_md")
+        .unwrap()
+        .ends_with("AGENTS.md"));
+    assert!(receipt_val
+        .get_str("claude_md")
+        .unwrap()
+        .ends_with("CLAUDE.md"));
+
     assert!(tmp.join(".mcp.json").is_file());
     assert!(tmp.join(".gemini/settings.json").is_file());
     let agents_md_path = tmp.join("AGENTS.md");
+    let claude_md_path = tmp.join("CLAUDE.md");
     assert!(agents_md_path.is_file());
+    assert!(claude_md_path.is_file());
     let initial_agents = std::fs::read_to_string(&agents_md_path).unwrap();
     assert!(initial_agents.contains("refs/agh/swarm/state"));
+    let initial_claude = std::fs::read_to_string(&claude_md_path).unwrap();
+    assert!(initial_claude.starts_with("@AGENTS.md\n\n"));
 
-    // Custom existing AGENTS.md must NOT be clobbered without `--force-agents-md`
+    // Custom existing AGENTS.md & CLAUDE.md must NOT be clobbered without `--force-agents-md`
     let sentinel = "# Custom Repo AGENTS.md\nDo not overwrite!\n";
+    let claude_sentinel = "# Custom Repo CLAUDE.md\nKeep me!\n";
     std::fs::write(&agents_md_path, sentinel).unwrap();
+    std::fs::write(&claude_md_path, claude_sentinel).unwrap();
     let setup_skip = Command::new(bin)
         .args([
             "space",
@@ -1841,9 +1874,24 @@ fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
         .output()
         .expect("run setup without force");
     assert!(setup_skip.status.success());
+    let skip_stdout = String::from_utf8_lossy(&setup_skip.stdout);
+    let skip_receipt = JsonVal::parse(
+        skip_stdout
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .expect("JSON receipt line on skip"),
+    )
+    .unwrap();
+    assert_eq!(skip_receipt.get_bool("agents_md_written"), Some(false));
+    assert_eq!(skip_receipt.get_bool("claude_md_written"), Some(false));
     assert_eq!(std::fs::read_to_string(&agents_md_path).unwrap(), sentinel);
+    assert_eq!(
+        std::fs::read_to_string(&claude_md_path).unwrap(),
+        claude_sentinel
+    );
 
-    // With `--force-agents-md`, AGENTS.md is overwritten with generated playbook
+    // With `--force-agents-md`, both AGENTS.md and CLAUDE.md are overwritten
     let setup_force = Command::new(bin)
         .args([
             "space",
@@ -1860,6 +1908,9 @@ fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
     assert_ne!(overwritten, sentinel);
     assert!(overwritten.contains("space submit --agent"));
     assert!(overwritten.contains("--map <rel_path>=<scratch_file>"));
+    let overwritten_claude = std::fs::read_to_string(&claude_md_path).unwrap();
+    assert_ne!(overwritten_claude, claude_sentinel);
+    assert!(overwritten_claude.starts_with("@AGENTS.md\n\n"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1984,7 +2035,7 @@ fn e2e_warm_delta_cleanroom_preserves_unchanged_mtimes_and_semantic_short_circui
             "wave 3 real logic edit",
         )
         .unwrap();
-    let r3 = space.integrate_wave(Some(verify_cmd), true).unwrap();
+    let r3 = space.integrate_wave(Some(verify_cmd), false).unwrap();
     assert!(r3.passed);
     assert!(!r3.semantic_short_circuit);
     assert_eq!(
@@ -2191,4 +2242,192 @@ fn e2e_verify_multiplexed_super_crate_checks_16_candidates_and_isolates_3_culpri
     let test_rep = lunasense::verify_multiplexed_rust_candidates(&candidates, true).unwrap();
     assert_eq!(test_rep.passed_candidates.len(), 13);
     assert_eq!(test_rep.rejected_candidates.len(), 3);
+}
+
+#[test]
+fn e2e_worktree_guard_blocks_direct_shared_worktree_edits_on_leased_paths() {
+    use std::process::Command;
+
+    let base_tmp = std::env::temp_dir().join(format!(
+        "lunasense_e2e_worktree_guard_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    std::fs::create_dir_all(base_tmp.join("src")).unwrap();
+    let scratch_dir = base_tmp.join("_scratch");
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    // Initialize a minimal git repo with tracked src/lib.rs and README.md
+    let lib_file = base_tmp.join("src/lib.rs");
+    let readme_file = base_tmp.join("README.md");
+    std::fs::write(&lib_file, "pub fn answer() -> u32 { 1 }\n").unwrap();
+    std::fs::write(&readme_file, "# Demo\n").unwrap();
+
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+        vec!["add", "src/lib.rs", "README.md"],
+        vec!["commit", "-m", "initial"],
+    ] {
+        let st = Command::new("git")
+            .args(&args)
+            .current_dir(&base_tmp)
+            .status()
+            .expect("git setup command");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let head_before = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&base_tmp)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let repo_str = base_tmp.to_str().unwrap();
+
+    // Claim src/lib.rs
+    let claim_out = Command::new(bin)
+        .args([
+            "space",
+            "claim",
+            "--agent",
+            "w1",
+            "--module",
+            "core",
+            "--path",
+            "src/lib.rs",
+            "--repo",
+            repo_str,
+        ])
+        .output()
+        .expect("claim");
+    assert!(
+        claim_out.status.success(),
+        "claim stderr: {}",
+        String::from_utf8_lossy(&claim_out.stderr)
+    );
+    let claim_val = lunasense::JsonVal::parse(&String::from_utf8_lossy(&claim_out.stdout)).unwrap();
+    let tok = claim_val.get_u64("fencing_token").unwrap().to_string();
+
+    // Stage cleanly via --map from isolated scratch file
+    let scratch_lib = scratch_dir.join("lib.rs");
+    std::fs::write(&scratch_lib, "pub fn answer() -> u32 { 42 }\n").unwrap();
+    let sub_out = Command::new(bin)
+        .args([
+            "space",
+            "submit",
+            "--agent",
+            "w1",
+            "--token",
+            &tok,
+            "--map",
+            &format!("src/lib.rs={}", scratch_lib.display()),
+            "-m",
+            "answer 42",
+            "--repo",
+            repo_str,
+        ])
+        .output()
+        .expect("submit");
+    assert!(
+        sub_out.status.success(),
+        "submit stderr: {}",
+        String::from_utf8_lossy(&sub_out.stderr)
+    );
+
+    // 1. Direct edit on leased path src/lib.rs must fail closed on integrate --sync-worktree
+    std::fs::write(&lib_file, "pub fn answer() -> u32 { 999 }\n").unwrap();
+    let bad_int = Command::new(bin)
+        .args(["space", "integrate", "--sync-worktree", "--repo", repo_str])
+        .output()
+        .expect("integrate dirty leased path");
+    assert!(!bad_int.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_int.stderr);
+    assert!(
+        bad_err.contains("shared worktree violation"),
+        "unexpected stderr: {bad_err}"
+    );
+
+    let head_after_fail = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&base_tmp)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(head_before, head_after_fail);
+
+    // Revert leased path, then dirty an unrelated tracked file (README.md)
+    let _ = Command::new("git")
+        .args(["checkout", "--", "src/lib.rs"])
+        .current_dir(&base_tmp)
+        .status();
+    std::fs::write(&readme_file, "# Dirty\n").unwrap();
+
+    // 2. --strict-clean-worktree must reject ANY dirty tracked file
+    let bad_strict = Command::new(bin)
+        .args([
+            "space",
+            "integrate",
+            "--strict-clean-worktree",
+            "--repo",
+            repo_str,
+        ])
+        .output()
+        .expect("integrate strict clean worktree");
+    assert!(!bad_strict.status.success());
+    let strict_err = String::from_utf8_lossy(&bad_strict.stderr);
+    assert!(
+        strict_err.contains("shared worktree violation"),
+        "unexpected stderr: {strict_err}"
+    );
+
+    // 3. Revert README.md -> integrate succeeds cleanly and advances HEAD
+    let _ = Command::new("git")
+        .args(["checkout", "--", "."])
+        .current_dir(&base_tmp)
+        .status();
+    let ok_int = Command::new(bin)
+        .args([
+            "space",
+            "integrate",
+            "--sync-worktree",
+            "--strict-clean-worktree",
+            "--repo",
+            repo_str,
+        ])
+        .output()
+        .expect("integrate clean");
+    assert!(
+        ok_int.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_int.stderr)
+    );
+    let head_final = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&base_tmp)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_ne!(head_before, head_final);
+    assert!(std::fs::read_to_string(&lib_file).unwrap().contains("42"));
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
 }

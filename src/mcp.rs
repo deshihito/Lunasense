@@ -406,6 +406,10 @@ impl McpServer {
                 let verify_cmd = args.get_str("verify_cmd");
                 let sync_wt = args.get_bool("sync_worktree").unwrap_or(false);
                 let partial = args.get_bool("partial").unwrap_or(false);
+                let strict_clean = args.get_bool("strict_clean_worktree").unwrap_or(false);
+                if strict_clean {
+                    self.space.ensure_leased_worktree_clean(true)?;
+                }
                 let report = self
                     .space
                     .integrate_wave_with_options(verify_cmd, sync_wt, partial)?;
@@ -921,7 +925,7 @@ fn build_tools_list() -> JsonVal {
             ),
             tool_descriptor(
                 "space_integrate",
-                "Synthesize all staged worker refs in-memory via git merge-tree --write-tree, run clean-room verification, and advance target branch fail-closed.",
+                "Synthesize all staged worker refs in-memory via git merge-tree --write-tree, run clean-room verification, and advance target branch fail-closed. Accepts optional strict_clean_worktree (bool) to reject dirty tracked files.",
                 &[],
             ),
             tool_descriptor(
@@ -964,12 +968,13 @@ pub fn zero_shot_orchestration_instructions() -> &'static str {
     concat!(
         "LUNASENSE ZERO-SHOT MULTI-AGENT PROTOCOL (Wave-0 + AgentGithub interop):\n",
         "1. NO FAKE PARALLELISM: When a task spans >= 2 orthogonal modules, DO NOT roleplay workers sequentially in 1 process. Spawn real parallel subagents/sessions (one per exclusive module lease).\n",
-        "2. WAVE-0 LOOP: (a) space_crystallize public signatures onto the Stigmergic Blackboard before codegen; ",
+        "2. RUNTIME-AGNOSTIC CLI SUPPORT: Works identically across Claude Code (`CLAUDE.md` + `@AGENTS.md`), Codex (`AGENTS.md`), Cursor, and Gemini CLI via the shared `lunasense space` CLI & MCP tools.\n",
+        "3. WAVE-0 LOOP: (a) space_crystallize public signatures onto the Stigmergic Blackboard before codegen; ",
         "(b) space_claim an exclusive module/file/symbol lease (returns fencing_token + 1-hop receptive-field prompt); ",
         "(c) write code only in isolated scratch storage and stage via space_submit using src_path or CLI --map <rel_path>=<src_file> (zero direct edits to the shared working tree); ",
         "(d) run space_what_if for counterfactual blast-radius & UNSAT MUC checks before breaking signatures; ",
-        "(e) call space_integrate to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
-        "3. AGENTGITHUB (agh) OUTER-LOOP INTEROP: Lunasense mirrors swarm state to refs/agh/swarm/state. ",
+        "(e) call space_integrate (with --strict-clean-worktree / strict_clean_worktree: true to enforce zero dirty tracked files) to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
+        "4. AGENTGITHUB (agh) OUTER-LOOP INTEROP: Lunasense mirrors swarm state to refs/agh/swarm/state. ",
         "Use .git/agh/hooks.toml for local lifecycle hooks with circuit breaking, ",
         "`agh verify gate` for Admin-isolated clean-room verification, and ",
         "`agh promote` to squash a verified local PR into a single upstream commit."
@@ -1000,7 +1005,7 @@ pub fn render_zero_shot_agents_md(repo_name: &str, lunasense_bin: &str) -> Strin
          # Check counterfactual blast radius & UNSAT constraints before changing signatures\n\
          {lunasense_bin} space what-if --change \"sig:<sym>=<new_sig>\" --repo .\n\n\
          # Synthesize all staged worker refs in-memory and advance target branch fail-closed\n\
-         {lunasense_bin} space integrate --verify \"<test_cmd>\" --repo .\n\
+         {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --repo .\n\
          ```\n\n\
          ## AgentGithub (`agh`) Outer-Loop Interop\n\n\
          ```bash\n\
@@ -1011,5 +1016,30 @@ pub fn render_zero_shot_agents_md(repo_name: &str, lunasense_bin: &str) -> Strin
          agh verify gate <branch> --base main\n\
          agh promote <pr_number> --dry-run\n\
          ```\n"
+    )
+}
+
+/// Render a ready-to-commit `CLAUDE.md` zero-shot playbook that imports `AGENTS.md`
+/// via `@AGENTS.md` on Turn 0 and adds concise Claude Code parallel `Task` guidance.
+pub fn render_zero_shot_claude_md(repo_name: &str, lunasense_bin: &str) -> String {
+    format!(
+        "@AGENTS.md\n\n\
+         ## Claude Code Wave-0 Parallel Execution ({repo_name})\n\n\
+         1. **Parallel `Task` Subagents**: For >= 2 orthogonal modules, spawn parallel Claude Code\n\
+            `Task` subagents in a single turn (one exclusive module/file lease per subagent).\n\
+         2. **Isolated Scratch Staging (No Shared-Worktree Edits)**: Subagents must NEVER edit\n\
+            leased files directly in the shared working tree. Write to an isolated scratch file\n\
+            and stage via:\n\
+            ```bash\n\
+            {lunasense_bin} space submit --agent <agent_id> --token <N> --map <rel_path>=<scratch_file> -m \"<msg>\" --repo .\n\
+            ```\n\
+            (or MCP `space_submit` with `src_path`).\n\
+         3. **Strict Clean-Worktree Integration Gate**:\n\
+            ```bash\n\
+            {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --repo .\n\
+            ```\n\
+            Direct edits on leased/tracked paths fail closed with `shared worktree violation`.\n\
+         4. **AgentGithub (`agh`) Outer-Loop**: Lunasense mirrors swarm state to `refs/agh/swarm/state`;\n\
+            use `agh verify gate <branch> --base main` and `agh promote <pr_number>` for upstream promotion.\n"
     )
 }
