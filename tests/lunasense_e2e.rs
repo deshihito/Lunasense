@@ -4537,3 +4537,103 @@ fn perf_slice8_crc32_parallel_suffix_lazy_pack_and_fresh_incremental_blitz_guard
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_recovery() {
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_clean_filter_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"clean_filter_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "src/lib.rs filter=customclean\nblob.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let abc_oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    std::fs::write(
+        dir.join("blob.bin"),
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{abc_oid}\nsize 3\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn demo(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-m", "init"][..],
+        &["branch", "topic"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    std::fs::write(dir.join("blob.bin"), b"abc").unwrap();
+    for args in [
+        &[
+            "config",
+            "filter.customclean.clean",
+            "nonexistent-clean-only-network-cmd",
+        ][..],
+        &["config", "filter.lfs.clean", "nonexistent-lfs-clean-cmd"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let verify_ro = if cfg!(unix) {
+        Some("mkdir -p ro_gen && echo x > ro_gen/out.bin && chmod 0555 ro_gen".to_string())
+    } else {
+        None
+    };
+    let cfg = lunasense::BlitzConfig {
+        branch: "topic".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: verify_ro,
+        sync_worktree: false,
+        strict_clean_worktree: true,
+        commit_message: Some("offline clean filter + hydrated lfs + ro cleanup".to_string()),
+    };
+    let rep = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 2 }\n}"
+                .to_string(),
+        }],
+        &cfg,
+    )
+    .expect(
+        "clean-only filter must be disabled and hydrated LFS file verified offline via SHA-256",
+    );
+    assert!(rep.ok);
+    assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

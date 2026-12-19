@@ -58,9 +58,54 @@ impl CleanroomGuard {
     }
 }
 
+fn make_tree_writable_best_effort(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(path) {
+                for ent in rd.flatten() {
+                    make_tree_writable_best_effort(&ent.path());
+                }
+            }
+        }
+    }
+}
+
+fn remove_dir_all_strict(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            make_tree_writable_best_effort(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
 impl Drop for CleanroomGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = remove_dir_all_strict(&self.dir);
         let _ = fs::remove_file(&self.lib_rmeta);
         let _ = fs::remove_file(&self.bin_rmeta);
         if let Some(ref lp) = self.lock_path {
@@ -1137,18 +1182,21 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
     Ok(out)
 }
 
-/// Check whether `candidate_path` collides with any existing path or directory prefix in `tree_paths`.
-fn collides_with_existing_tree(candidate_path: &str, tree_paths: &BTreeSet<String>) -> bool {
-    if tree_paths.contains(candidate_path) {
+/// Check whether `candidate_path` collides with any existing raw byte path or directory prefix in `tree_paths`.
+fn collides_with_existing_tree(candidate_path: &str, tree_paths: &BTreeSet<Vec<u8>>) -> bool {
+    let cand = candidate_path.as_bytes();
+    if tree_paths.contains(cand) {
         return true;
     }
-    let as_dir_prefix = format!("{candidate_path}/");
+    let mut as_dir_prefix = Vec::with_capacity(cand.len() + 1);
+    as_dir_prefix.extend_from_slice(cand);
+    as_dir_prefix.push(b'/');
     for existing in tree_paths {
         if existing.starts_with(&as_dir_prefix) {
             return true;
         }
-        let existing_as_dir = format!("{existing}/");
-        if candidate_path.starts_with(&existing_as_dir) {
+        if cand.len() > existing.len() && cand.starts_with(existing) && cand[existing.len()] == b'/'
+        {
             return true;
         }
     }
@@ -1159,7 +1207,7 @@ fn collides_with_existing_tree(candidate_path: &str, tree_paths: &BTreeSet<Strin
 /// attribution table.
 fn synthesize_patches(
     base_files: &BTreeMap<String, String>,
-    tree_paths: &BTreeSet<String>,
+    tree_paths: &BTreeSet<Vec<u8>>,
     patches: &[&AgentPatch],
 ) -> Result<(BTreeMap<String, String>, Vec<LineAttribution>), String> {
     let mut header_edits: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
@@ -1418,7 +1466,32 @@ fn prune_empty_parent_dirs(child_path: &Path, stop_root: &Path) {
     }
 }
 
-fn write_cleanroom_file_unlinked(dest: &Path, content: &str) -> Result<(), String> {
+fn ensure_cleanroom_ancestors_are_dirs(cleanroom_root: &Path, dest: &Path) -> Result<(), String> {
+    if let Ok(rel) = dest.strip_prefix(cleanroom_root) {
+        let mut cur = cleanroom_root.to_path_buf();
+        let comps: Vec<_> = rel.components().collect();
+        for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+            cur.push(comp.as_os_str());
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "patch path `{}` collides with existing non-directory `{}` on disk",
+                        dest.display(),
+                        cur.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_cleanroom_file_unlinked(
+    cleanroom_root: &Path,
+    dest: &Path,
+    content: &str,
+) -> Result<(), String> {
+    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest)?;
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.is_dir() {
             return Err(format!(
@@ -1433,6 +1506,31 @@ fn write_cleanroom_file_unlinked(dest: &Path, content: &str) -> Result<(), Strin
             .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
     }
     fs::write(dest, content).map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
+}
+
+fn write_cleanroom_new_file_exclusive(
+    cleanroom_root: &Path,
+    dest: &Path,
+    content: &str,
+) -> Result<(), String> {
+    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest)?;
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(format!(
+            "`@new_file` target `{}` collides with an existing file or directory on disk",
+            dest.display()
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| format!("failed to create new file `{}`: {e}", dest.display()))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
 }
 
 /// Extract a basic TOML quoted string (`"..."` or `'...'`), ignoring trailing `#` comments.
@@ -1758,21 +1856,255 @@ fn attribute_culprits_from_diagnostics(
     (culprits, diag_by_agent)
 }
 
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut total_bytes: u64 = 0;
+    let mut tail = [0u8; 64];
+    let mut tail_len = 0usize;
+    let mut buf = [0u8; 65_536];
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        let mut slice = &buf[..n];
+        if tail_len > 0 {
+            let need = 64 - tail_len;
+            if slice.len() >= need {
+                tail[tail_len..64].copy_from_slice(&slice[..need]);
+                sha256_compress(&mut state, &tail);
+                tail_len = 0;
+                slice = &slice[need..];
+            } else {
+                tail[tail_len..tail_len + slice.len()].copy_from_slice(slice);
+                tail_len += slice.len();
+                slice = &[];
+            }
+        }
+        let mut chunks = slice.chunks_exact(64);
+        for blk in &mut chunks {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(blk);
+            sha256_compress(&mut state, &arr);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            tail[..rem.len()].copy_from_slice(rem);
+            tail_len = rem.len();
+        }
+    }
+
+    tail[tail_len] = 0x80;
+    tail_len += 1;
+    if tail_len > 56 {
+        for b in &mut tail[tail_len..64] {
+            *b = 0;
+        }
+        sha256_compress(&mut state, &tail);
+        tail_len = 0;
+    }
+    for b in &mut tail[tail_len..56] {
+        *b = 0;
+    }
+    tail[56..64].copy_from_slice(&(total_bytes.wrapping_mul(8)).to_be_bytes());
+    sha256_compress(&mut state, &tail);
+
+    Ok(format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
+    ))
+}
+
+fn parse_lfs_pointer_oid_and_size(bytes: &[u8]) -> Option<(&str, u64)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.starts_with("version https://git-lfs.github.com/spec/v1\n")
+        && !text.starts_with("version https://git-lfs.github.com/spec/v1\r\n")
+    {
+        return None;
+    }
+    let mut oid_opt = None;
+    let mut size_opt = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(hex) = t.strip_prefix("oid sha256:") {
+            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                oid_opt = Some(hex);
+            }
+        } else if let Some(sz) = t.strip_prefix("size ") {
+            size_opt = sz.parse::<u64>().ok();
+        }
+    }
+    Some((oid_opt?, size_opt?))
+}
+
+fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) -> bool {
+    let idx_out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "blob", &format!(":{rel_path}")])
+        .output()
+    {
+        Ok(o) if o.status.success() && o.stdout.len() <= 256 => o,
+        _ => return false,
+    };
+    let Some((expected_oid, expected_size)) = parse_lfs_pointer_oid_and_size(&idx_out.stdout)
+    else {
+        return false;
+    };
+    let disk_path = repo_root.join(rel_path);
+    let Ok(meta) = fs::symlink_metadata(&disk_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_size {
+        return false;
+    }
+    sha256_file_hex(&disk_path).is_ok_and(|actual| actual == expected_oid)
+}
+
+fn offline_status_filter_overrides(repo_root: &Path) -> Vec<String> {
+    let mut filter_names: BTreeSet<String> = BTreeSet::new();
+    filter_names.insert("lfs".to_string());
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "config",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\..*\\.(clean|smudge|process|required)$",
+        ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.trim().strip_prefix("filter.") {
+                if let Some((name, _)) = rest.rsplit_once('.') {
+                    if !name.is_empty()
+                        && !name
+                            .chars()
+                            .any(|c| c.is_control() || c == '=' || c.is_whitespace())
+                    {
+                        filter_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut args = Vec::with_capacity(filter_names.len() * 8);
+    for name in filter_names {
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.clean="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.smudge="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.process="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.required=false"));
+    }
+    args
+}
+
 fn check_clean_worktree(repo_root: &Path) -> Result<(), String> {
+    let overrides = offline_status_filter_overrides(repo_root);
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args(&overrides)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+        ])
         .output()
         .map_err(|e| format!("failed to run `git status`: {e}"))?;
     if !out.status.success() {
         return Err("failed to check git worktree status".to_string());
     }
-    let dirty = String::from_utf8_lossy(&out.stdout);
-    if !dirty.trim().is_empty() {
+    let mut dirty_lines: Vec<String> = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.len() < 4 {
+            continue;
+        }
+        let xy = &rec[0..2];
+        let path_bytes = &rec[3..];
+        if xy == b" M" {
+            if let Ok(rel_str) = std::str::from_utf8(path_bytes) {
+                if is_unmodified_hydrated_lfs_worktree_file(repo_root, rel_str) {
+                    continue;
+                }
+            }
+        }
+        dirty_lines.push(String::from_utf8_lossy(rec).into_owned());
+    }
+    if !dirty_lines.is_empty() {
         return Err(format!(
             "strict-clean-worktree guard blocked blitz: tracked files have uncommitted edits:\n{}",
-            dirty.trim()
+            dirty_lines.join("\n")
         ));
     }
     Ok(())
@@ -1910,8 +2242,9 @@ fn resolve_and_guard_target_ref(
     Ok((target_ref, parent_oid))
 }
 
-/// List all tracked blob paths in `commit_oid`'s tree using NUL-delimited `git ls-tree -r -z`.
-fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet<String>, String> {
+/// List all tracked raw byte paths in `commit_oid`'s tree using NUL-delimited `git ls-tree -r -z`
+/// without dropping non-UTF-8 entries.
+fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet<Vec<u8>>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -1926,11 +2259,8 @@ fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet
     }
     let mut paths = BTreeSet::new();
     for chunk in out.stdout.split(|&b| b == 0) {
-        if chunk.is_empty() {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(chunk) {
-            paths.insert(s.to_string());
+        if !chunk.is_empty() {
+            paths.insert(chunk.to_vec());
         }
     }
     Ok(paths)
@@ -1971,38 +2301,39 @@ fn prepare_isolated_cleanroom(
     fs::create_dir_all(&base_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", base_dir.display()))?;
     let lock_candidate = base_dir.join("blitz_active.lock");
-    let guard = if fs::OpenOptions::new()
+    let mut active_guard = None;
+    if fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&lock_candidate)
         .is_ok()
     {
         let dir = base_dir.join("blitz_active_cr");
-        let _ = fs::remove_dir_all(&dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
+        if remove_dir_all_strict(&dir).is_ok() && fs::create_dir(&dir).is_ok() {
+            active_guard = Some(CleanroomGuard {
+                dir,
+                incr_dir: Some(base_dir.join("blitz_rustc_incr")),
+                lib_rmeta: base_dir.join("libblitz_active.rmeta"),
+                bin_rmeta: base_dir.join("blitz_active_bin.rmeta"),
+                lock_path: Some(lock_candidate),
+            });
+        } else {
             let _ = fs::remove_file(&lock_candidate);
-            return Err(format!(
-                "failed to create cleanroom `{}`: {e}",
-                dir.display()
-            ));
         }
-        CleanroomGuard {
-            dir,
-            incr_dir: Some(base_dir.join("blitz_rustc_incr")),
-            lib_rmeta: base_dir.join("libblitz_active.rmeta"),
-            bin_rmeta: base_dir.join("blitz_active_bin.rmeta"),
-            lock_path: Some(lock_candidate),
-        }
-    } else {
-        let dir = base_dir.join(format!("blitz_run_{nonce}"));
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create cleanroom `{}`: {e}", dir.display()))?;
-        CleanroomGuard {
-            dir,
-            incr_dir: None,
-            lib_rmeta: base_dir.join(format!("libblitz_{nonce}.rmeta")),
-            bin_rmeta: base_dir.join(format!("blitz_bin_{nonce}.rmeta")),
-            lock_path: None,
+    }
+    let guard = match active_guard {
+        Some(g) => g,
+        None => {
+            let dir = base_dir.join(format!("blitz_run_{nonce}"));
+            fs::create_dir(&dir)
+                .map_err(|e| format!("failed to create cleanroom `{}`: {e}", dir.display()))?;
+            CleanroomGuard {
+                dir,
+                incr_dir: None,
+                lib_rmeta: base_dir.join(format!("libblitz_{nonce}.rmeta")),
+                bin_rmeta: base_dir.join(format!("blitz_bin_{nonce}.rmeta")),
+                lock_path: None,
+            }
         }
     };
 
@@ -2356,7 +2687,8 @@ pub fn run_blitz(
             BlitzPatchOp::Replace { file_path, .. }
             | BlitzPatchOp::InsertAfter { file_path, .. }
             | BlitzPatchOp::FileHeader { file_path, .. } => {
-                if !base_files.contains_key(file_path) && tree_paths.contains(file_path) {
+                if !base_files.contains_key(file_path) && tree_paths.contains(file_path.as_bytes())
+                {
                     let txt = read_commit_blob_utf8(repo_root, &parent_oid, file_path)?;
                     base_files.insert(file_path.clone(), txt);
                 }
@@ -2370,7 +2702,12 @@ pub fn run_blitz(
     let (pass1_files, pass1_attrs) = synthesize_patches(&base_files, &tree_paths, &all_refs)?;
 
     for (rel, content) in &pass1_files {
-        write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
+        let dest = cleanroom.path().join(rel);
+        if base_files.contains_key(rel) {
+            write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
+        } else {
+            write_cleanroom_new_file_exclusive(cleanroom.path(), &dest, content)?;
+        }
     }
 
     let (pass1_ok, pass1_diags, ver_mode) =
@@ -2454,7 +2791,7 @@ pub fn run_blitz(
         for rel in pass1_files.keys() {
             let dest = cleanroom.path().join(rel);
             if let Some(orig) = base_files.get(rel) {
-                write_cleanroom_file_unlinked(&dest, orig)?;
+                write_cleanroom_file_unlinked(cleanroom.path(), &dest, orig)?;
             } else {
                 let _ = fs::remove_file(&dest);
                 prune_empty_parent_dirs(&dest, cleanroom.path());
@@ -2463,7 +2800,12 @@ pub fn run_blitz(
 
         let (pass2_files, _) = synthesize_patches(&base_files, &tree_paths, &healthy_refs)?;
         for (rel, content) in &pass2_files {
-            write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
+            let dest = cleanroom.path().join(rel);
+            if base_files.contains_key(rel) {
+                write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
+            } else {
+                write_cleanroom_new_file_exclusive(cleanroom.path(), &dest, content)?;
+            }
         }
 
         let (pass2_ok, pass2_diags, _) =
