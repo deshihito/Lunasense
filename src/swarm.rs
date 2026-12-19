@@ -926,7 +926,7 @@ pub fn extract_primary_symbol(signature: &str) -> String {
     ];
     let tokens = extract_identifiers(signature);
     for w in tokens.windows(2) {
-        if KEYWORDS.contains(&w[0].as_str()) {
+        if KEYWORDS.contains(&w[0].as_str()) && !KEYWORDS.contains(&w[1].as_str()) {
             return w[1].clone();
         }
     }
