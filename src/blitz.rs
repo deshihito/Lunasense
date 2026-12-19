@@ -1180,22 +1180,28 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
 }
 
 fn is_case_insensitive_dir(dir: &Path) -> bool {
-    let probe_lower = dir.join(".lunasense_case_probe_a");
-    let probe_upper = dir.join(".LUNASENSE_CASE_PROBE_A");
-    let _ = fs::remove_file(&probe_lower);
-    let _ = fs::remove_file(&probe_upper);
-    if fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe_lower)
-        .is_ok()
-    {
-        let insensitive = fs::symlink_metadata(&probe_upper).is_ok();
-        let _ = fs::remove_file(&probe_lower);
-        insensitive
-    } else {
-        cfg!(windows) || cfg!(target_os = "macos")
+    for attempt in 0..16u32 {
+        let nonce = next_unique_nonce();
+        let lower_name = format!(".lunasense_case_probe_{nonce}_{attempt}_a");
+        let upper_name = format!(".LUNASENSE_CASE_PROBE_{nonce}_{attempt}_A");
+        let probe_lower = dir.join(&lower_name);
+        let probe_upper = dir.join(&upper_name);
+        if fs::symlink_metadata(&probe_lower).is_ok() || fs::symlink_metadata(&probe_upper).is_ok()
+        {
+            continue;
+        }
+        if let Ok(file) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_lower)
+        {
+            drop(file);
+            let insensitive = fs::symlink_metadata(&probe_upper).is_ok();
+            let _ = fs::remove_file(&probe_lower);
+            return insensitive;
+        }
     }
+    cfg!(windows) || cfg!(target_os = "macos")
 }
 
 /// Check whether `candidate_path` collides with any existing raw byte path or directory prefix in
@@ -1254,6 +1260,7 @@ fn synthesize_patches(
     let mut header_edits: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
     let mut span_edits_by_file: BTreeMap<String, Vec<&AgentPatch>> = BTreeMap::new();
     let mut new_files: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    let mut batch_new_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     for p in patches {
         match &p.op {
@@ -1276,9 +1283,12 @@ fn synthesize_patches(
                         "`@new_file` collision: `{file_path}` already exists in target commit tree"
                     ));
                 }
-                if new_files.contains_key(file_path) {
+                if new_files.contains_key(file_path)
+                    || collides_with_existing_tree(file_path, &batch_new_paths, case_insensitive)
+                {
                     return Err(format!("duplicate `@new_file` collision on `{file_path}`"));
                 }
+                batch_new_paths.insert(file_path.as_bytes().to_vec());
                 new_files.insert(file_path.clone(), (p.agent_id.as_str(), body.as_str()));
             }
         }
@@ -1494,31 +1504,49 @@ fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Write a file into the Cleanroom, always unlinking any existing file first so a hardlinked
 /// host artifact can never be mutated in place.
-fn prune_empty_parent_dirs(child_path: &Path, stop_root: &Path) {
-    let mut cur = child_path.parent();
-    while let Some(p) = cur {
-        if p == stop_root || !p.starts_with(stop_root) {
+fn collect_tree_ancestor_dirs(tree_paths: &BTreeSet<Vec<u8>>) -> BTreeSet<Vec<u8>> {
+    let mut dirs = BTreeSet::new();
+    for p in tree_paths {
+        for (idx, &b) in p.iter().enumerate() {
+            if b == b'/' && idx > 0 {
+                dirs.insert(p[..idx].to_vec());
+            }
+        }
+    }
+    dirs
+}
+
+fn prune_empty_parent_dirs(
+    cleanroom_root: &Path,
+    rel_path: &str,
+    tree_ancestor_dirs: &BTreeSet<Vec<u8>>,
+    active_dirs: &mut BTreeSet<Vec<u8>>,
+) {
+    let mut slash_positions: Vec<usize> = rel_path
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| (b == b'/' && i > 0).then_some(i))
+        .collect();
+    while let Some(idx) = slash_positions.pop() {
+        let dir_rel = &rel_path[..idx];
+        if tree_ancestor_dirs.contains(dir_rel.as_bytes()) {
             break;
         }
-        if fs::remove_dir(p).is_err() {
+        let p = cleanroom_root.join(dir_rel);
+        if fs::remove_dir(&p).is_ok() {
+            active_dirs.remove(dir_rel.as_bytes());
+        } else {
             break;
         }
-        cur = p.parent();
     }
 }
 
-fn ensure_cleanroom_ancestors_are_dirs(
-    cleanroom_root: &Path,
-    dest: &Path,
-    require_exact_component_case: bool,
-) -> Result<(), String> {
+fn ensure_cleanroom_ancestors_are_dirs(cleanroom_root: &Path, dest: &Path) -> Result<(), String> {
     if let Ok(rel) = dest.strip_prefix(cleanroom_root) {
         let mut cur = cleanroom_root.to_path_buf();
         let comps: Vec<_> = rel.components().collect();
         for comp in comps.iter().take(comps.len().saturating_sub(1)) {
-            let parent = cur.clone();
-            let wanted = comp.as_os_str();
-            cur.push(wanted);
+            cur.push(comp.as_os_str());
             if let Ok(meta) = fs::symlink_metadata(&cur) {
                 if !meta.is_dir() {
                     return Err(format!(
@@ -1526,18 +1554,6 @@ fn ensure_cleanroom_ancestors_are_dirs(
                         dest.display(),
                         cur.display()
                     ));
-                }
-                if require_exact_component_case {
-                    let exact_found = fs::read_dir(&parent).ok().is_some_and(|mut rd| {
-                        rd.any(|e| e.is_ok_and(|ent| ent.file_name() == wanted))
-                    });
-                    if !exact_found {
-                        return Err(format!(
-                            "`@new_file` path `{}` collides case-insensitively with existing directory in `{}`",
-                            dest.display(),
-                            parent.display()
-                        ));
-                    }
                 }
             }
         }
@@ -1550,7 +1566,7 @@ fn write_cleanroom_file_unlinked(
     dest: &Path,
     content: &str,
 ) -> Result<(), String> {
-    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest, false)?;
+    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest)?;
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.is_dir() {
             return Err(format!(
@@ -1569,24 +1585,44 @@ fn write_cleanroom_file_unlinked(
 
 fn write_cleanroom_new_file_exclusive(
     cleanroom_root: &Path,
-    dest: &Path,
+    rel_path: &str,
     content: &str,
+    active_dirs: &mut BTreeSet<Vec<u8>>,
 ) -> Result<(), String> {
-    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest, true)?;
-    if fs::symlink_metadata(dest).is_ok() {
+    for (idx, b) in rel_path.bytes().enumerate() {
+        if b == b'/' && idx > 0 {
+            let dir_rel = &rel_path[..idx];
+            let cur = cleanroom_root.join(dir_rel);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "patch path `{rel_path}` collides with existing non-directory `{}` on disk",
+                        cur.display()
+                    ));
+                }
+                if !active_dirs.contains(dir_rel.as_bytes()) {
+                    return Err(format!(
+                        "`@new_file` path `{rel_path}` collides case-insensitively or by normalization with existing directory `{}`",
+                        cur.display()
+                    ));
+                }
+            } else {
+                fs::create_dir(&cur).map_err(|e| format!("create_dir `{}`: {e}", cur.display()))?;
+                active_dirs.insert(dir_rel.as_bytes().to_vec());
+            }
+        }
+    }
+    let dest = cleanroom_root.join(rel_path);
+    if fs::symlink_metadata(&dest).is_ok() {
         return Err(format!(
             "`@new_file` target `{}` collides with an existing file or directory on disk",
             dest.display()
         ));
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
-    }
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dest)
+        .open(&dest)
         .map_err(|e| format!("failed to create new file `{}`: {e}", dest.display()))?;
     f.write_all(content.as_bytes())
         .map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
@@ -2059,21 +2095,25 @@ fn parse_lfs_pointer_oid_and_size(bytes: &[u8]) -> Option<(&str, u64)> {
 }
 
 fn query_git_filter_attr(repo_root: &Path, rel_path: &str) -> Option<String> {
-    let out = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["check-attr", "-z", "filter", "--", rel_path])
-        .output()
+        .args(["check-attr", "--stdin", "-z", "filter"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(rel_path.as_bytes());
+        let _ = stdin.write_all(&[0]);
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let fields: Vec<&[u8]> = out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if fields.len() >= 3 {
+    let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    if fields.len() >= 3 && fields[0] == rel_path.as_bytes() && fields[1] == b"filter" {
         let val = std::str::from_utf8(fields[2]).ok()?.trim();
         if !val.is_empty() && val != "unspecified" && val != "unset" {
             return Some(val.to_string());
@@ -2091,15 +2131,43 @@ fn is_repo_filemode_tracked(repo_root: &Path) -> bool {
 }
 
 fn is_trusted_local_filter(repo_root: &Path, filter_name: &str) -> bool {
-    let key = format!("lunasense.allowLocalFilter.{filter_name}");
-    git_stdout(repo_root, &["config", "--bool", "--get", &key])
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
-}
-
-fn is_path_clean_with_native_filter(repo_root: &Path, rel_path: &str) -> bool {
+    if filter_name.is_empty()
+        || filter_name
+            .chars()
+            .any(|c| c.is_control() || c == '=' || c.is_whitespace())
+    {
+        return false;
+    }
+    // Place `filter_name` in the case-sensitive middle Git config subsection
+    // (`lunasense.<filter_name>.allowLocalFilter`) so trusting `SafeFilter` never trusts `safefilter`.
+    let key = format!("lunasense.{filter_name}.allowLocalFilter");
     Command::new("git")
         .arg("-C")
         .arg(repo_root)
+        .args(["config", "--bool", "--get-all", &key])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next_back()
+                .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        })
+        .unwrap_or(false)
+}
+
+fn is_path_clean_with_native_filter(
+    repo_root: &Path,
+    rel_path: &str,
+    trusted_filter: &str,
+) -> bool {
+    let overrides = offline_status_filter_overrides_except(repo_root, Some(trusted_filter));
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("--literal-pathspecs")
+        .args(&overrides)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
@@ -2119,27 +2187,43 @@ fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) ->
     let stage_out = match Command::new("git")
         .arg("-C")
         .arg(repo_root)
+        .arg("--literal-pathspecs")
         .args(["ls-files", "--stage", "-z", "--", rel_path])
         .output()
     {
         Ok(o) if o.status.success() => o,
         _ => return false,
     };
-    let Some(first_entry) = stage_out.stdout.split(|&b| b == 0).find(|s| !s.is_empty()) else {
-        return false;
-    };
-    let Ok(entry_str) = std::str::from_utf8(first_entry) else {
-        return false;
-    };
-    let Some((meta_part, _)) = entry_str.split_once('\t') else {
-        return false;
-    };
-    let mut parts = meta_part.split_whitespace();
-    let idx_mode = parts.next().unwrap_or("");
-    let idx_oid = parts.next().unwrap_or("");
-    if !matches!(idx_mode, "100644" | "100755") || idx_oid.is_empty() {
-        return false;
+    let mut matched_mode_oid: Option<(&str, &str)> = None;
+    for raw_entry in stage_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+    {
+        let Ok(entry_str) = std::str::from_utf8(raw_entry) else {
+            return false;
+        };
+        let Some((meta_part, entry_path)) = entry_str.split_once('\t') else {
+            return false;
+        };
+        if entry_path != rel_path {
+            return false;
+        }
+        let mut parts = meta_part.split_whitespace();
+        let idx_mode = parts.next().unwrap_or("");
+        let idx_oid = parts.next().unwrap_or("");
+        let idx_stage = parts.next().unwrap_or("");
+        if idx_stage != "0" || !matches!(idx_mode, "100644" | "100755") || idx_oid.is_empty() {
+            return false;
+        }
+        if matched_mode_oid.is_some() {
+            return false;
+        }
+        matched_mode_oid = Some((idx_mode, idx_oid));
     }
+    let Some((idx_mode, idx_oid)) = matched_mode_oid else {
+        return false;
+    };
 
     let disk_path = repo_root.join(rel_path);
     let Ok(meta) = fs::symlink_metadata(&disk_path) else {
@@ -2152,7 +2236,7 @@ fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) ->
     #[cfg(unix)]
     if is_repo_filemode_tracked(repo_root) {
         use std::os::unix::fs::PermissionsExt;
-        let disk_exec = (meta.permissions().mode() & 0o111) != 0;
+        let disk_exec = (meta.permissions().mode() & 0o100) != 0;
         let idx_exec = idx_mode == "100755";
         if disk_exec != idx_exec {
             return false;
@@ -2178,7 +2262,10 @@ fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) ->
     sha256_file_hex(&disk_path).is_ok_and(|actual| actual == expected_oid)
 }
 
-fn offline_status_filter_overrides(repo_root: &Path) -> Vec<String> {
+fn offline_status_filter_overrides_except(
+    repo_root: &Path,
+    keep_enabled: Option<&str>,
+) -> Vec<String> {
     let mut filter_names: BTreeSet<String> = BTreeSet::new();
     filter_names.insert("lfs".to_string());
     if let Ok(out) = Command::new("git")
@@ -2208,6 +2295,9 @@ fn offline_status_filter_overrides(repo_root: &Path) -> Vec<String> {
     }
     let mut args = Vec::with_capacity(filter_names.len() * 8);
     for name in filter_names {
+        if keep_enabled == Some(name.as_str()) {
+            continue;
+        }
         args.push("-c".to_string());
         args.push(format!("filter.{name}.clean="));
         args.push("-c".to_string());
@@ -2221,7 +2311,7 @@ fn offline_status_filter_overrides(repo_root: &Path) -> Vec<String> {
 }
 
 fn check_clean_worktree(repo_root: &Path) -> Result<(), String> {
-    let overrides = offline_status_filter_overrides(repo_root);
+    let overrides = offline_status_filter_overrides_except(repo_root, None);
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -2258,12 +2348,12 @@ fn check_clean_worktree(repo_root: &Path) -> Result<(), String> {
                     }
                     Some(custom_filter) => {
                         if is_trusted_local_filter(repo_root, custom_filter) {
-                            if is_path_clean_with_native_filter(repo_root, rel_str) {
+                            if is_path_clean_with_native_filter(repo_root, rel_str, custom_filter) {
                                 continue;
                             }
                         } else {
                             blocked_custom_filters.push(format!(
-                                "`{rel_str}` (filter `{custom_filter}` disabled offline; set `git config lunasense.allowLocalFilter.{custom_filter} true` if purely local)"
+                                "`{rel_str}` (filter `{custom_filter}` disabled offline; set `git config \"lunasense.{custom_filter}.allowLocalFilter\" true` if purely local)"
                             ));
                             continue;
                         }
@@ -2879,6 +2969,8 @@ pub fn run_blitz(
 
     let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
     let case_insensitive_fs = is_case_insensitive_dir(cleanroom.path());
+    let tree_ancestor_dirs = collect_tree_ancestor_dirs(&tree_paths);
+    let mut active_dirs = tree_ancestor_dirs.clone();
     let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
     let (pass1_files, pass1_attrs) =
         synthesize_patches(&base_files, &tree_paths, &all_refs, case_insensitive_fs)?;
@@ -2888,7 +2980,7 @@ pub fn run_blitz(
         if base_files.contains_key(rel) {
             write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
         } else {
-            write_cleanroom_new_file_exclusive(cleanroom.path(), &dest, content)?;
+            write_cleanroom_new_file_exclusive(cleanroom.path(), rel, content, &mut active_dirs)?;
         }
     }
 
@@ -2976,7 +3068,12 @@ pub fn run_blitz(
                 write_cleanroom_file_unlinked(cleanroom.path(), &dest, orig)?;
             } else {
                 let _ = fs::remove_file(&dest);
-                prune_empty_parent_dirs(&dest, cleanroom.path());
+                prune_empty_parent_dirs(
+                    cleanroom.path(),
+                    rel,
+                    &tree_ancestor_dirs,
+                    &mut active_dirs,
+                );
             }
         }
 
@@ -2987,7 +3084,12 @@ pub fn run_blitz(
             if base_files.contains_key(rel) {
                 write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
             } else {
-                write_cleanroom_new_file_exclusive(cleanroom.path(), &dest, content)?;
+                write_cleanroom_new_file_exclusive(
+                    cleanroom.path(),
+                    rel,
+                    content,
+                    &mut active_dirs,
+                )?;
             }
         }
 

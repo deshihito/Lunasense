@@ -4753,7 +4753,7 @@ fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_rec
     let _ = std::process::Command::new("git")
         .arg("-C")
         .arg(&dir)
-        .args(["config", "lunasense.allowLocalFilter.customclean", "true"])
+        .args(["config", "lunasense.customclean.allowLocalFilter", "true"])
         .output()
         .unwrap();
     let custom_ok = lunasense::run_blitz(
@@ -4770,6 +4770,235 @@ fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_rec
     )
     .expect("trusted local filter opt-in must succeed");
     assert!(custom_ok.ok);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn blitz_literal_pathspecs_case_sensitive_filter_lfs_owner_exec_unicode_dirs_and_probe_safety() {
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_pr9_edge_guards_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let nfc_cafe = "caf\u{00e9}";
+    let nfc_new_cafe = "new_caf\u{00e9}";
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join(nfc_cafe)).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"edge_guards_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn calc(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    // BUG_0002: Track `.lunasense_case_probe_a` in target commit and verify Cleanroom never deletes it!
+    std::fs::write(
+        dir.join(".lunasense_case_probe_a"),
+        "tracked-probe-sentinel\n",
+    )
+    .unwrap();
+    // BUG_0005: Track NFC Unicode directory `café/existing.txt`
+    std::fs::write(dir.join(nfc_cafe).join("existing.txt"), "nfc-dir\n").unwrap();
+    // BUG_0001 & SEC_0001: Pathspec-sensitive filenames + distinct case filter drivers
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "*.safe filter=SafeFilter\nlower.casef filter=safefilter\n*.lfsbin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.safe"), "a-base\n").unwrap();
+    std::fs::write(dir.join("[ab].safe"), "bracket-base\n").unwrap();
+    std::fs::write(dir.join("lower.casef"), "lower-base\n").unwrap();
+    #[cfg(unix)]
+    std::fs::write(dir.join(":notes.safe"), "colon-base\n").unwrap();
+
+    let abc_oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let ptr_text =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{abc_oid}\nsize 3\n");
+    std::fs::write(dir.join("l.lfsbin"), "not-a-pointer-diff-size").unwrap();
+    std::fs::write(dir.join("[lm].lfsbin"), &ptr_text).unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let lfs_cache_dir = dir.join(".git/lfs/objects/ba/78");
+    std::fs::create_dir_all(&lfs_cache_dir).unwrap();
+    std::fs::write(lfs_cache_dir.join(abc_oid), b"abc").unwrap();
+
+    for args in [
+        &[
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            "-A",
+        ][..],
+        &["commit", "-m", "init"][..],
+        &["config", "filter.SafeFilter.clean", "cat"][..],
+        &[
+            "config",
+            "filter.safefilter.clean",
+            "printf 'lower-base\\n'",
+        ][..],
+        &["config", "lunasense.SafeFilter.allowLocalFilter", "true"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    // Hydrate `[lm].lfsbin` to `"abc"`
+    std::fs::write(dir.join("[lm].lfsbin"), b"abc").unwrap();
+
+    // BUG_0004: On Unix, group-only executable bit (`0o654`) on `100644` hydrated LFS file MUST be treated as clean!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("[lm].lfsbin"),
+            std::fs::Permissions::from_mode(0o654),
+        )
+        .unwrap();
+    }
+
+    // SEC_0001: Put smudged bytes in `lower.casef` (`filter=safefilter`). Even though `safefilter`
+    // would clean it back to `"lower-base\n"` if executed, trusting `SafeFilter` MUST NOT trust `safefilter`!
+    std::fs::write(dir.join("lower.casef"), "smudged-lower-view\n").unwrap();
+    let base_cfg = lunasense::BlitzConfig {
+        branch: "main".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: None,
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("edge guards".to_string()),
+    };
+    let untrusted_case_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::calc {\npub fn calc(x: i32) -> i32 { x + 10 }\n}"
+                .to_string(),
+        }],
+        &base_cfg,
+    )
+    .expect_err("trusting SafeFilter must NOT trust lowercase safefilter");
+    assert!(
+        untrusted_case_err.contains("lunasense.safefilter.allowLocalFilter"),
+        "expected case-distinct safefilter block diagnostic, got: {untrusted_case_err}"
+    );
+    std::fs::write(dir.join("lower.casef"), "lower-base\n").unwrap();
+
+    // BUG_0001: Uncommitted edit on `[ab].safe` (wildcard pathspec) MUST be detected and NOT lost!
+    std::fs::write(dir.join("[ab].safe"), "dirty-bracket-edit\n").unwrap();
+    let bracket_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::calc {\npub fn calc(x: i32) -> i32 { x + 10 }\n}"
+                .to_string(),
+        }],
+        &base_cfg,
+    );
+    assert!(
+        bracket_err.is_err(),
+        "dirty `[ab].safe` with trusted filter must fail strict-clean-worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("[ab].safe")).unwrap(),
+        "dirty-bracket-edit\n"
+    );
+    std::fs::write(dir.join("[ab].safe"), "bracket-base\n").unwrap();
+
+    // BUG_0001 (Unix `:notes.safe` leading-colon pathspec magic): uncommitted edit MUST be detected and preserved!
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join(":notes.safe"), "dirty-colon-edit\n").unwrap();
+        let colon_err = lunasense::run_blitz(
+            &dir,
+            &[lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: "@replace src/lib.rs::calc {\npub fn calc(x: i32) -> i32 { x + 10 }\n}"
+                    .to_string(),
+            }],
+            &base_cfg,
+        );
+        assert!(
+            colon_err.is_err(),
+            "dirty `:notes.safe` must not be swallowed by Git pathspec magic"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(":notes.safe")).unwrap(),
+            "dirty-colon-edit\n"
+        );
+        std::fs::write(dir.join(":notes.safe"), "colon-base\n").unwrap();
+    }
+
+    // BUG_0002 + BUG_0004 + BUG_0005: With clean worktree (including 0o654 hydrated `[lm].lfsbin`),
+    // verify `.lunasense_case_probe_a` survives inside Cleanroom AND `@new_file` inside existing + new
+    // NFC Unicode directories succeeds!
+    let verify_probe_cmd = if cfg!(windows) {
+        "if exist .lunasense_case_probe_a (exit /b 0) else (exit /b 1)".to_string()
+    } else {
+        "test -f .lunasense_case_probe_a".to_string()
+    };
+    let ok_rep = lunasense::run_blitz(
+        &dir,
+        &[
+            lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: format!(
+                    "@replace src/lib.rs::calc {{\npub fn calc(x: i32) -> i32 {{ x + 42 }}\n}}\n@new_file {nfc_cafe}/added.txt {{\nhello-existing-nfc\n}}\n@new_file {nfc_new_cafe}/one.txt {{\none\n}}"
+                ),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w2".to_string(),
+                raw_text: format!("@new_file {nfc_new_cafe}/two.txt {{\ntwo\n}}"),
+            },
+        ],
+        &lunasense::BlitzConfig {
+            verify_cmd: Some(verify_probe_cmd),
+            ..base_cfg
+        },
+    )
+    .expect("tracked probe file + 0o654 LFS + NFC Unicode @new_file dirs must succeed");
+    assert!(ok_rep.ok);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".lunasense_case_probe_a")).unwrap(),
+        "tracked-probe-sentinel\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(nfc_cafe).join("added.txt")).unwrap(),
+        "hello-existing-nfc\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(nfc_new_cafe).join("two.txt")).unwrap(),
+        "two\n"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
