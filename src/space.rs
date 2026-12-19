@@ -4190,4 +4190,113 @@ pub fn dir_codec() {}
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_cross_selector_multi_module_diff_and_1000_file_linear_global_constraints() {
+        // 1. 1,000 unreferenced `.rs` files + 50 global constraints must produce ONLY 50 atoms (no 50,050 blowup)
+        //    and complete SAT check in milliseconds!
+        let thousand_files: Vec<(String, String)> = (0..1000)
+            .map(|i| {
+                (
+                    format!("src/mod_{i}.rs"),
+                    format!(
+                        "pub fn f_{i}() -> usize {{ {i} }}
+"
+                    ),
+                )
+            })
+            .collect();
+        let fifty_specs: Vec<(String, String)> = (0..50)
+            .map(|k| ("global".to_string(), format!("GLOBAL_CAP_{k} <= 1024")))
+            .collect();
+        let t0 = Instant::now();
+        let scoped =
+            extract_scoped_workspace_constraints(&thousand_files, &fifty_specs, 1, 0, i16::MAX);
+        assert_eq!(
+            scoped.atoms.len(),
+            50,
+            "unreferenced global constraints must not replicate across 1,000 files"
+        );
+        assert!(
+            extract_minimal_unsat_core(&scoped.atoms, &scoped.diffs).is_none(),
+            "50 compatible global specs must be SAT"
+        );
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "1,000-file SAT check took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Cross-selector difference constraint when `codec` matches multiple files
+        //    (`src/codec.rs` and `src/bin/admin/codec.rs`) linked against `src/limits.rs`:
+        let dir = make_temp_dir("cross_sel_multi_codec");
+        fs::create_dir_all(dir.join("src/bin/admin")).unwrap();
+        fs::write(
+            dir.join("src/codec.rs"),
+            "pub const A: i32 = 10;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/bin/admin/codec.rs"),
+            "pub const A: i32 = 10;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/limits.rs"),
+            "pub const B: i32 = 10;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub mod codec;
+pub mod limits;
+",
+        )
+        .unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        run_git(&dir, &["add", "."], None).unwrap();
+        run_git(&dir, &["commit", "-m", "seed multi codec + limits"], None).unwrap();
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+
+        space
+            .register_spec_constraint("global", "codec::A - src/limits.rs::B <= 1")
+            .unwrap();
+        let f1 = space
+            .claim_and_focus(
+                "w-cross",
+                "limits",
+                "add conflicting cross-file diff",
+                vec!["src/limits.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-cross",
+                f1.fencing_token,
+                &[FileArtifact {
+                    path: "src/limits.rs".to_string(),
+                    content: "// @invariant: src/limits.rs::B - src/codec.rs::A <= -2
+pub const B: i32 = 10;
+"
+                    .to_string(),
+                }],
+                "contradict library codec vs limits",
+            )
+            .unwrap();
+        let rep = space
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep.passed,
+            "cross-selector diff `codec::A - src/limits.rs::B <= 1` must conflict with `src/limits.rs::B - src/codec.rs::A <= -2`"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
