@@ -1664,10 +1664,172 @@ fn cmd_verify_mux(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse one `pack --target` spec: `<agent>=<file>::<symbol>[::<instruction>]`.
+///
+/// Accepts both the documented `::<instruction>` form (quoted or unquoted, including
+/// instructions containing Rust `::` paths after shell quote stripping) and the legacy
+/// `||<instruction>` form (preserving literal quotes verbatim). When `repo_dir` is provided,
+/// unquoted `::` boundaries are resolved against actual symbols in the target file so
+/// qualified symbols (`DaemonState::new`) and instructions containing `std::io` both work.
+fn parse_pack_target_spec_with_repo(
+    spec: &str,
+    repo_dir: Option<&Path>,
+) -> Result<PackTarget, String> {
+    const DEFAULT_INST: &str = "Update this function according to task requirements.";
+    let (aid, rest) = spec.split_once('=').ok_or(
+        "invalid `--target` format (expected `<agent>=<file>::<symbol>[::<instruction>]`)",
+    )?;
+    let (fp, sym_and_inst) = rest
+        .split_once("::")
+        .ok_or("invalid `--target` format (missing `::` between file and symbol)")?;
+    let fp = fp.trim();
+    let sym_and_inst = sym_and_inst.trim();
+
+    fn strip_matching_quote(s: &str, q: char) -> &str {
+        let s = s.trim();
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            &s[1..s.len() - 1]
+        } else {
+            s
+        }
+    }
+    fn is_plain_ident(s: &str) -> bool {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    // 1. Pick the leftmost explicit delimiter among `||`, `::"`, and `::'` so `||` or opposite
+    //    quotes inside a quoted `::<instruction>` never hijack the split boundary.
+    let explicit_delim = [
+        sym_and_inst.find("||").map(|i| (i, 0u8)),
+        sym_and_inst.find("::\"").map(|i| (i, 1u8)),
+        sym_and_inst.find("::'").map(|i| (i, 2u8)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(i, _)| *i);
+
+    let (sym, inst): (&str, &str) = match explicit_delim {
+        Some((idx, 0)) => {
+            // Legacy `||`: trim only, never strip quotes from literal strings inside instruction.
+            (sym_and_inst[..idx].trim(), sym_and_inst[idx + 2..].trim())
+        }
+        Some((idx, 1)) => (
+            sym_and_inst[..idx].trim(),
+            strip_matching_quote(&sym_and_inst[idx + 2..], '"'),
+        ),
+        Some((idx, 2)) => (
+            sym_and_inst[..idx].trim(),
+            strip_matching_quote(&sym_and_inst[idx + 2..], '\''),
+        ),
+        _ => {
+            // 2. No explicit delimiter. If `repo_dir` is available and `sym_and_inst` contains `::`,
+            //    resolve the longest prefix that matches a symbol in the target file.
+            let mut resolved_from_file: Option<(&str, &str)> = None;
+            if sym_and_inst.contains("::") {
+                if let Some(root) = repo_dir {
+                    if let (Ok(canon_root), Ok(rel)) = (
+                        fs::canonicalize(root),
+                        lunasense::validate_repo_rel_path(fp),
+                    ) {
+                        if let Ok(src) =
+                            lunasense::read_repo_file_no_symlink(&canon_root, root, &rel)
+                        {
+                            let spans = lunasense::extract_symbol_spans(&rel, &src);
+                            if lunasense::find_symbol_span_in_source(
+                                &spans,
+                                &rel,
+                                Some(&src),
+                                sym_and_inst,
+                            )
+                            .is_ok()
+                            {
+                                resolved_from_file = Some((sym_and_inst, DEFAULT_INST));
+                            } else {
+                                let sep_indices: Vec<usize> =
+                                    sym_and_inst.match_indices("::").map(|(i, _)| i).collect();
+                                for &idx in sep_indices.iter().rev() {
+                                    let cand = sym_and_inst[..idx].trim();
+                                    if !cand.is_empty()
+                                        && lunasense::find_symbol_span_in_source(
+                                            &spans,
+                                            &rel,
+                                            Some(&src),
+                                            cand,
+                                        )
+                                        .is_ok()
+                                    {
+                                        resolved_from_file =
+                                            Some((cand, sym_and_inst[idx + 2..].trim()));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(pair) = resolved_from_file {
+                pair
+            } else if let Some(first_sep) = sym_and_inst.find("::") {
+                // 3. Pure syntactic fallback (left-to-right, max 2 symbol segments).
+                let after_first = &sym_and_inst[first_sep + 2..];
+                match after_first.find("::") {
+                    Some(rel_second) => {
+                        let seg1 = after_first[..rel_second].trim();
+                        if is_plain_ident(seg1) {
+                            let second_sep = first_sep + 2 + rel_second;
+                            (
+                                sym_and_inst[..second_sep].trim(),
+                                sym_and_inst[second_sep + 2..].trim(),
+                            )
+                        } else {
+                            (sym_and_inst[..first_sep].trim(), after_first.trim())
+                        }
+                    }
+                    None => {
+                        if is_plain_ident(after_first.trim()) {
+                            (sym_and_inst, DEFAULT_INST)
+                        } else {
+                            (sym_and_inst[..first_sep].trim(), after_first.trim())
+                        }
+                    }
+                }
+            } else {
+                (sym_and_inst, DEFAULT_INST)
+            }
+        }
+    };
+
+    if sym.is_empty() {
+        return Err("invalid `--target` format (empty symbol)".to_string());
+    }
+    Ok(PackTarget {
+        agent_id: aid.trim().to_string(),
+        file_path: fp.to_string(),
+        symbol: sym.to_string(),
+        instruction: inst.to_string(),
+    })
+}
+
+#[cfg(test)]
+fn parse_pack_target_spec(spec: &str) -> Result<PackTarget, String> {
+    parse_pack_target_spec_with_repo(spec, None)
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
+    enum PendingTarget {
+        Raw(String),
+        Parsed(PackTarget),
+    }
     let mut repo_dir = PathBuf::from(".");
     let mut out_path: Option<PathBuf> = None;
-    let mut targets: Vec<PackTarget> = Vec::new();
+    let mut pending: Vec<PendingTarget> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -1682,25 +1844,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             "--target" | "-t" => {
                 i += 1;
                 let spec = args.get(i).ok_or("missing `--target` value")?;
-                let (aid, rest) = spec
-                    .split_once('=')
-                    .ok_or("invalid `--target` format (expected `<agent>=<file>::<symbol>[::<instruction>]`)")?;
-                let (fp, sym_and_inst) = rest
-                    .split_once("::")
-                    .ok_or("invalid `--target` format (missing `::` between file and symbol)")?;
-                let (sym, inst) = match sym_and_inst.split_once("||") {
-                    Some((s, ins)) => (s.trim(), ins.trim()),
-                    None => (
-                        sym_and_inst.trim(),
-                        "Update this function according to task requirements.",
-                    ),
-                };
-                targets.push(PackTarget {
-                    agent_id: aid.trim().to_string(),
-                    file_path: fp.trim().to_string(),
-                    symbol: sym.to_string(),
-                    instruction: inst.to_string(),
-                });
+                pending.push(PendingTarget::Raw(spec.clone()));
             }
             "--targets-json" => {
                 i += 1;
@@ -1732,17 +1876,26 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                         .get_str("instruction")
                         .unwrap_or("Update this function according to task requirements.")
                         .to_string();
-                    targets.push(PackTarget {
+                    pending.push(PendingTarget::Parsed(PackTarget {
                         agent_id,
                         file_path,
                         symbol,
                         instruction,
-                    });
+                    }));
                 }
             }
             other => return Err(format!("unknown `pack` option `{other}`")),
         }
         i += 1;
+    }
+    let mut targets: Vec<PackTarget> = Vec::with_capacity(pending.len());
+    for item in pending {
+        match item {
+            PendingTarget::Raw(spec) => {
+                targets.push(parse_pack_target_spec_with_repo(&spec, Some(&repo_dir))?);
+            }
+            PendingTarget::Parsed(t) => targets.push(t),
+        }
     }
     let rep = run_pack(&repo_dir, &targets)?;
     let json_str = format_pack_report_json_string(&rep);
@@ -1872,5 +2025,104 @@ fn main() {
     if let Err(e) = res {
         eprintln!("error: {e}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod pack_target_spec_tests {
+    use super::parse_pack_target_spec;
+
+    #[test]
+    fn documented_double_colon_instruction() {
+        // Verbatim README example shape.
+        let t =
+            parse_pack_target_spec("w1=src/daemon.rs::escape_json::\"制御文字のエスケープを追加\"")
+                .unwrap();
+        assert_eq!(t.agent_id, "w1");
+        assert_eq!(t.file_path, "src/daemon.rs");
+        assert_eq!(t.symbol, "escape_json");
+        assert_eq!(t.instruction, "制御文字のエスケープを追加");
+    }
+
+    #[test]
+    fn unquoted_instruction_with_spaces_or_non_ascii() {
+        let t = parse_pack_target_spec("w2=src/mod_a.rs::fn_two::Update fn_two now").unwrap();
+        assert_eq!(t.symbol, "fn_two");
+        assert_eq!(t.instruction, "Update fn_two now");
+
+        let t =
+            parse_pack_target_spec("w2=src/daemon.rs::is_loopback_ip::IPv6判定を厳格化").unwrap();
+        assert_eq!(t.symbol, "is_loopback_ip");
+        assert_eq!(t.instruction, "IPv6判定を厳格化");
+    }
+
+    #[test]
+    fn legacy_pipe_instruction_still_works() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::escape_json||fix it").unwrap();
+        assert_eq!(t.symbol, "escape_json");
+        assert_eq!(t.instruction, "fix it");
+    }
+
+    #[test]
+    fn qualified_symbol_without_instruction_is_not_split() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::DaemonState::new").unwrap();
+        assert_eq!(t.symbol, "DaemonState::new");
+        assert!(t.instruction.starts_with("Update this function"));
+    }
+
+    #[test]
+    fn qualified_symbol_with_quoted_instruction() {
+        let t =
+            parse_pack_target_spec("w1=src/daemon.rs::DaemonState::new::\"use std::io\"").unwrap();
+        assert_eq!(t.symbol, "DaemonState::new");
+        assert_eq!(t.instruction, "use std::io");
+    }
+
+    #[test]
+    fn bare_symbol_gets_default_instruction() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::escape_json").unwrap();
+        assert_eq!(t.symbol, "escape_json");
+        assert!(t.instruction.starts_with("Update this function"));
+    }
+
+    #[test]
+    fn unquoted_instruction_with_rust_path_splits_at_symbol_boundary() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::escape_json::Use std::io for errors")
+            .unwrap();
+        assert_eq!(t.symbol, "escape_json");
+        assert_eq!(t.instruction, "Use std::io for errors");
+
+        let t2 =
+            parse_pack_target_spec("w2=src/daemon.rs::DaemonState::new::Use std::io for errors")
+                .unwrap();
+        assert_eq!(t2.symbol, "DaemonState::new");
+        assert_eq!(t2.instruction, "Use std::io for errors");
+    }
+
+    #[test]
+    fn quoted_instruction_with_logical_or_and_nested_quotes() {
+        let t = parse_pack_target_spec(
+            "w1=src/daemon.rs::is_loopback_ip::\"Use ip.is_loopback() || allow_ipv6\"",
+        )
+        .unwrap();
+        assert_eq!(t.symbol, "is_loopback_ip");
+        assert_eq!(t.instruction, "Use ip.is_loopback() || allow_ipv6");
+
+        let t2 = parse_pack_target_spec(
+            r#"w2=src/daemon.rs::escape_json::'handle ::" literal || keep'"#,
+        )
+        .unwrap();
+        assert_eq!(t2.symbol, "escape_json");
+        assert_eq!(t2.instruction, r#"handle ::" literal || keep"#);
+    }
+
+    #[test]
+    fn legacy_pipe_preserves_quotes_verbatim() {
+        let t = parse_pack_target_spec(
+            "w1=src/daemon.rs::escape_json||\"bad input\" -> \"invalid input\"",
+        )
+        .unwrap();
+        assert_eq!(t.symbol, "escape_json");
+        assert_eq!(t.instruction, "\"bad input\" -> \"invalid input\"");
     }
 }

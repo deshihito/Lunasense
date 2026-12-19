@@ -290,7 +290,8 @@ pub fn validate_blitz_patch_path(raw: &str) -> Result<String, String> {
 
 /// Read a repository file for [`run_pack`], refusing any symlink traversal or escape outside
 /// `canon_repo`.
-fn read_repo_file_no_symlink(
+/// Read a repository-relative file strictly inside `canon_repo`, rejecting any symlink component.
+pub fn read_repo_file_no_symlink(
     canon_repo: &Path,
     repo_root: &Path,
     rel: &str,
@@ -680,26 +681,198 @@ pub fn extract_symbol_spans(rel_path: &str, src: &str) -> Vec<SymbolSpan> {
     out
 }
 
-/// Find a unique [`SymbolSpan`] matching `symbol` (either `qualified_name` or `trait_qualified_name`).
-pub fn find_symbol_span<'a>(
+/// Count all `fn <short_name>` declarations anywhere in `src` (including nested inline `mod`
+/// blocks and inner functions), skipping comments, strings, and raw strings.
+fn count_all_fn_defs_named(src: &str, short_name: &str) -> usize {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < n {
+        if let Some(next_i) = try_skip_non_code_token(b, i) {
+            i = next_i;
+            continue;
+        }
+        if is_ident_start(b[i]) {
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            if &src[start..i] == "fn" {
+                let mut j = i;
+                while j < n {
+                    if b[j].is_ascii_whitespace() {
+                        j += 1;
+                    } else if let Some(nj) = try_skip_non_code_token(b, j) {
+                        j = nj;
+                    } else {
+                        break;
+                    }
+                }
+                if j < n && is_ident_start(b[j]) {
+                    let ns = j;
+                    j += 1;
+                    while j < n && is_ident_cont(b[j]) {
+                        j += 1;
+                    }
+                    if &src[ns..j] == short_name {
+                        count += 1;
+                    }
+                    i = j;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn exact_match_count(all_spans: &[SymbolSpan], file_path: &str, name: &str) -> usize {
+    all_spans
+        .iter()
+        .filter(|s| {
+            s.file_path == file_path
+                && (s.qualified_name == name || s.trait_qualified_name.as_deref() == Some(name))
+        })
+        .count()
+}
+
+fn format_candidate_list(
+    all_spans: &[SymbolSpan],
+    file_path: &str,
+    matches: &[&SymbolSpan],
+    max_items: usize,
+) -> String {
+    let mut selectable: Vec<&str> = Vec::new();
+    let mut unselectable_inherent: Vec<&str> = Vec::new();
+    for s in matches {
+        let name = s
+            .trait_qualified_name
+            .as_deref()
+            .unwrap_or(&s.qualified_name);
+        if exact_match_count(all_spans, file_path, name) == 1 {
+            selectable.push(name);
+        } else if s.trait_qualified_name.is_none()
+            && !unselectable_inherent.contains(&s.qualified_name.as_str())
+        {
+            unselectable_inherent.push(&s.qualified_name);
+        }
+    }
+    let mut out = if selectable.len() > max_items {
+        format!(
+            "{}, ... (+{} more)",
+            selectable[..max_items].join(", "),
+            selectable.len() - max_items
+        )
+    } else {
+        selectable.join(", ")
+    };
+    if !unselectable_inherent.is_empty() {
+        let note = format!(
+            "inherent method {} has no unique selector while a same-name trait impl exists",
+            unselectable_inherent.join(", ")
+        );
+        if out.is_empty() {
+            out = note;
+        } else {
+            out.push_str("; ");
+            out.push_str(&note);
+        }
+    }
+    out
+}
+
+/// Find a unique [`SymbolSpan`] matching `symbol`, optionally checking full `file_src` to
+/// prevent unqualified short-name fallback when inline `mod` blocks also declare the same name.
+pub fn find_symbol_span_in_source<'a>(
     spans: &'a [SymbolSpan],
     file_path: &str,
+    file_src: Option<&str>,
     symbol: &str,
 ) -> Result<&'a SymbolSpan, String> {
-    let matches: Vec<&SymbolSpan> = spans
+    let exact: Vec<&SymbolSpan> = spans
         .iter()
         .filter(|s| {
             s.file_path == file_path
                 && (s.qualified_name == symbol || s.trait_qualified_name.as_deref() == Some(symbol))
         })
         .collect();
-    match matches.len() {
-        0 => Err(format!("symbol `{file_path}::{symbol}` not found")),
-        1 => Ok(matches[0]),
-        n => Err(format!(
-            "ambiguous symbol `{file_path}::{symbol}` ({n} matches; qualify with `(Trait as Type)::fn`)"
-        )),
+    match exact.len() {
+        1 => return Ok(exact[0]),
+        n if n > 1 => {
+            let cands = format_candidate_list(spans, file_path, &exact, 8);
+            return Err(format!(
+                "ambiguous symbol `{file_path}::{symbol}` ({n} matches; qualify with `(Trait as Type)::fn`; candidates: {cands})"
+            ));
+        }
+        _ => {}
     }
+
+    if !symbol.contains("::") {
+        let short_matches: Vec<&SymbolSpan> = spans
+            .iter()
+            .filter(|s| {
+                s.file_path == file_path && s.qualified_name.rsplit("::").next() == Some(symbol)
+            })
+            .collect();
+        match short_matches.len() {
+            1 => {
+                if let Some(src) = file_src {
+                    let total_defs = count_all_fn_defs_named(src, symbol);
+                    if total_defs > 1 {
+                        let cands = format_candidate_list(spans, file_path, &short_matches, 8);
+                        return Err(format!(
+                            "ambiguous unqualified symbol `{file_path}::{symbol}` ({total_defs} declarations in file including nested modules/blocks; qualify explicitly; top-level candidate: {cands})"
+                        ));
+                    }
+                }
+                return Ok(short_matches[0]);
+            }
+            n if n > 1 => {
+                let cands = format_candidate_list(spans, file_path, &short_matches, 8);
+                return Err(format!(
+                    "ambiguous unqualified symbol `{file_path}::{symbol}` ({n} matches; qualify with one of: {cands})"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let req_short = symbol.rsplit("::").next().unwrap_or(symbol);
+    let near: Vec<&SymbolSpan> = spans
+        .iter()
+        .filter(|s| {
+            s.file_path == file_path && s.qualified_name.rsplit("::").next() == Some(req_short)
+        })
+        .collect();
+    let file_all: Vec<&SymbolSpan> = if near.is_empty() {
+        spans.iter().filter(|s| s.file_path == file_path).collect()
+    } else {
+        near
+    };
+    if file_all.is_empty() {
+        Err(format!("symbol `{file_path}::{symbol}` not found"))
+    } else {
+        let cands = format_candidate_list(spans, file_path, &file_all, 12);
+        Err(format!(
+            "symbol `{file_path}::{symbol}` not found (candidates in `{file_path}`: {cands})"
+        ))
+    }
+}
+
+/// Find a unique [`SymbolSpan`] matching `symbol` (either `qualified_name`, `trait_qualified_name`,
+/// or a unique unqualified trailing function name within `file_path`).
+pub fn find_symbol_span<'a>(
+    spans: &'a [SymbolSpan],
+    file_path: &str,
+    symbol: &str,
+) -> Result<&'a SymbolSpan, String> {
+    find_symbol_span_in_source(spans, file_path, None, symbol)
 }
 
 /// Collect all non-symlink `.rs` files under `<repo_root>/src` (sorted deterministically).
@@ -784,7 +957,7 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
         let file_spans = spans_by_file
             .get(&rel)
             .ok_or_else(|| format!("no spans for `{rel}`"))?;
-        let sp = find_symbol_span(file_spans, &rel, &t.symbol)?;
+        let sp = find_symbol_span_in_source(file_spans, &rel, Some(src), &t.symbol)?;
 
         let current_source = src[sp.attr_start..sp.byte_end].to_string();
         let contract_context: Vec<String> = file_spans
@@ -1093,7 +1266,7 @@ fn synthesize_patches(
         let spans = extract_symbol_spans(&fpath, orig);
 
         let mut edits: Vec<(usize, usize, bool, String, String, String)> = Vec::new();
-        let mut replaced_syms: HashSet<String> = HashSet::new();
+        let mut replaced_spans: HashSet<(usize, usize)> = HashSet::new();
 
         if let Some(fpatches) = span_edits_by_file.get(&fpath) {
             for ap in fpatches {
@@ -1103,12 +1276,18 @@ fn synthesize_patches(
                         body,
                         ..
                     } => {
-                        if !replaced_syms.insert(qualified_symbol.clone()) {
+                        let sp = find_symbol_span_in_source(
+                            &spans,
+                            &fpath,
+                            Some(orig),
+                            qualified_symbol,
+                        )?;
+                        if !replaced_spans.insert((sp.attr_start, sp.byte_end)) {
                             return Err(format!(
-                                "same-symbol collision on `{fpath}::{qualified_symbol}`"
+                                "same-symbol collision on `{fpath}::{}`",
+                                sp.qualified_name
                             ));
                         }
-                        let sp = find_symbol_span(&spans, &fpath, qualified_symbol)?;
                         let replace_start = if body.trim_start().starts_with("#[") {
                             sp.attr_start
                         } else {
@@ -1128,7 +1307,12 @@ fn synthesize_patches(
                         body,
                         ..
                     } => {
-                        let sp = find_symbol_span(&spans, &fpath, qualified_symbol)?;
+                        let sp = find_symbol_span_in_source(
+                            &spans,
+                            &fpath,
+                            Some(orig),
+                            qualified_symbol,
+                        )?;
                         edits.push((
                             sp.byte_end,
                             sp.byte_end,
