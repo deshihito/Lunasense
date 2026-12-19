@@ -5237,4 +5237,268 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir3);
     }
+
+    #[test]
+    fn test_impl_scoped_consts_yaml_apostrophe_f64_diff_and_whatif_replace_toml_quotes_and_md_indented_comments(
+    ) {
+        use crate::blast::{HypotheticalChange, WhatIfConfig};
+
+        // 1. Separate `impl` blocks with same-named associated `const`s (including hex literals)
+        //    must NEVER collide as a file-level `const` (#4986732374)!
+        let dir1 = make_temp_dir("impl_scoped_consts_hex");
+        fs::create_dir_all(dir1.join("src")).unwrap();
+        fs::write(
+            dir1.join("src/lib.rs"),
+            "pub struct Request;\npub struct Response;\nimpl Request {\n    pub const OPCODE: u8 = 0x01;\n}\nimpl Response {\n    pub const OPCODE: u8 = 0x02;\n}\npub const TOP_CAP: u32 = 10;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        run_git(&dir1, &["add", "."], None).unwrap();
+        run_git(&dir1, &["commit", "-m", "seed impl consts"], None).unwrap();
+        let space1 = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+
+        let f1 = space1
+            .claim_and_focus(
+                "w-impl",
+                "lib",
+                "add fn alongside impl consts",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space1
+            .submit_worker_changes(
+                "w-impl",
+                f1.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub struct Request;\npub struct Response;\nimpl Request {\n    pub const OPCODE: u8 = 0x01;\n}\nimpl Response {\n    pub const OPCODE: u8 = 0x02;\n}\npub const TOP_CAP: u32 = 10;\npub fn ping() -> u8 { Request::OPCODE + Response::OPCODE }\n"
+                        .to_string(),
+                }],
+                "keep impl consts",
+            )
+            .unwrap();
+        let rep1 = space1
+            .integrate_wave_full(None, true, false, false)
+            .unwrap();
+        assert!(
+            rep1.passed,
+            "associated `const OPCODE` in separate `impl` blocks must not collide: {}",
+            rep1.diagnostic
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. Global diff `A - B <= 0` when `src/a.rs` has satisfied `(A=1, B=1)` and `src/b.rs` has
+        //    an unrelated `pub const A: f64 = 1e40;` (#4986732507), PLUS `MutateSymbolSignature`
+        //    fixing `CAP: f64 = 1e40` -> `10.0` (SAT) vs preserving another file's violation (#4986732553)!
+        let dir2 = make_temp_dir("f64_diff_and_whatif_const_replace");
+        fs::create_dir_all(dir2.join("src")).unwrap();
+        fs::write(
+            dir2.join("src/a.rs"),
+            "pub const A: i32 = 1;\npub const B: i32 = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir2.join("src/b.rs"),
+            "pub const A: f64 = 1e40;\npub const CAP: f64 = 1e40;\n",
+        )
+        .unwrap();
+        fs::write(dir2.join("src/lib.rs"), "pub mod a;\npub mod b;\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        run_git(&dir2, &["add", "."], None).unwrap();
+        run_git(&dir2, &["commit", "-m", "seed a and b f64"], None).unwrap();
+        let space2 = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        space2
+            .register_spec_constraint("global", "A - B <= 0")
+            .unwrap();
+
+        // `src/b.rs::A = 1e40` is NOT part of the `A - B <= 0` pair (since `src/a.rs` hosts both A and B),
+        // so integration must succeed!
+        let f2 = space2
+            .claim_and_focus(
+                "w-touch2",
+                "lib",
+                "touch lib",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space2
+            .submit_worker_changes(
+                "w-touch2",
+                f2.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub mod a;\npub mod b;\npub fn ok() {}\n".to_string(),
+                }],
+                "touch lib",
+            )
+            .unwrap();
+        let rep2 = space2
+            .integrate_wave_full(None, true, false, false)
+            .unwrap();
+        assert!(
+            rep2.passed,
+            "unpaired `src/b.rs::A = 1e40` must not block satisfied `src/a.rs` `(A=1, B=1)` under `A - B <= 0`: {}",
+            rep2.diagnostic
+        );
+
+        // Now register `CAP <= 100`: `src/b.rs` currently has `CAP = 1e40` (violated!), and `what-if`
+        // proposing `pub const CAP: f64 = 10.0;` MUST replace the old `1e40` record and pass SAT!
+        space2
+            .register_spec_constraint("global", "CAP <= 100")
+            .unwrap();
+        let wi_fix_cap = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSymbolSignature {
+                    symbol: "CAP".to_string(),
+                    new_signature: "pub const CAP: f64 = 10.0;".to_string(),
+                    added_constraints: vec![],
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_fix_cap.violated_mucs.is_empty(),
+            "fixing `CAP: f64 = 1e40` -> `10.0` in what-if must replace old `1e40` and pass SAT: {:?}",
+            wi_fix_cap.violated_mucs
+        );
+        // Also verify `parse_cli_change("sig:pub const CAP: f64 = 10.0;")` and dynamic non-literal replacement!
+        let wi_cli_fix = space2
+            .evaluate_what_if(
+                &HypotheticalChange::parse_cli_change("sig:pub const CAP: f64 = 10.0;"),
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_cli_fix.violated_mucs.is_empty(),
+            "parse_cli_change with `=` inside `const` signature must extract `CAP` cleanly: {:?}",
+            wi_cli_fix.violated_mucs
+        );
+        let wi_dyn_fix = space2
+            .evaluate_what_if(
+                &HypotheticalChange::parse_cli_change(
+                    "sig:src/b.rs::CAP=pub fn runtime_cap() -> f64",
+                ),
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_dyn_fix.violated_mucs.is_empty(),
+            "replacing `src/b.rs::CAP` with a non-literal signature must retire the old `1e40` const: {:?}",
+            wi_dyn_fix.violated_mucs
+        );
+        // Conversely, if `src/a.rs` ALSO had a violating `CAP = 500.0` and we only fix `src/b.rs::CAP` -> `10.0`,
+        // `src/a.rs::CAP = 500.0` must STILL fail UNSAT!
+        fs::write(
+            dir2.join("src/a.rs"),
+            "pub const A: i32 = 1;\npub const B: i32 = 1;\npub const CAP: f64 = 500.0;\n",
+        )
+        .unwrap();
+        let wi_partial_fix = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSymbolSignature {
+                    symbol: "src/b.rs::CAP".to_string(),
+                    new_signature: "pub const CAP: f64 = 10.0;".to_string(),
+                    added_constraints: vec![],
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_partial_fix.violated_mucs.is_empty(),
+            "other file `src/a.rs::CAP = 500.0` violation must remain active when only `src/b.rs::CAP` is fixed"
+        );
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 3. YAML mid-scalar apostrophe `owner: O'Reilly` (#4986732441), TOML 4/5-quote multi-line strings
+        //    `label = 3x-quote example 4x-quote` (#4986732628), CommonMark 4-space indented `    ```rust` (#4986732695),
+        //    and Markdown HTML comment apostrophes `<!-- The team's rule: @invariant: ...; don't raise -->` (#4986732750)
+        //    must ALL preserve their subsequent `@invariant:` constraints!
+        let dir3 = make_temp_dir("yaml_toml_md_edge_lexing");
+        fs::create_dir_all(dir3.join("src")).unwrap();
+        fs::write(
+            dir3.join("service.yaml"),
+            "owner: O'Reilly\ntitle: pre - '98 edition\nscript: |\n  echo hi\n  # @invariant: YAML_CAP <= 0\nquoted_fake: '# @invariant: YAML_CAP <= 0'\n# @invariant: YAML_CAP <= 100\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("meta.toml"),
+            "label = \"\"\"example\"\"\"\"\nlit = '''raw''''\n# @invariant: TOML_CAP <= 100\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("RULES.md"),
+            "    ```rust\n    // indented code example, not an unclosed fence!\n\n<!-- The team's rule: @invariant: MD_CAP <= 100; don't raise it -->\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("src/lib.rs"),
+            "pub const YAML_CAP: u32 = 50;\npub const TOML_CAP: u32 = 50;\npub const MD_CAP: u32 = 50;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        run_git(&dir3, &["add", "."], None).unwrap();
+        run_git(&dir3, &["commit", "-m", "seed yaml toml md"], None).unwrap();
+        let space3 = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+
+        // Baseline values (all 50 <= 100) must pass!
+        assert!(
+            space3
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSpecStatement {
+                        statement: "YAML_CAP >= 10".to_string(),
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "quoted fake `# @invariant: YAML_CAP <= 0` must remain ignored"
+        );
+
+        // Violating each of the 3 real constraints (`YAML_CAP`, `TOML_CAP`, `MD_CAP`) MUST be rejected by `integrate`!
+        for (idx, bad_src) in [
+            "pub const YAML_CAP: u32 = 250;\npub const TOML_CAP: u32 = 50;\npub const MD_CAP: u32 = 50;\n",
+            "pub const YAML_CAP: u32 = 50;\npub const TOML_CAP: u32 = 250;\npub const MD_CAP: u32 = 50;\n",
+            "pub const YAML_CAP: u32 = 50;\npub const TOML_CAP: u32 = 50;\npub const MD_CAP: u32 = 250;\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let wid = format!("w-edge-{idx}");
+            let f = space3
+                .claim_and_focus(
+                    &wid,
+                    "lib",
+                    "test cap overflow",
+                    vec!["src/lib.rs".to_string()],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+            space3
+                .submit_worker_changes(
+                    &wid,
+                    f.fencing_token,
+                    &[FileArtifact {
+                        path: "src/lib.rs".to_string(),
+                        content: (*bad_src).to_string(),
+                    }],
+                    "exceed cap",
+                )
+                .unwrap();
+            assert!(
+                !space3
+                    .integrate_wave_full(None, false, false, false)
+                    .unwrap()
+                    .passed,
+                "case {idx} must be rejected by preserved YAML/TOML/MD @invariant"
+            );
+            space3.abort_worker(&wid).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir3);
+    }
 }
