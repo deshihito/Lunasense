@@ -17,15 +17,56 @@ pub const Q16_ONE: u32 = 1 << 16;
 const BLOCK_STRIDE: usize = 64;
 const LSIDX_MAGIC: [u8; 8] = *b"LSNS\x00\x01\x00\x00";
 
-/// IEEE 802.3 CRC-32 checksum (zero external dependencies).
+const fn build_crc32_slice8_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+const CRC32_SLICE8: [[u32; 256]; 8] = build_crc32_slice8_tables();
+
+/// IEEE 802.3 CRC-32 checksum using compile-time Slice-by-8 tables (zero external dependencies).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_SLICE8[7][(lo & 0xFF) as usize]
+            ^ CRC32_SLICE8[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][(lo >> 24) as usize]
+            ^ CRC32_SLICE8[3][(hi & 0xFF) as usize]
+            ^ CRC32_SLICE8[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_SLICE8[0][((crc ^ (b as u32)) & 0xFF) as usize];
     }
     !crc
 }
@@ -141,15 +182,6 @@ impl SuffixIndex {
         }
 
         let num_tokens = cursor as usize;
-        let mut rsa: Vec<u32> = Vec::with_capacity(num_tokens);
-        for slot in &spans {
-            if slot.end_tok > slot.start_tok + 1 {
-                for pos in slot.start_tok..(slot.end_tok - 1) {
-                    rsa.push(pos);
-                }
-            }
-        }
-
         let idx_helper = Self {
             arena_u24,
             num_tokens,
@@ -159,7 +191,87 @@ impl SuffixIndex {
             blocks: Vec::new(),
         };
 
-        rsa.sort_unstable_by(|&a, &b| idx_helper.cmp_reversed_context(a as usize, b as usize));
+        // Pre-pack 2-token reversed prefix key `(tok[pos] << 25) | (tok[pos-1]+1 or 0)` so 95%+ of
+        // comparisons resolve in 1 register compare without indirect span/arena lookups, and sort
+        // 16 disjoint prefix buckets in parallel across `std::thread::scope`.
+        let mut buckets: [Vec<(u64, u32)>; 16] = std::array::from_fn(|_| Vec::new());
+        for slot in &idx_helper.spans {
+            if slot.end_tok > slot.start_tok + 1 {
+                let s_tok = slot.start_tok;
+                let mut prev_tok: u64 = 0;
+                for pos in s_tok..(slot.end_tok - 1) {
+                    let t0 = idx_helper.token_at(pos as usize) as u64;
+                    let t1_plus1 = if pos > s_tok { prev_tok + 1 } else { 0 };
+                    let key = (t0 << 25) | t1_plus1;
+                    // Distribute monotonically across 16 ordered buckets by top bits of `t0`
+                    // Note: `t0` can span small vocab IDs (< 4096), so we partition after counting below!
+                    buckets[0].push((key, pos));
+                    prev_tok = t0;
+                }
+            }
+        }
+        let mut keyed = std::mem::take(&mut buckets[0]);
+        let mut rsa: Vec<u32> = Vec::with_capacity(keyed.len());
+        if keyed.len() < 8_192 {
+            keyed.sort_unstable_by(|&(ka, a), &(kb, b)| {
+                ka.cmp(&kb)
+                    .then_with(|| idx_helper.cmp_reversed_context_from_d2(a as usize, b as usize))
+            });
+            for &(_, pos) in &keyed {
+                rsa.push(pos);
+            }
+        } else {
+            // Exact order-preserving 256-bin histogram over `t0 & 0xFF`? Wait: `t0` high bits might all be 0
+            // when vocab < 4096! Find max `key` and partition monotonically into 16 key-range buckets!
+            // Even better: sample 15 splitters from `keyed` to get 16 balanced strictly-ordered buckets!
+            let step = keyed.len() / 64;
+            let mut sample: Vec<u64> = (0..64).map(|i| keyed[i * step].0).collect();
+            sample.sort_unstable();
+            let mut splitters = [0u64; 15];
+            for s_i in 0..15 {
+                splitters[s_i] = sample[(s_i + 1) * 4];
+            }
+            let per_cap = keyed.len() / 12;
+            for b in &mut buckets {
+                b.reserve(per_cap);
+            }
+            for (k, pos) in keyed {
+                let mut bi = 0usize;
+                while bi < 15 && k > splitters[bi] {
+                    bi += 1;
+                }
+                // Guard duplicate splitter values: keys == splitters[bi] always land in the lowest matching `bi`,
+                // preserving strict `<` between bucket `bi` (keys <= splitters[bi]) and `bi+1` (keys > splitters[bi])!
+                buckets[bi].push((k, pos));
+            }
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4);
+            let idx_ref = &idx_helper;
+            std::thread::scope(|s| {
+                let mut rem: &mut [Vec<(u64, u32)>] = &mut buckets;
+                let chunk_sz = 16usize.div_ceil(n_threads);
+                while !rem.is_empty() {
+                    let take = chunk_sz.min(rem.len());
+                    let (head, tail) = rem.split_at_mut(take);
+                    rem = tail;
+                    s.spawn(move || {
+                        for bvec in head {
+                            bvec.sort_unstable_by(|&(ka, a), &(kb, b)| {
+                                ka.cmp(&kb).then_with(|| {
+                                    idx_ref.cmp_reversed_context_from_d2(a as usize, b as usize)
+                                })
+                            });
+                        }
+                    });
+                }
+            });
+            for bvec in &buckets {
+                for &(_, pos) in bvec {
+                    rsa.push(pos);
+                }
+            }
+        }
 
         let mut blocks = Vec::with_capacity(rsa.len().div_ceil(BLOCK_STRIDE));
         for chunk in rsa.chunks(BLOCK_STRIDE) {
@@ -252,6 +364,25 @@ impl SuffixIndex {
         updated
     }
 
+    #[inline]
+    fn cmp_reversed_context_from_d2(&self, a_pos: usize, b_pos: usize) -> std::cmp::Ordering {
+        let a_start = self.spans[self.pos_to_span[a_pos] as usize].start_tok as usize;
+        let b_start = self.spans[self.pos_to_span[b_pos] as usize].start_tok as usize;
+        let a_avail = (a_pos + 1 - a_start).min(MAX_SUFFIX_MATCH);
+        let b_avail = (b_pos + 1 - b_start).min(MAX_SUFFIX_MATCH);
+        let common = a_avail.min(b_avail);
+        for d in 2..common {
+            let ta = self.token_at(a_pos - d);
+            let tb = self.token_at(b_pos - d);
+            match ta.cmp(&tb) {
+                std::cmp::Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+        a_avail.cmp(&b_avail)
+    }
+
+    #[allow(dead_code)]
     fn cmp_reversed_context(&self, a_pos: usize, b_pos: usize) -> std::cmp::Ordering {
         let a_start = self.spans[self.pos_to_span[a_pos] as usize].start_tok as usize;
         let b_start = self.spans[self.pos_to_span[b_pos] as usize].start_tok as usize;

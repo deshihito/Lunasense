@@ -40,18 +40,62 @@ fn next_unique_nonce() -> String {
     format!("{}_{}_{}", std::process::id(), ts, seq)
 }
 
-/// RAII cleanup guard ensuring every per-batch Cleanroom directory is removed on exit/error.
-struct CleanroomGuard(PathBuf);
+/// RAII cleanup guard for either a locked persistent Warm Cleanroom (cleaning transient new files
+/// and releasing `.lock` on drop) or a per-batch isolated Cleanroom directory (removed on drop).
+enum CleanroomGuard {
+    Isolated(PathBuf),
+    Warm {
+        dir: PathBuf,
+        lock_path: PathBuf,
+        incr_dir: PathBuf,
+        transient_new_files: Vec<PathBuf>,
+    },
+}
 
 impl CleanroomGuard {
     fn path(&self) -> &Path {
-        &self.0
+        match self {
+            Self::Isolated(p) => p,
+            Self::Warm { dir, .. } => dir,
+        }
+    }
+
+    fn incr_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Isolated(_) => None,
+            Self::Warm { incr_dir, .. } => Some(incr_dir.as_path()),
+        }
+    }
+
+    fn track_transient_new_file(&mut self, rel: &str) {
+        if let Self::Warm {
+            dir,
+            transient_new_files,
+            ..
+        } = self
+        {
+            transient_new_files.push(dir.join(rel));
+        }
     }
 }
 
 impl Drop for CleanroomGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        match self {
+            Self::Isolated(p) => {
+                let _ = fs::remove_dir_all(p);
+            }
+            Self::Warm {
+                lock_path,
+                transient_new_files,
+                ..
+            } => {
+                for nf in transient_new_files {
+                    let _ = fs::remove_file(nf);
+                }
+                let _ = fs::remove_file(lock_path);
+            }
+        }
     }
 }
 
@@ -875,50 +919,8 @@ pub fn find_symbol_span<'a>(
     find_symbol_span_in_source(spans, file_path, None, symbol)
 }
 
-/// Collect all non-symlink `.rs` files under `<repo_root>/src` (sorted deterministically).
-fn collect_rust_src_files(
-    canon_repo: &Path,
-    repo_root: &Path,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    let src_dir = repo_root.join("src");
-    if !src_dir.is_dir() {
-        return Ok(out);
-    }
-    if fs::symlink_metadata(&src_dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return Ok(out);
-    }
-    let mut stack = vec![src_dir];
-    while let Some(dir) = stack.pop() {
-        let rd =
-            fs::read_dir(&dir).map_err(|e| format!("failed to read `{}`: {e}", dir.display()))?;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(p);
-            } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                if let Ok(rel) = p.strip_prefix(repo_root) {
-                    let rel_posix = rel.to_string_lossy().replace('\\', "/");
-                    let txt = read_repo_file_no_symlink(canon_repo, repo_root, &rel_posix)?;
-                    out.insert(rel_posix, txt);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Stage 1 (`lunasense pack`): scan the repository and generate self-contained Zero-Tool 1-Turn
-/// subagent prompt packets for all requested targets.
+/// Stage 1 (`lunasense pack`): lazily scan only the unique target files (rejecting symlinks and
+/// out-of-repo escapes) and generate self-contained Zero-Tool 1-Turn prompt packets.
 pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, String> {
     let t0 = Instant::now();
     if targets.is_empty() {
@@ -927,7 +929,7 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     let canon_repo = fs::canonicalize(repo_root)
         .map_err(|e| format!("failed to canonicalize repo `{}`: {e}", repo_root.display()))?;
 
-    let mut files = collect_rust_src_files(&canon_repo, repo_root)?;
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
     for t in targets {
         let rel = validate_repo_rel_path(&t.file_path)?;
         if let std::collections::btree_map::Entry::Vacant(ent) = files.entry(rel) {
@@ -1577,6 +1579,7 @@ fn fast_scratch_dir() -> PathBuf {
 /// Run verification on `cleanroom_dir`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom_dir: &Path,
+    incr_dir: Option<&Path>,
     fast_rmeta: bool,
     verify_cmd: Option<&str>,
 ) -> Result<(bool, Vec<String>, String), String> {
@@ -1591,7 +1594,9 @@ fn verify_cleanroom(
         let lib_rmeta = scratch.join(format!("lib{pkg_name}_blitz_{nonce}.rmeta"));
         let bin_rmeta = scratch.join(format!("{pkg_name}_blitz_bin_{nonce}.rmeta"));
 
-        let lib_out = Command::new("rustc")
+        let incr_ready = incr_dir.and_then(|d| fs::create_dir_all(d).ok().map(|()| d));
+        let mut lib_cmd = Command::new("rustc");
+        lib_cmd
             .current_dir(cleanroom_dir)
             .env("CARGO_PKG_VERSION", &pkg_ver)
             .env("CARGO_PKG_NAME", &pkg_name)
@@ -1602,8 +1607,14 @@ fn verify_cleanroom(
                 "lib",
                 "--emit=metadata",
                 "--error-format=json",
-                "-o",
-            ])
+            ]);
+        if let Some(idir) = incr_ready {
+            lib_cmd
+                .arg("-C")
+                .arg(format!("incremental={}", idir.display()));
+        }
+        let lib_out = lib_cmd
+            .arg("-o")
             .arg(&lib_rmeta)
             .arg("src/lib.rs")
             .output()
@@ -1616,7 +1627,8 @@ fn verify_cleanroom(
 
         if ok && cleanroom_dir.join("src/main.rs").is_file() {
             let extern_arg = format!("{pkg_name}={}", lib_rmeta.display());
-            let bin_out = Command::new("rustc")
+            let mut bin_cmd = Command::new("rustc");
+            bin_cmd
                 .current_dir(cleanroom_dir)
                 .env("CARGO_PKG_VERSION", &pkg_ver)
                 .env("CARGO_PKG_NAME", &pkg_name)
@@ -1629,8 +1641,14 @@ fn verify_cleanroom(
                     "--error-format=json",
                     "--extern",
                     &extern_arg,
-                    "-o",
-                ])
+                ]);
+            if let Some(idir) = incr_ready {
+                bin_cmd
+                    .arg("-C")
+                    .arg(format!("incremental={}", idir.display()));
+            }
+            let bin_out = bin_cmd
+                .arg("-o")
                 .arg(&bin_rmeta)
                 .arg("src/main.rs")
                 .output()
@@ -1909,12 +1927,15 @@ fn resolve_and_guard_target_ref(
     Ok((target_ref, parent_oid))
 }
 
-/// List all tracked blob paths in `commit_oid`'s tree using NUL-delimited `git ls-tree -r -z`.
-fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet<String>, String> {
+/// List all tracked paths and detect gitlink (`160000 commit`) submodules in one `git ls-tree -r -z` call.
+fn list_commit_tree_paths(
+    repo_root: &Path,
+    commit_oid: &str,
+) -> Result<(BTreeSet<String>, bool), String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", "--name-only", commit_oid])
+        .args(["ls-tree", "-r", "-z", commit_oid])
         .output()
         .map_err(|e| format!("failed to run `git ls-tree`: {e}"))?;
     if !out.status.success() {
@@ -1924,15 +1945,21 @@ fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet
         ));
     }
     let mut paths = BTreeSet::new();
+    let mut has_submodules = false;
     for chunk in out.stdout.split(|&b| b == 0) {
         if chunk.is_empty() {
             continue;
         }
-        if let Ok(s) = std::str::from_utf8(chunk) {
-            paths.insert(s.to_string());
+        if let Ok(text) = std::str::from_utf8(chunk) {
+            if let Some((meta, rel_path)) = text.split_once('\t') {
+                if meta.starts_with("160000 ") {
+                    has_submodules = true;
+                }
+                paths.insert(rel_path.to_string());
+            }
         }
     }
-    Ok(paths)
+    Ok((paths, has_submodules))
 }
 
 /// Read a single UTF-8 file from `commit_oid`'s Git tree (`git show <commit_oid>:<rel_path>`).
@@ -1960,6 +1987,62 @@ fn read_commit_blob_utf8(
 /// Materialize the **complete** Git tree of `parent_oid` (including `Cargo.toml`, `src/`,
 /// `tests/`, `examples/`, `benches/`, workspace members) into a unique per-batch Cleanroom
 /// directory using an isolated temporary index file.
+/// Acquire the persistent Warm Delta Cleanroom (`<git_dir>/lunasense/blitz_warm_cr` + shared
+/// `rustc -C incremental` cache) when no gitlink submodules are present and the non-blocking lock
+/// is free; seamlessly fall back to [`prepare_isolated_cleanroom`] under concurrency or submodules.
+fn prepare_blitz_cleanroom(
+    repo_root: &Path,
+    abs_git_dir: &Path,
+    parent_oid: &str,
+    has_submodules: bool,
+    touched_existing: &[String],
+) -> Result<CleanroomGuard, String> {
+    if !has_submodules {
+        let base_dir = abs_git_dir.join("lunasense");
+        let _ = fs::create_dir_all(&base_dir);
+        let lock_path = base_dir.join("blitz_warm.lock");
+        let lock_acquired = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .is_ok();
+        if lock_acquired {
+            let warm_dir = base_dir.join("blitz_warm_cr");
+            let incr_dir = base_dir.join("blitz_rustc_incr");
+            let manifest_path = base_dir.join("blitz_warm_manifest.json");
+            let guard = CleanroomGuard::Warm {
+                dir: warm_dir.clone(),
+                lock_path,
+                incr_dir,
+                transient_new_files: Vec::new(),
+            };
+            if let Ok(mut sync_state) = crate::verify::sync_warm_delta_cleanroom(
+                repo_root,
+                &warm_dir,
+                &manifest_path,
+                parent_oid,
+                "blitz",
+            ) {
+                let host_deps = repo_root.join("target/debug/deps");
+                let clean_deps = warm_dir.join("target/debug/deps");
+                if host_deps.is_dir() && !clean_deps.is_dir() {
+                    let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+                }
+                sync_state.mark_dirty_paths(touched_existing);
+                let _ = crate::verify::save_cleanroom_manifest(
+                    &manifest_path,
+                    &sync_state,
+                    "blitz",
+                    true,
+                );
+                return Ok(guard);
+            }
+            drop(guard);
+        }
+    }
+    prepare_isolated_cleanroom(repo_root, abs_git_dir, parent_oid)
+}
+
 fn prepare_isolated_cleanroom(
     repo_root: &Path,
     abs_git_dir: &Path,
@@ -1971,7 +2054,7 @@ fn prepare_isolated_cleanroom(
         .join(format!("blitz_run_{nonce}"));
     fs::create_dir_all(&cleanroom)
         .map_err(|e| format!("failed to create cleanroom `{}`: {e}", cleanroom.display()))?;
-    let guard = CleanroomGuard(cleanroom);
+    let guard = CleanroomGuard::Isolated(cleanroom);
 
     let tmp_idx = abs_git_dir.join(format!("lunasense_blitz_cr_idx_{nonce}"));
     let read_res = Command::new("git")
@@ -2274,7 +2357,7 @@ pub fn run_blitz(
     let abs_git_dir = resolve_absolute_git_dir(repo_root)?;
     let (target_ref, parent_oid) =
         resolve_and_guard_target_ref(repo_root, &cfg.branch, cfg.sync_worktree)?;
-    let tree_paths = list_commit_tree_paths(repo_root, &parent_oid)?;
+    let (tree_paths, has_submodules) = list_commit_tree_paths(repo_root, &parent_oid)?;
 
     let mut parsed_patches: Vec<AgentPatch> = Vec::new();
     let mut isolated_agents: BTreeSet<String> = BTreeSet::new();
@@ -2332,16 +2415,30 @@ pub fn run_blitz(
         }
     }
 
-    let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
     let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
     let (pass1_files, pass1_attrs) = synthesize_patches(&base_files, &tree_paths, &all_refs)?;
+    let touched_vec: Vec<String> = pass1_files.keys().cloned().collect();
+    let mut cleanroom = prepare_blitz_cleanroom(
+        repo_root,
+        &abs_git_dir,
+        &parent_oid,
+        has_submodules,
+        &touched_vec,
+    )?;
 
     for (rel, content) in &pass1_files {
+        if !base_files.contains_key(rel) {
+            cleanroom.track_transient_new_file(rel);
+        }
         write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
     }
 
-    let (pass1_ok, pass1_diags, ver_mode) =
-        verify_cleanroom(cleanroom.path(), cfg.fast_rmeta, cfg.verify_cmd.as_deref())?;
+    let (pass1_ok, pass1_diags, ver_mode) = verify_cleanroom(
+        cleanroom.path(),
+        cleanroom.incr_dir(),
+        cfg.fast_rmeta,
+        cfg.verify_cmd.as_deref(),
+    )?;
 
     let (final_files, promoted_agents) = if pass1_ok {
         let promoted: BTreeSet<String> =
@@ -2432,8 +2529,12 @@ pub fn run_blitz(
             write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
         }
 
-        let (pass2_ok, pass2_diags, _) =
-            verify_cleanroom(cleanroom.path(), cfg.fast_rmeta, cfg.verify_cmd.as_deref())?;
+        let (pass2_ok, pass2_diags, _) = verify_cleanroom(
+            cleanroom.path(),
+            cleanroom.incr_dir(),
+            cfg.fast_rmeta,
+            cfg.verify_cmd.as_deref(),
+        )?;
         if !pass2_ok {
             return Err(format!(
                 "blitz pass-2 verification failed after isolating {:?}:\n{}",

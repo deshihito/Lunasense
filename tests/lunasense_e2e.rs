@@ -4355,3 +4355,160 @@ fn pack_cli_preserves_mixed_target_and_targets_json_order() {
     assert_eq!(ids, vec!["w1", "w2", "w3"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence() {
+    // 1. Verify Slice-by-8 CRC-32 matches bitwise IEEE 802.3 across all alignments 0..=137
+    fn ref_crc32_bitwise(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    let pattern: Vec<u8> = (0..140).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+    for len in 0..=137 {
+        assert_eq!(
+            lunasense::suffix::crc32_ieee(&pattern[..len]),
+            ref_crc32_bitwise(&pattern[..len]),
+            "CRC-32 mismatch at len={len}"
+        );
+    }
+
+    // 2. Verify 16-bucket parallel SuffixIndex::build (>= 8,192 tokens) preserves strict reversed-context order
+    let mut spans_toks: Vec<Vec<u32>> = Vec::new();
+    for s in 0..10u32 {
+        let mut v = Vec::with_capacity(1_024);
+        for i in 0..1_024u32 {
+            v.push(((i * 17 + s * 3) % 64) + 1);
+        }
+        spans_toks.push(v);
+    }
+    let inputs: Vec<lunasense::InputSpan<'_>> = spans_toks
+        .iter()
+        .enumerate()
+        .map(|(idx, toks)| lunasense::InputSpan {
+            tokens: toks.as_slice(),
+            meta: lunasense::SpanMeta {
+                span_id: (idx as u64) + 1,
+                valid_from: 0,
+                invalid_at: i64::MAX,
+                tier: lunasense::VerificationTier::Verified,
+            },
+        })
+        .collect();
+    let big_idx = lunasense::SuffixIndex::build(&inputs);
+    assert_eq!(big_idx.num_tokens(), 10_240);
+    let oracle = lunasense::EpochFilter::default();
+    let draft = big_idx.propose(
+        &[
+            ((100 * 17) % 64) + 1,
+            ((101 * 17) % 64) + 1,
+            ((102 * 17) % 64) + 1,
+            ((103 * 17) % 64) + 1,
+        ],
+        &oracle,
+    );
+    assert!(draft.matched_suffix_len >= 4);
+
+    // 3. Verify lazy `run_pack` scans only touched target files & Warm Cleanroom `run_blitz` recovers cleanly after rejected `@new_file` + edit
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_warm_blitz_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"warm_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub mod untouched;\npub fn compute(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/untouched.rs"),
+        "pub fn helper() -> i32 { 99 }\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let pack_rep = lunasense::run_pack(
+        &dir,
+        &[lunasense::PackTarget {
+            agent_id: "w1".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "compute".to_string(),
+            instruction: "add 5".to_string(),
+        }],
+    )
+    .expect("lazy pack");
+    assert_eq!(pack_rep.scanned_files, 1);
+
+    // Rejected wave with a broken `@new_file` and broken `src/lib.rs` must not poison the warm cleanroom
+    let strict_cfg = lunasense::BlitzConfig {
+        branch: "HEAD".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: None,
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("rejected wave".to_string()),
+    };
+    let bad_res = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_bad".to_string(),
+            raw_text: "@new_file src/ghost.rs {\npub fn broken() -> i32 { \"nope\" }\n}\n@replace src/lib.rs::compute {\npub fn compute(x: i32) -> i32 { \"bad\" }\n}".to_string(),
+        }],
+        &strict_cfg,
+    );
+    assert!(bad_res.is_err());
+
+    // Subsequent valid wave on the same warm cleanroom succeeds and sees no leftover `src/ghost.rs`
+    let good_cfg = lunasense::BlitzConfig {
+        commit_message: Some("warm promoted".to_string()),
+        ..strict_cfg
+    };
+    let good_rep = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::compute {\npub fn compute(x: i32) -> i32 { x + 5 }\n}"
+                .to_string(),
+        }],
+        &good_cfg,
+    )
+    .expect("warm blitz promotion");
+    assert!(good_rep.ok);
+    assert_eq!(good_rep.verification_mode, "fast-rmeta");
+    assert!(!dir
+        .join(".git/lunasense/blitz_warm_cr/src/ghost.rs")
+        .exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

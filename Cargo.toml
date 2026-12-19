@@ -10,3 +10,7 @@ keywords = ["llm", "speculative-decoding", "swarm-intelligence", "mcp", "multi-a
 categories = ["command-line-utilities", "algorithms", "concurrency", "development-tools"]
 
 [dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
