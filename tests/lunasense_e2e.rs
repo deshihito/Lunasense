@@ -5112,3 +5112,249 @@ fn blitz_literal_pathspecs_case_sensitive_filter_lfs_owner_exec_unicode_dirs_and
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git_pipeline() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_shared_ctarget_e2e_{}_{}",
+        std::process::id(),
+        ts
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+    std::fs::create_dir_all(dir.join("vendor/ext_math/src")).unwrap();
+
+    // Create an in-repo vendored external dependency (`[dependencies] ext_math = "0.1.0"`)
+    // forcing `blitz` onto the `cargo-check-offline` path while staying 100% offline.
+    std::fs::write(
+        dir.join("vendor/ext_math/Cargo.toml"),
+        "[package]\nname = \"ext_math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("vendor/ext_math/src/lib.rs"),
+        "pub fn scale_factor(v: i32) -> i32 {\n    v * 10\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("vendor/ext_math/.cargo-checksum.json"),
+        "{\"files\":{}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"app-with-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_math = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app-with-dep\"\nversion = \"0.1.0\"\ndependencies = [\n \"ext_math\",\n]\n\n[[package]]\nname = \"ext_math\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub mod m1;\npub mod m2;\npub mod m3;\n\npub fn compute(x: i32) -> i32 {\n    ext_math::scale_factor(x) + m1::v1() + m2::v2() + m3::v3()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/m1.rs"), "pub fn v1() -> i32 {\n    1\n}\n").unwrap();
+    std::fs::write(dir.join("src/m2.rs"), "pub fn v2() -> i32 {\n    2\n}\n").unwrap();
+    std::fs::write(dir.join("src/m3.rs"), "pub fn v3() -> i32 {\n    3\n}\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@lunasense.local"]);
+    run_git(&["config", "user.name", "Lunasense Test"]);
+    run_git(&["add", "."]);
+    // Mark `src/m1.rs` as executable (`100755`) in Git index to verify mode preservation!
+    run_git(&["update-index", "--chmod=+x", "src/m1.rs"]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("m1.rs", dir.join("src/sym_m1.rs")).unwrap();
+        run_git(&["add", "src/sym_m1.rs"]);
+    }
+    run_git(&["commit", "-q", "-m", "init with vendored ext_math"]);
+
+    // 1. Multi-file (4 touched + 1 @new_file = 5 blobs) parallel hash-object + batched cat-file
+    //    promotion via `cargo-check-offline` + persistent `blitz_cargo_target`.
+    let r1 = lunasense::run_blitz(
+        &dir,
+        &[
+            lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: "@replace src/m1.rs::v1 {\npub fn v1() -> i32 {\n    11\n}\n}".to_string(),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w2".to_string(),
+                raw_text: "@replace src/m2.rs::v2 {\npub fn v2() -> i32 {\n    22\n}\n}".to_string(),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w3".to_string(),
+                raw_text: "@replace src/m3.rs::v3 {\npub fn v3() -> i32 {\n    33\n}\n}".to_string(),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w4".to_string(),
+                raw_text: "@replace src/lib.rs::compute {\npub fn compute(x: i32) -> i32 {\n    ext_math::scale_factor(x) + m1::v1() + m2::v2() + m3::v3() + 100\n}\n}\n@new_file src/extra.txt {\nhello\n}".to_string(),
+            },
+        ],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("batch 1".to_string()),
+        },
+    )
+    .expect("run 1 should succeed via cargo-check-offline");
+    assert!(r1.ok);
+    assert_eq!(r1.verification_mode, "cargo-check-offline");
+    let ctarget = dir.join(".git/lunasense/blitz_cargo_target");
+    assert!(
+        ctarget.join("debug").is_dir(),
+        "shared blitz_cargo_target/debug must be populated"
+    );
+
+    // Verify vendored `ext_math` fingerprint remains intact during subsequent runs!
+    let has_ext_fp = |root: &std::path::Path| -> bool {
+        let legacy = root.join("debug/.fingerprint");
+        if let Ok(rd) = std::fs::read_dir(&legacy) {
+            if rd
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("ext_math-"))
+            {
+                return true;
+            }
+        }
+        let modern = root.join("debug/build/ext_math");
+        if let Ok(rd) = std::fs::read_dir(&modern) {
+            if rd.flatten().any(|e| e.path().join("fingerprint").is_dir()) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(
+        has_ext_fp(&ctarget),
+        "vendored dependency ext_math fingerprint must exist after run 1"
+    );
+
+    // Verify `100755` executable mode was preserved on `src/m1.rs`, while `@new_file src/extra.txt` is `100644`.
+    let ls_modes = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["ls-tree", "HEAD", "src/m1.rs", "src/extra.txt"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        ls_modes.contains("100755 blob") && ls_modes.contains("\tsrc/m1.rs"),
+        "expected 100755 preserved on src/m1.rs, got: {ls_modes}"
+    );
+    assert!(
+        ls_modes.contains("100644 blob") && ls_modes.contains("\tsrc/extra.txt"),
+        "expected 100644 on new file src/extra.txt, got: {ls_modes}"
+    );
+
+    // 2. Immediate broken edit of identical length (`"x"` vs `11` padded) MUST be rejected by
+    //    `cargo-check-offline` even when executed within the same filesystem timestamp tick!
+    let bad_res = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_bad".to_string(),
+            raw_text: "@replace src/m1.rs::v1 {\npub fn v1() -> i32 {\n    \"\"\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("must fail".to_string()),
+        },
+    );
+    assert!(
+        bad_res.is_err(),
+        "stale mtime collision must NEVER allow broken code to pass cargo-check-offline"
+    );
+    assert!(
+        has_ext_fp(&ctarget),
+        "vendored dependency ext_math fingerprint must remain cached across local fingerprint invalidation"
+    );
+
+    // 3. Second valid warm run reuses cached `ext_math` + incremental cache cleanly.
+    let r2 = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_ok2".to_string(),
+            raw_text: "@replace src/m1.rs::v1 {\npub fn v1() -> i32 {\n    99\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: Some("cargo test --offline --quiet".to_string()),
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("batch 2 warm".to_string()),
+        },
+    )
+    .expect("warm run 2 with cargo test --offline should succeed");
+    assert!(r2.ok);
+    assert!(has_ext_fp(&ctarget));
+
+    // 4. Patching a `120000` symlink must be rejected cleanly instead of replacing the symlink with a file.
+    #[cfg(unix)]
+    {
+        let sym_res = lunasense::run_blitz(
+            &dir,
+            &[lunasense::BlitzResponseInput {
+                agent_id: "w_sym".to_string(),
+                raw_text: "@replace src/sym_m1.rs::v1 {\npub fn v1() -> i32 {\n    0\n}\n}"
+                    .to_string(),
+            }],
+            &lunasense::BlitzConfig {
+                branch: "HEAD".to_string(),
+                partial: false,
+                fast_rmeta: true,
+                verify_cmd: None,
+                sync_worktree: false,
+                strict_clean_worktree: false,
+                commit_message: Some("symlink reject".to_string()),
+            },
+        );
+        assert!(
+            sym_res.is_err(),
+            "patching a 120000 symlink target in place must be rejected"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

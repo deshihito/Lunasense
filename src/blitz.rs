@@ -47,6 +47,7 @@ fn next_unique_nonce() -> String {
 struct CleanroomGuard {
     dir: PathBuf,
     incr_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
     lib_rmeta: PathBuf,
     bin_rmeta: PathBuf,
     lock_path: Option<PathBuf>,
@@ -1909,17 +1910,231 @@ fn is_safe_for_direct_rustc(cleanroom_dir: &Path) -> bool {
     true
 }
 
+fn read_raw_cargo_pkg_name(manifest_path: &Path) -> Result<Option<String>, ()> {
+    let toml = fs::read_to_string(manifest_path).map_err(|_| ())?;
+    if toml.contains("\"\"\"") || toml.contains("'''") {
+        return Err(());
+    }
+    let mut in_pkg = false;
+    let mut saw_pkg_section = false;
+    let mut pkg_name: Option<String> = None;
+    for line in toml.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') {
+            let header = t.split('#').next().unwrap_or("").trim();
+            in_pkg = header == "[package]";
+            if in_pkg {
+                saw_pkg_section = true;
+            }
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some((k, val)) = t.split_once('=') {
+            if k.trim() == "name" {
+                if pkg_name.is_some() {
+                    return Err(());
+                }
+                let parsed = parse_toml_string_value(val).ok_or(())?;
+                if parsed.is_empty() {
+                    return Err(());
+                }
+                pkg_name = Some(parsed);
+            }
+        }
+    }
+    if saw_pkg_section {
+        pkg_name.map(Some).ok_or(())
+    } else {
+        Ok(None)
+    }
+}
+
+fn collect_cleanroom_local_pkg_names(
+    cleanroom_dir: &Path,
+    touched_rel_paths: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let mut stack = vec![cleanroom_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if dir != cleanroom_dir
+            && fs::symlink_metadata(dir.join(".cargo-checksum.json")).is_ok_and(|m| m.is_file())
+        {
+            let touched_inside = dir
+                .strip_prefix(cleanroom_dir)
+                .ok()
+                .map(|rel| {
+                    let mut prefix = rel.to_string_lossy().replace('\\', "/");
+                    if !prefix.ends_with('/') {
+                        prefix.push('/');
+                    }
+                    touched_rel_paths.iter().any(|p| p.starts_with(&prefix))
+                })
+                .unwrap_or(true);
+            if !touched_inside {
+                continue;
+            }
+        }
+        let manifest = dir.join("Cargo.toml");
+        if fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file()) {
+            match read_raw_cargo_pkg_name(&manifest) {
+                Ok(Some(raw)) => {
+                    names.insert(raw.replace('-', "_"));
+                    names.insert(raw);
+                }
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            if fname == ".git" || fname == "target" {
+                continue;
+            }
+            let p = ent.path();
+            if fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+                stack.push(p);
+            }
+        }
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+fn split_legacy_fingerprint_pkg(unit_dir_name: &str) -> Option<&str> {
+    let (prefix, hash) = unit_dir_name.rsplit_once('-')?;
+    if !prefix.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn invalidate_profile_dir_local_fingerprints(
+    profile_dir: &Path,
+    local_pkgs: Option<&BTreeSet<String>>,
+) {
+    // 1. Cargo 1.80..1.9x layout: `<profile_dir>/.fingerprint/<pkg>-<16hex>/`
+    let legacy_fp = profile_dir.join(".fingerprint");
+    if let Ok(rd) = fs::read_dir(&legacy_fp) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let should_wipe = match (local_pkgs, ent.file_name().to_str()) {
+                (Some(pkgs), Some(name)) => match split_legacy_fingerprint_pkg(name) {
+                    Some(pkg) => pkgs.contains(pkg),
+                    None => true,
+                },
+                _ => true,
+            };
+            if should_wipe {
+                let _ = remove_dir_all_strict(&p);
+            }
+        }
+    }
+
+    // 2. Cargo 1.100+ build-dir layout: `<profile_dir>/build/<pkg>/<hash>/fingerprint/`
+    let build_dir = profile_dir.join("build");
+    if let Ok(rd) = fs::read_dir(&build_dir) {
+        for pkg_ent in rd.flatten() {
+            let pkg_path = pkg_ent.path();
+            if !fs::symlink_metadata(&pkg_path).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let matches_local = match (local_pkgs, pkg_ent.file_name().to_str()) {
+                (Some(pkgs), Some(name)) => {
+                    pkgs.contains(name)
+                        || split_legacy_fingerprint_pkg(name).is_some_and(|p| pkgs.contains(p))
+                }
+                _ => true,
+            };
+            if !matches_local {
+                continue;
+            }
+            if let Ok(hrd) = fs::read_dir(&pkg_path) {
+                for hash_ent in hrd.flatten() {
+                    let fp_sub = hash_ent.path().join("fingerprint");
+                    if fs::symlink_metadata(&fp_sub).is_ok() {
+                        let _ = remove_dir_all_strict(&fp_sub);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Invalidate Cargo unit fingerprints for local Cleanroom workspace crates across all profiles
+/// (`debug`, `release`, custom `[profile.*]`, and `<triple>/<profile>`) while keeping external
+/// dependency `.rmeta`/`.rlib`/proc-macro artifacts AND `rustc`'s content-hashed `incremental/`
+/// cache warm (preventing false-clean `mtime` clock collisions on rapid or coarse-clock runs).
+fn invalidate_local_cargo_fingerprints(
+    ctarget: &Path,
+    cleanroom_dir: &Path,
+    touched_rel_paths: &BTreeSet<String>,
+) {
+    let local_pkgs = collect_cleanroom_local_pkg_names(cleanroom_dir, touched_rel_paths);
+    let Ok(rd) = fs::read_dir(ctarget) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if name == "tmp" || name == "doc" {
+            continue;
+        }
+        let d1 = ent.path();
+        if !fs::symlink_metadata(&d1).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        invalidate_profile_dir_local_fingerprints(&d1, local_pkgs.as_ref());
+        if let Ok(sub_rd) = fs::read_dir(&d1) {
+            for sub_ent in sub_rd.flatten() {
+                let sname = sub_ent.file_name();
+                if sname == ".fingerprint"
+                    || sname == "build"
+                    || sname == "deps"
+                    || sname == "incremental"
+                    || sname == "examples"
+                {
+                    continue;
+                }
+                let d2 = sub_ent.path();
+                if fs::symlink_metadata(&d2).is_ok_and(|m| m.is_dir()) {
+                    invalidate_profile_dir_local_fingerprints(&d2, local_pkgs.as_ref());
+                }
+            }
+        }
+    }
+}
+
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom: &CleanroomGuard,
     fast_rmeta: bool,
     verify_cmd: Option<&str>,
+    touched_rel_paths: &BTreeSet<String>,
 ) -> Result<(bool, Vec<String>, String), String> {
     let cleanroom_dir = cleanroom.path();
     let mut diag_lines = Vec::new();
     let pkg_meta = read_cargo_pkg_meta(cleanroom_dir);
     let can_fast_rmeta =
         fast_rmeta && pkg_meta.is_some() && is_safe_for_direct_rustc(cleanroom_dir);
+    let shared_cargo_target = if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        cleanroom
+            .cargo_target_dir
+            .as_deref()
+            .and_then(|d| fs::create_dir_all(d).ok().map(|()| d))
+    } else {
+        None
+    };
 
     let mode = if let (true, Some((pkg_name, pkg_ver, pkg_edition))) = (can_fast_rmeta, pkg_meta) {
         let incr_ready = cleanroom
@@ -1941,6 +2156,8 @@ fn verify_cleanroom(
                 &pkg_edition,
                 "--crate-type",
                 "lib",
+                "-C",
+                "debuginfo=0",
                 "--emit=metadata",
                 "--error-format=json",
             ]);
@@ -1973,6 +2190,8 @@ fn verify_cleanroom(
                     &pkg_edition,
                     "--crate-type",
                     "bin",
+                    "-C",
+                    "debuginfo=0",
                     "--emit=metadata",
                     "--error-format=json",
                     "--extern",
@@ -2004,15 +2223,21 @@ fn verify_cleanroom(
         "fast-rmeta".to_string()
     } else {
         // Strictly offline per SECURITY.md (never triggers network fetches)
-        let out = Command::new("cargo")
-            .current_dir(cleanroom_dir)
-            .args([
-                "check",
-                "--workspace",
-                "--offline",
-                "--message-format=json",
-                "--quiet",
-            ])
+        let mut cargo_cmd = Command::new("cargo");
+        cargo_cmd.current_dir(cleanroom_dir).args([
+            "check",
+            "--workspace",
+            "--offline",
+            "--message-format=json",
+            "--quiet",
+        ]);
+        if let Some(ctarget) = shared_cargo_target {
+            invalidate_local_cargo_fingerprints(ctarget, cleanroom_dir, touched_rel_paths);
+            cargo_cmd
+                .env("CARGO_TARGET_DIR", ctarget)
+                .env("CARGO_INCREMENTAL", "1");
+        }
+        let out = cargo_cmd
             .output()
             .map_err(|e| format!("failed to run `cargo check --offline`: {e}"))?;
         for l in String::from_utf8_lossy(&out.stdout).lines() {
@@ -2030,18 +2255,28 @@ fn verify_cleanroom(
     if let Some(cmd) = verify_cmd {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
-            let out = if cfg!(windows) {
-                Command::new("cmd")
-                    .current_dir(cleanroom_dir)
-                    .args(["/C", trimmed])
-                    .output()
-            } else {
-                Command::new("sh")
-                    .current_dir(cleanroom_dir)
-                    .args(["-c", trimmed])
-                    .output()
+            let share_target_for_cmd = shared_cargo_target
+                .filter(|_| crate::verify::is_semantic_short_circuit_safe_cmd(trimmed));
+            if let Some(ctarget) = share_target_for_cmd {
+                invalidate_local_cargo_fingerprints(ctarget, cleanroom_dir, touched_rel_paths);
             }
-            .map_err(|e| format!("failed to execute verify command `{trimmed}`: {e}"))?;
+            let mut sh_cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.current_dir(cleanroom_dir).args(["/C", trimmed]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.current_dir(cleanroom_dir).args(["-c", trimmed]);
+                c
+            };
+            if let Some(ctarget) = share_target_for_cmd {
+                sh_cmd
+                    .env("CARGO_TARGET_DIR", ctarget)
+                    .env("CARGO_INCREMENTAL", "1");
+            }
+            let out = sh_cmd
+                .output()
+                .map_err(|e| format!("failed to execute verify command `{trimmed}`: {e}"))?;
             if !out.status.success() {
                 for l in String::from_utf8_lossy(&out.stderr).lines() {
                     diag_lines.push(l.to_string());
@@ -2600,11 +2835,7 @@ fn check_branch_not_checked_out_in_other_worktree(
     if !out.status.success() {
         return Ok(());
     }
-    let current_top = git_stdout(repo_root, &["rev-parse", "--show-toplevel"])
-        .ok()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .or_else(|| fs::canonicalize(repo_root).ok());
-
+    let mut current_top: Option<Option<PathBuf>> = None;
     let mut cur_wt: Option<PathBuf> = None;
     for chunk in out.stdout.split(|&b| b == 0) {
         if chunk.is_empty() {
@@ -2619,8 +2850,14 @@ fn check_branch_not_checked_out_in_other_worktree(
         } else if let Some(br) = line.strip_prefix("branch ") {
             if br == target_ref {
                 if let Some(ref wt) = cur_wt {
+                    let resolved_top = current_top.get_or_insert_with(|| {
+                        git_stdout(repo_root, &["rev-parse", "--show-toplevel"])
+                            .ok()
+                            .and_then(|p| fs::canonicalize(p).ok())
+                            .or_else(|| fs::canonicalize(repo_root).ok())
+                    });
                     let wt_canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.clone());
-                    let is_self = current_top.as_ref().is_some_and(|c| *c == wt_canon);
+                    let is_self = resolved_top.as_ref().is_some_and(|c| *c == wt_canon);
                     if !is_self {
                         return Err(format!(
                             "worktree guard blocked blitz: target `{target_ref}` is checked out in another worktree `{}`",
@@ -2673,13 +2910,22 @@ fn resolve_and_guard_target_ref(
     Ok((target_ref, parent_oid))
 }
 
-/// List all tracked raw byte paths in `commit_oid`'s tree using NUL-delimited `git ls-tree -r -z`
-/// without dropping non-UTF-8 entries.
-fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet<Vec<u8>>, String> {
+struct CommitTreeSnapshot {
+    paths: BTreeSet<Vec<u8>>,
+    /// Maps raw tracked path bytes -> `(blob_oid, file_mode)` for regular/symlink blobs.
+    blobs: BTreeMap<Vec<u8>, (String, String)>,
+    /// `(submodule_rel_path, submodule_commit_oid)` for `160000 commit` gitlinks.
+    submodules: Vec<(String, String)>,
+}
+
+/// Inspect `commit_oid`'s full tree in a single `git ls-tree -r -z` invocation, extracting raw byte
+/// paths (without dropping non-UTF-8 entries), blob OIDs + modes for batched reading, and any
+/// `160000 commit` submodule entries.
+fn inspect_commit_tree(repo_root: &Path, commit_oid: &str) -> Result<CommitTreeSnapshot, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", "--name-only", commit_oid])
+        .args(["ls-tree", "-r", "-z", commit_oid])
         .output()
         .map_err(|e| format!("failed to run `git ls-tree`: {e}"))?;
     if !out.status.success() {
@@ -2689,43 +2935,52 @@ fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet
         ));
     }
     let mut paths = BTreeSet::new();
-    for chunk in out.stdout.split(|&b| b == 0) {
-        if !chunk.is_empty() {
-            paths.insert(chunk.to_vec());
+    let mut blobs = BTreeMap::new();
+    let mut submodules = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta_bytes = &entry[..tab_pos];
+        let raw_path = &entry[tab_pos + 1..];
+        if raw_path.is_empty() {
+            continue;
+        }
+        paths.insert(raw_path.to_vec());
+        let Ok(meta_str) = std::str::from_utf8(meta_bytes) else {
+            continue;
+        };
+        let mut parts = meta_str.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let kind = parts.next().unwrap_or("");
+        let oid = parts.next().unwrap_or("");
+        if kind == "blob" && !oid.is_empty() {
+            blobs.insert(raw_path.to_vec(), (oid.to_string(), mode.to_string()));
+        } else if mode == "160000" && kind == "commit" && !oid.is_empty() {
+            let sub_path = std::str::from_utf8(raw_path).map_err(|_| {
+                "cleanroom blocked: non-UTF-8 submodule path in commit tree".to_string()
+            })?;
+            submodules.push((sub_path.to_string(), oid.to_string()));
         }
     }
-    Ok(paths)
-}
-
-/// Read a single UTF-8 file from `commit_oid`'s Git tree (`git show <commit_oid>:<rel_path>`).
-fn read_commit_blob_utf8(
-    repo_root: &Path,
-    commit_oid: &str,
-    rel_path: &str,
-) -> Result<String, String> {
-    let spec = format!("{commit_oid}:{rel_path}");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["cat-file", "blob", &spec])
-        .output()
-        .map_err(|e| format!("failed to run `git cat-file blob {spec}`: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "target file `{rel_path}` not found in commit `{commit_oid}`"
-        ));
-    }
-    String::from_utf8(out.stdout)
-        .map_err(|_| format!("target file `{rel_path}` in `{commit_oid}` is not valid UTF-8"))
+    Ok(CommitTreeSnapshot {
+        paths,
+        blobs,
+        submodules,
+    })
 }
 
 /// Materialize the **complete** Git tree of `parent_oid` (including `Cargo.toml`, `src/`,
-/// `tests/`, `examples/`, `benches/`, workspace members) into a unique per-batch Cleanroom
-/// directory using an isolated temporary index file.
+/// `tests/`, `examples/`, `benches/`, workspace members) into an isolated Cleanroom directory.
 fn prepare_isolated_cleanroom(
     repo_root: &Path,
     abs_git_dir: &Path,
     parent_oid: &str,
+    submodules: &[(String, String)],
+    has_custom_verify_cmd: bool,
 ) -> Result<CleanroomGuard, String> {
     let nonce = next_unique_nonce();
     let base_dir = abs_git_dir.join("lunasense");
@@ -2733,17 +2988,18 @@ fn prepare_isolated_cleanroom(
         .map_err(|e| format!("failed to create `{}`: {e}", base_dir.display()))?;
     let lock_candidate = base_dir.join("blitz_active.lock");
     let mut active_guard = None;
-    if fs::OpenOptions::new()
+    if let Ok(lock_file) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&lock_candidate)
-        .is_ok()
     {
+        drop(lock_file);
         let dir = base_dir.join("blitz_active_cr");
         if remove_dir_all_strict(&dir).is_ok() && fs::create_dir(&dir).is_ok() {
             active_guard = Some(CleanroomGuard {
                 dir,
                 incr_dir: Some(base_dir.join("blitz_rustc_incr")),
+                cargo_target_dir: Some(base_dir.join("blitz_cargo_target")),
                 lib_rmeta: base_dir.join("libblitz_active.rmeta"),
                 bin_rmeta: base_dir.join("blitz_active_bin.rmeta"),
                 lock_path: Some(lock_candidate),
@@ -2761,6 +3017,7 @@ fn prepare_isolated_cleanroom(
             CleanroomGuard {
                 dir,
                 incr_dir: None,
+                cargo_target_dir: None,
                 lib_rmeta: base_dir.join(format!("libblitz_{nonce}.rmeta")),
                 bin_rmeta: base_dir.join(format!("blitz_bin_{nonce}.rmeta")),
                 lock_path: None,
@@ -2803,147 +3060,193 @@ fn prepare_isolated_cleanroom(
         ));
     }
 
-    // Detect any gitlink (`160000 commit`) submodules in `parent_oid` and populate them from local
-    // submodule Git objects without ever performing network fetches.
-    let ls_out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", parent_oid])
-        .output()
-        .map_err(|e| format!("failed to inspect submodules via `git ls-tree`: {e}"))?;
-    if ls_out.status.success() {
-        for entry in ls_out.stdout.split(|&b| b == 0) {
-            if entry.is_empty() {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(entry) else {
-                continue;
-            };
-            let Some((meta, sub_path)) = text.split_once('\t') else {
-                continue;
-            };
-            let mut parts = meta.split_whitespace();
-            let mode = parts.next().unwrap_or("");
-            let kind = parts.next().unwrap_or("");
-            let sub_oid = parts.next().unwrap_or("");
-            if mode != "160000" || kind != "commit" || sub_oid.is_empty() {
-                continue;
-            }
-            let local_sub_wt = repo_root.join(sub_path);
-            let local_sub_mod = abs_git_dir.join("modules").join(sub_path);
-            let sub_git_source = if local_sub_wt.join(".git").exists() {
-                local_sub_wt
-            } else if local_sub_mod.is_dir() {
-                local_sub_mod
-            } else {
-                return Err(format!(
-                    "cleanroom blocked: submodule `{sub_path}` (commit `{sub_oid}`) is not initialized locally"
-                ));
-            };
-            let verify_obj = Command::new("git")
-                .arg("-C")
-                .arg(&sub_git_source)
-                .args(["cat-file", "-e", &format!("{sub_oid}^{{tree}}")])
-                .output()
-                .map_err(|e| format!("failed to inspect submodule `{sub_path}`: {e}"))?;
-            if !verify_obj.status.success() {
-                return Err(format!(
-                    "cleanroom blocked: submodule `{sub_path}` is missing local commit `{sub_oid}`"
-                ));
-            }
-            let sub_dest = guard.path().join(sub_path);
-            fs::create_dir_all(&sub_dest)
-                .map_err(|e| format!("create_dir_all submodule `{sub_path}`: {e}"))?;
-            let sub_idx =
-                abs_git_dir.join(format!("lunasense_blitz_sub_idx_{}", next_unique_nonce()));
-            let sub_rt = Command::new("git")
-                .arg("-C")
-                .arg(&sub_git_source)
-                .env("GIT_INDEX_FILE", &sub_idx)
-                .args(["read-tree", sub_oid])
-                .output()
-                .map_err(|e| format!("submodule `{sub_path}` read-tree failed: {e}"))?;
-            if !sub_rt.status.success() {
-                let _ = fs::remove_file(&sub_idx);
-                return Err(format!(
-                    "submodule `{sub_path}` read-tree failed: {}",
-                    String::from_utf8_lossy(&sub_rt.stderr).trim()
-                ));
-            }
-            let mut sub_prefix = sub_dest.to_string_lossy().replace('\\', "/");
-            if !sub_prefix.ends_with('/') {
-                sub_prefix.push('/');
-            }
-            let sub_co = Command::new("git")
-                .arg("-C")
-                .arg(&sub_git_source)
-                .env("GIT_INDEX_FILE", &sub_idx)
-                .args([
-                    "checkout-index",
-                    "-a",
-                    "-f",
-                    &format!("--prefix={sub_prefix}"),
-                ])
-                .output()
-                .map_err(|e| format!("submodule `{sub_path}` checkout-index failed: {e}"))?;
+    // Populate any gitlink (`160000 commit`) submodules discovered in `inspect_commit_tree` from
+    // local submodule Git objects without ever performing network fetches.
+    for (sub_path, sub_oid) in submodules {
+        let local_sub_wt = repo_root.join(sub_path);
+        let local_sub_mod = abs_git_dir.join("modules").join(sub_path);
+        let sub_git_source = if local_sub_wt.join(".git").exists() {
+            local_sub_wt
+        } else if local_sub_mod.is_dir() {
+            local_sub_mod
+        } else {
+            return Err(format!(
+                "cleanroom blocked: submodule `{sub_path}` (commit `{sub_oid}`) is not initialized locally"
+            ));
+        };
+        let verify_obj = Command::new("git")
+            .arg("-C")
+            .arg(&sub_git_source)
+            .args(["cat-file", "-e", &format!("{sub_oid}^{{tree}}")])
+            .output()
+            .map_err(|e| format!("failed to inspect submodule `{sub_path}`: {e}"))?;
+        if !verify_obj.status.success() {
+            return Err(format!(
+                "cleanroom blocked: submodule `{sub_path}` is missing local commit `{sub_oid}`"
+            ));
+        }
+        let sub_dest = guard.path().join(sub_path);
+        fs::create_dir_all(&sub_dest)
+            .map_err(|e| format!("create_dir_all submodule `{sub_path}`: {e}"))?;
+        let sub_idx = abs_git_dir.join(format!("lunasense_blitz_sub_idx_{}", next_unique_nonce()));
+        let sub_rt = Command::new("git")
+            .arg("-C")
+            .arg(&sub_git_source)
+            .env("GIT_INDEX_FILE", &sub_idx)
+            .args(["read-tree", sub_oid])
+            .output()
+            .map_err(|e| format!("submodule `{sub_path}` read-tree failed: {e}"))?;
+        if !sub_rt.status.success() {
             let _ = fs::remove_file(&sub_idx);
-            if !sub_co.status.success() {
-                return Err(format!(
-                    "submodule `{sub_path}` checkout-index failed: {}",
-                    String::from_utf8_lossy(&sub_co.stderr).trim()
-                ));
-            }
+            return Err(format!(
+                "submodule `{sub_path}` read-tree failed: {}",
+                String::from_utf8_lossy(&sub_rt.stderr).trim()
+            ));
+        }
+        let mut sub_prefix = sub_dest.to_string_lossy().replace('\\', "/");
+        if !sub_prefix.ends_with('/') {
+            sub_prefix.push('/');
+        }
+        let sub_co = Command::new("git")
+            .arg("-C")
+            .arg(&sub_git_source)
+            .env("GIT_INDEX_FILE", &sub_idx)
+            .args([
+                "checkout-index",
+                "-a",
+                "-f",
+                &format!("--prefix={sub_prefix}"),
+            ])
+            .output()
+            .map_err(|e| format!("submodule `{sub_path}` checkout-index failed: {e}"))?;
+        let _ = fs::remove_file(&sub_idx);
+        if !sub_co.status.success() {
+            return Err(format!(
+                "submodule `{sub_path}` checkout-index failed: {}",
+                String::from_utf8_lossy(&sub_co.stderr).trim()
+            ));
         }
     }
 
-    // Same-FS hardlink seed of host `target/debug/deps` when available; patch writes always
-    // unlink before writing and `target/**` patches are blocked by `validate_blitz_patch_path`.
-    let host_deps = repo_root.join("target/debug/deps");
-    let clean_deps = guard.path().join("target/debug/deps");
-    if host_deps.is_dir() && !clean_deps.is_dir() {
-        let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+    // Only walk & hardlink host `target/debug/deps` when a custom `--verify` command or an
+    // unlocked fallback cleanroom might read `./target/debug/deps` directly.
+    if has_custom_verify_cmd || guard.cargo_target_dir.is_none() {
+        let host_deps = repo_root.join("target/debug/deps");
+        let clean_deps = guard.path().join("target/debug/deps");
+        if host_deps.is_dir() && !clean_deps.is_dir() {
+            let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+        }
     }
 
     Ok(guard)
 }
 
+fn hash_git_blob_stdin(repo_root: &Path, rel: &str, content: &[u8]) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn `git hash-object`: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(content)
+            .map_err(|e| format!("failed to write blob `{rel}`: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("`git hash-object` wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn check_git_user_identity_configured(repo_root: &Path) -> (bool, bool) {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "-z", "--get-regexp", "^user\\.(name|email)$"])
+        .output()
+    else {
+        return (false, false);
+    };
+    let mut has_name = false;
+    let mut has_email = false;
+    for rec in out.stdout.split(|&b| b == 0) {
+        if let Some(nl) = rec.iter().position(|&b| b == b'\n') {
+            let key = &rec[..nl];
+            let val = &rec[nl + 1..];
+            if key.eq_ignore_ascii_case(b"user.name") {
+                has_name = !val.iter().all(u8::is_ascii_whitespace);
+            } else if key.eq_ignore_ascii_case(b"user.email") {
+                has_email = !val.iter().all(u8::is_ascii_whitespace);
+            }
+        }
+    }
+    (has_name, has_email)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn promote_files_to_git(
     repo_root: &Path,
     abs_git_dir: &Path,
     parent_oid: &str,
     target_ref: &str,
     modified_files: &BTreeMap<String, String>,
+    existing_blobs: &BTreeMap<Vec<u8>, (String, String)>,
     commit_msg: &str,
     sync_worktree: bool,
 ) -> Result<String, String> {
-    // Build NUL-delimited `--index-info` stream (immune to newline/tab/quote injection)
-    let mut idx_bytes: Vec<u8> = Vec::new();
-    for (rel, content) in modified_files {
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn `git hash-object`: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(content.as_bytes())
-                .map_err(|e| format!("failed to write blob `{rel}`: {e}"))?;
+    let entries: Vec<(&str, &str)> = modified_files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let hashed_oids: Vec<String> = if entries.len() <= 1 {
+        let mut v = Vec::with_capacity(entries.len());
+        for &(rel, content) in &entries {
+            v.push(hash_git_blob_stdin(repo_root, rel, content.as_bytes())?);
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("`git hash-object` wait failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git hash-object failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        idx_bytes.extend_from_slice(format!("100644 blob {oid}\t{rel}").as_bytes());
+        v
+    } else {
+        let workers = entries.len().min(4);
+        let chunk_sz = entries.len().div_ceil(workers);
+        let mut results: Vec<Result<String, String>> = Vec::with_capacity(entries.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in entries.chunks(chunk_sz) {
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(rel, content) in chunk {
+                        out.push(hash_git_blob_stdin(repo_root, rel, content.as_bytes()));
+                    }
+                    out
+                }));
+            }
+            for h in handles {
+                results.extend(h.join().unwrap_or_else(|_| {
+                    vec![Err("git hash-object worker thread panicked".to_string())]
+                }));
+            }
+        });
+        results.into_iter().collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Build NUL-delimited `--index-info` stream (immune to newline/tab/quote injection),
+    // preserving `100755` executable mode if an existing tracked file was `100755`.
+    let mut idx_bytes: Vec<u8> = Vec::with_capacity(entries.len() * 80);
+    for (&(rel, _), oid) in entries.iter().zip(hashed_oids.iter()) {
+        let mode = match existing_blobs.get(rel.as_bytes()).map(|(_, m)| m.as_str()) {
+            Some("100755") => "100755",
+            _ => "100644",
+        };
+        idx_bytes.extend_from_slice(format!("{mode} blob {oid}\t{rel}").as_bytes());
         idx_bytes.push(0);
     }
 
@@ -3013,12 +3316,13 @@ fn promote_files_to_git(
         "-m",
         commit_msg,
     ]);
-    if git_stdout(repo_root, &["config", "user.name"]).is_err() {
+    let (has_name, has_email) = check_git_user_identity_configured(repo_root);
+    if !has_name {
         commit_cmd
             .env("GIT_AUTHOR_NAME", "Lunasense Blitz")
             .env("GIT_COMMITTER_NAME", "Lunasense Blitz");
     }
-    if git_stdout(repo_root, &["config", "user.email"]).is_err() {
+    if !has_email {
         commit_cmd
             .env("GIT_AUTHOR_EMAIL", "blitz@lunasense.local")
             .env("GIT_COMMITTER_EMAIL", "blitz@lunasense.local");
@@ -3069,7 +3373,8 @@ pub fn run_blitz(
     let abs_git_dir = resolve_absolute_git_dir(repo_root)?;
     let (target_ref, parent_oid) =
         resolve_and_guard_target_ref(repo_root, &cfg.branch, cfg.sync_worktree)?;
-    let tree_paths = list_commit_tree_paths(repo_root, &parent_oid)?;
+    let tree_snap = inspect_commit_tree(repo_root, &parent_oid)?;
+    let tree_paths = tree_snap.paths;
 
     let mut parsed_patches: Vec<AgentPatch> = Vec::new();
     let mut isolated_agents: BTreeSet<String> = BTreeSet::new();
@@ -3110,25 +3415,54 @@ pub fn run_blitz(
         });
     }
 
-    // Load referenced existing files directly from `parent_oid`'s Git tree (never from a different
-    // checked-out worktree!)
-    let mut base_files: BTreeMap<String, String> = BTreeMap::new();
+    // Load all referenced existing files from `parent_oid`'s Git tree in ONE `git cat-file --batch`
+    // pipe (never from a different checked-out worktree, and rejecting `120000` symlinks!).
+    let mut requested_blobs: BTreeMap<String, String> = BTreeMap::new();
     for ap in &parsed_patches {
         match &ap.op {
             BlitzPatchOp::Replace { file_path, .. }
             | BlitzPatchOp::InsertAfter { file_path, .. }
             | BlitzPatchOp::FileHeader { file_path, .. } => {
-                if !base_files.contains_key(file_path) && tree_paths.contains(file_path.as_bytes())
-                {
-                    let txt = read_commit_blob_utf8(repo_root, &parent_oid, file_path)?;
-                    base_files.insert(file_path.clone(), txt);
+                if !requested_blobs.contains_key(file_path) {
+                    if let Some((oid, mode)) = tree_snap.blobs.get(file_path.as_bytes()) {
+                        if mode == "120000" {
+                            return Err(format!(
+                                "target file `{file_path}` in `{parent_oid}` is a symlink and cannot be patched in place"
+                            ));
+                        }
+                        requested_blobs.insert(file_path.clone(), oid.clone());
+                    }
                 }
             }
             BlitzPatchOp::NewFile { .. } => {}
         }
     }
+    let mut base_files: BTreeMap<String, String> = BTreeMap::new();
+    if !requested_blobs.is_empty() {
+        let oids_vec: Vec<String> = requested_blobs.values().cloned().collect();
+        let fetched = crate::verify::read_git_blobs_batch(repo_root, &oids_vec)?;
+        for (fpath, oid) in requested_blobs {
+            let raw = fetched.get(&oid).ok_or_else(|| {
+                format!("target file `{fpath}` not found in commit `{parent_oid}`")
+            })?;
+            let txt = std::str::from_utf8(raw)
+                .map_err(|_| format!("target file `{fpath}` in `{parent_oid}` is not valid UTF-8"))?
+                .to_string();
+            base_files.insert(fpath, txt);
+        }
+    }
 
-    let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
+    let has_custom_verify = cfg
+        .verify_cmd
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let cleanroom = prepare_isolated_cleanroom(
+        repo_root,
+        &abs_git_dir,
+        &parent_oid,
+        &tree_snap.submodules,
+        has_custom_verify,
+    )?;
     let case_insensitive_fs = is_case_insensitive_dir(cleanroom.path());
     let mut dir_index = CleanroomDirIndex::from_tree_paths(&tree_paths);
     let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
@@ -3150,8 +3484,13 @@ pub fn run_blitz(
         }
     }
 
-    let (pass1_ok, pass1_diags, ver_mode) =
-        verify_cleanroom(&cleanroom, cfg.fast_rmeta, cfg.verify_cmd.as_deref())?;
+    let pass1_touched: BTreeSet<String> = pass1_files.keys().cloned().collect();
+    let (pass1_ok, pass1_diags, ver_mode) = verify_cleanroom(
+        &cleanroom,
+        cfg.fast_rmeta,
+        cfg.verify_cmd.as_deref(),
+        &pass1_touched,
+    )?;
 
     let (final_files, promoted_agents) = if pass1_ok {
         let promoted: BTreeSet<String> =
@@ -3256,8 +3595,12 @@ pub fn run_blitz(
             }
         }
 
-        let (pass2_ok, pass2_diags, _) =
-            verify_cleanroom(&cleanroom, cfg.fast_rmeta, cfg.verify_cmd.as_deref())?;
+        let (pass2_ok, pass2_diags, _) = verify_cleanroom(
+            &cleanroom,
+            cfg.fast_rmeta,
+            cfg.verify_cmd.as_deref(),
+            &pass1_touched,
+        )?;
         if !pass2_ok {
             return Err(format!(
                 "blitz pass-2 verification failed after isolating {:?}:\n{}",
@@ -3290,6 +3633,7 @@ pub fn run_blitz(
         &parent_oid,
         &target_ref,
         &final_files,
+        &tree_snap.blobs,
         &commit_msg,
         cfg.sync_worktree,
     )?;
