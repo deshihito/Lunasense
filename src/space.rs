@@ -3982,4 +3982,212 @@ pub fn ok() -> u32 { 2 }
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_binary_submodules_and_rooted_vs_explicit_file_diff_without_consts() {
+        let dir = make_temp_dir("bin_submod_and_rooted_diff");
+        fs::create_dir_all(dir.join("src/bin/admin")).unwrap();
+        fs::create_dir_all(dir.join("src/bin/worker/codec")).unwrap();
+        fs::create_dir_all(dir.join("src/codec")).unwrap();
+        fs::write(
+            dir.join("src/bin/admin/main.rs"),
+            "mod codec;
+fn main() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/bin/admin/codec.rs"),
+            "pub const LIMIT: u32 = 5;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/bin/worker/main.rs"),
+            "mod codec;
+fn main() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/bin/worker/codec/mod.rs"),
+            "pub const LIMIT: u32 = 8;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/codec.rs"),
+            "pub fn file_codec() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/codec/mod.rs"),
+            "pub fn dir_codec() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn ok() {}
+",
+        )
+        .unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        run_git(&dir, &["add", "."], None).unwrap();
+        run_git(&dir, &["commit", "-m", "seed bin submodules"], None).unwrap();
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+
+        // 1. `--module codec` `LIMIT <= 10` must catch violations in BOTH `src/bin/admin/codec.rs`
+        //    and `src/bin/worker/codec/mod.rs`!
+        space
+            .register_spec_constraint("codec", "LIMIT <= 10")
+            .unwrap();
+
+        let f_bin1 = space
+            .claim_and_focus(
+                "w-bin1",
+                "admin_codec",
+                "overflow admin codec.rs",
+                vec!["src/bin/admin/codec.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-bin1",
+                f_bin1.fencing_token,
+                &[FileArtifact {
+                    path: "src/bin/admin/codec.rs".to_string(),
+                    content: "pub const LIMIT: u32 = 20;
+"
+                    .to_string(),
+                }],
+                "overflow bin codec.rs",
+            )
+            .unwrap();
+        assert!(
+            !space
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "src/bin/admin/codec.rs must be governed by logical `--module codec`"
+        );
+        space.abort_worker("w-bin1").unwrap();
+
+        let f_bin2 = space
+            .claim_and_focus(
+                "w-bin2",
+                "worker_codec",
+                "overflow worker codec/mod.rs",
+                vec!["src/bin/worker/codec/mod.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-bin2",
+                f_bin2.fencing_token,
+                &[FileArtifact {
+                    path: "src/bin/worker/codec/mod.rs".to_string(),
+                    content: "pub const LIMIT: u32 = 25;
+"
+                    .to_string(),
+                }],
+                "overflow bin codec/mod.rs",
+            )
+            .unwrap();
+        assert!(
+            !space
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "src/bin/worker/codec/mod.rs must be governed by logical `--module codec`"
+        );
+        space.abort_worker("w-bin2").unwrap();
+
+        // 2. Explicit file diff on `src/codec.rs` (`A - B <= 1`) vs `src/codec/mod.rs` (`B - A <= -2`)
+        //    must stay SEPARATED (SAT), while rooted `--module src/codec` (`A - B <= 1`) MUST conflict
+        //    with `src/codec.rs::B - src/codec.rs::A <= -2` even with ZERO `const` declarations!
+        let f_sep = space
+            .claim_and_focus(
+                "w-sep",
+                "sep_diffs",
+                "separate explicit file diffs",
+                vec!["src/codec.rs".to_string(), "src/codec/mod.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-sep",
+                f_sep.fencing_token,
+                &[
+                    FileArtifact {
+                        path: "src/codec.rs".to_string(),
+                        content: "// @invariant: src/codec.rs::B - src/codec.rs::A <= -2
+pub fn file_codec() {}
+"
+                        .to_string(),
+                    },
+                    FileArtifact {
+                        path: "src/codec/mod.rs".to_string(),
+                        content: "// @invariant: src/codec/mod.rs::A - src/codec/mod.rs::B <= 1
+pub fn dir_codec() {}
+"
+                        .to_string(),
+                    },
+                ],
+                "non-overlapping explicit file diffs",
+            )
+            .unwrap();
+        assert!(
+            space
+                .integrate_wave_full(None, true, false, false)
+                .unwrap()
+                .passed,
+            "src/codec.rs and src/codec/mod.rs explicit diffs must not collide"
+        );
+
+        // Now register rooted `--module src/codec` `A - B <= 1` -> MUST conflict with `src/codec.rs::B - src/codec.rs::A <= -2`!
+        space
+            .register_spec_constraint("src/codec", "A - B <= 1")
+            .unwrap();
+        let f_touch = space
+            .claim_and_focus(
+                "w-touch",
+                "lib",
+                "trigger integrate",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-touch",
+                f_touch.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub fn ok() -> u32 { 7 }
+"
+                    .to_string(),
+                }],
+                "touch lib",
+            )
+            .unwrap();
+        assert!(
+            !space
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "rooted `src/codec` `A - B <= 1` must conflict with `src/codec.rs::B - src/codec.rs::A <= -2` even without consts"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

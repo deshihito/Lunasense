@@ -818,6 +818,8 @@ pub struct ScopedWorkspaceConstraints {
     pub atom_labels: HashMap<u32, String>,
     /// Discovered file-scoped Rust `const` definitions `(rel_path, ident, scoped_var_id)`.
     pub const_defs: Vec<(String, String, u32)>,
+    /// All Rust source file paths in the workspace (used to project selectors onto per-file variables even without `const` decls).
+    pub rs_paths: Vec<String>,
     /// Active canonical module namespaces referenced by pinned specs or qualified annotations.
     pub explicit_modules: Vec<String>,
     /// Raw global unqualified spec expressions (for symmetric projection onto newly introduced modules in `what-if`).
@@ -916,17 +918,17 @@ fn path_matches_spec_prefix(def_path: &str, raw_prefix: &str) -> bool {
         return d == format!("{base}.rs") || d == format!("{base}/mod.rs");
     }
 
-    // 3. Logical module identifier (`codec`, `net::codec`, `mod:codec`): match `src/<m>.rs`, `src/<m>/mod.rs`,
-    //    `<m>.rs`, `<m>/mod.rs`, or workspace crate `.../src/<m>.rs` / `.../src/<m>/mod.rs`.
+    // 3. Logical module identifier (`codec`, `net::codec`, `mod:codec`): match any crate/binary/target
+    //    submodule `<root>/<m>.rs` or `<root>/<m>/mod.rs` (including `src/bin/<bin>/<m>.rs` and
+    //    `src/bin/<bin>/<m>/mod.rs`), while never matching unrelated `<other>/mod.rs`.
     let logical = raw_p.strip_prefix("mod:").unwrap_or(&raw_p);
     let p_slash = logical.replace("::", "/");
     let is_mod_rs = d == "mod.rs" || d.ends_with("/mod.rs");
-    d == format!("src/{p_slash}.rs")
-        || d == format!("src/{p_slash}/mod.rs")
-        || d == format!("{p_slash}.rs")
-        || d == format!("{p_slash}/mod.rs")
-        || (is_mod_rs && d.ends_with(&format!("/src/{p_slash}/mod.rs")))
-        || (!is_mod_rs && d.ends_with(&format!("/src/{p_slash}.rs")))
+    if is_mod_rs {
+        d == format!("{p_slash}/mod.rs") || d.ends_with(&format!("/{p_slash}/mod.rs"))
+    } else {
+        d == format!("{p_slash}.rs") || d.ends_with(&format!("/{p_slash}.rs"))
+    }
 }
 
 fn is_qualified_ident_like(s: &str) -> bool {
@@ -1123,11 +1125,79 @@ fn collect_explicit_module_from_var(var_name: &str, modules: &mut Vec<String>) {
     }
 }
 
+fn split_var_selector_and_leaf<'a>(
+    var_name: &'a str,
+    spec_module_id: &'a str,
+) -> (&'a str, &'a str) {
+    if let Some((prefix, leaf)) = var_name.rsplit_once("::") {
+        (prefix.trim(), leaf.trim())
+    } else {
+        (spec_module_id.trim(), var_name.trim())
+    }
+}
+
+fn resolve_target_files_for_selector(selector: &str, rs_paths: &[String]) -> Vec<String> {
+    let norm = normalize_rel_spec_str(selector);
+    let mut matched: Vec<String> = rs_paths
+        .iter()
+        .filter(|p| path_matches_spec_prefix(p, &norm))
+        .cloned()
+        .collect();
+
+    if norm.is_empty() || norm == "global" {
+        return matched;
+    }
+    if let Some(explicit_file) = norm.strip_prefix("file:") {
+        let ef = normalize_rel_spec_str(explicit_file);
+        if !ef.is_empty() && !matched.iter().any(|x| x == &ef) {
+            matched.push(ef);
+        }
+        return matched;
+    }
+    if norm.ends_with(".rs") {
+        if !matched.iter().any(|x| x == &norm) {
+            matched.push(norm);
+        }
+        return matched;
+    }
+    let rooted_opt = norm
+        .strip_prefix("root:")
+        .map(normalize_rel_spec_str)
+        .or_else(|| {
+            if norm.starts_with("src/")
+                || norm.starts_with("tests/")
+                || norm.starts_with("examples/")
+                || norm.starts_with("benches/")
+            {
+                Some(norm.clone())
+            } else {
+                None
+            }
+        });
+    if let Some(base) = rooted_opt {
+        if matched.is_empty() {
+            matched.push(format!("{base}.rs"));
+            matched.push(format!("{base}/mod.rs"));
+        }
+    }
+    matched
+}
+
+fn file_scoped_subj_prop(rel_path: &str, leaf: &str) -> (u32, u16) {
+    if let Some((s, pr)) = leaf.split_once('.') {
+        let ph = (fnv1a_32(pr.trim()) & 0xFFFE) as u16;
+        (fnv1a_32(&format!("{rel_path}::{}", s.trim())), ph.max(1))
+    } else {
+        (fnv1a_32(&format!("{rel_path}::{}", leaf.trim())), 0)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_parsed_spec_expr(
     parsed: ParsedSpecExpr,
     spec_module_id: &str,
     const_defs: &[(String, String, u32)],
+    rs_paths: &[String],
     explicit_modules: &[String],
     valid_from_epoch: i16,
     valid_to_epoch: i16,
@@ -1182,9 +1252,35 @@ fn emit_parsed_spec_expr(
                 }
             }
 
+            // Project onto every matched target `.rs` file's per-file variable ID (connecting `codec`,
+            // `src/codec`, and `src/codec.rs` even when no `const` exists, while keeping `src/codec.rs`
+            // and `src/codec/mod.rs` strictly separated).
+            let (sel, leaf) = split_var_selector_and_leaf(&var_name, spec_module_id);
+            let mut emitted_paths: HashSet<String> = HashSet::new();
+            for tp in resolve_target_files_for_selector(sel, rs_paths) {
+                if emitted_paths.insert(tp.clone()) {
+                    let (f_subj, f_prop) = file_scoped_subj_prop(&tp, leaf);
+                    let p_aid = *next_atom_id;
+                    *next_atom_id += 1;
+                    atoms_out.push(TypedConstraintAtom::with_epochs(
+                        p_aid,
+                        f_subj,
+                        f_prop,
+                        op,
+                        lo,
+                        hi,
+                        valid_from_epoch,
+                        valid_to_epoch,
+                    ));
+                    on_atom(p_aid);
+                }
+            }
+
             if prop == 0 {
                 for (def_path, def_ident, scoped_var_id) in const_defs {
-                    if spec_var_matches_const(&var_name, spec_module_id, def_path, def_ident) {
+                    if !emitted_paths.contains(def_path)
+                        && spec_var_matches_const(&var_name, spec_module_id, def_path, def_ident)
+                    {
                         let p_aid = *next_atom_id;
                         *next_atom_id += 1;
                         atoms_out.push(TypedConstraintAtom::with_epochs(
@@ -1239,6 +1335,50 @@ fn emit_parsed_spec_expr(
                 }
             }
 
+            // Project difference edges onto matched target `.rs` files even when no `const` declaration exists!
+            let (u_sel, u_leaf) = split_var_selector_and_leaf(&u_name, spec_module_id);
+            let (v_sel, v_leaf) = split_var_selector_and_leaf(&v_name, spec_module_id);
+            let u_files = resolve_target_files_for_selector(u_sel, rs_paths);
+            let v_files = resolve_target_files_for_selector(v_sel, rs_paths);
+
+            let mut emitted_file_pairs: HashSet<(String, String)> = HashSet::new();
+            let mut emitted_same_target = false;
+            for uf in &u_files {
+                if v_files.iter().any(|vf| vf == uf)
+                    && emitted_file_pairs.insert((uf.clone(), uf.clone()))
+                {
+                    emitted_same_target = true;
+                    let p_aid = *next_atom_id;
+                    *next_atom_id += 1;
+                    diffs_out.push(DifferenceConstraint {
+                        atom_id: p_aid,
+                        var_u: fnv1a_32(&format!("{uf}::{u_leaf}")),
+                        var_v: fnv1a_32(&format!("{uf}::{v_leaf}")),
+                        max_diff,
+                        valid_from_epoch,
+                        valid_to_epoch,
+                    });
+                    on_atom(p_aid);
+                }
+            }
+            if !emitted_same_target
+                && u_files.len() == 1
+                && v_files.len() == 1
+                && emitted_file_pairs.insert((u_files[0].clone(), v_files[0].clone()))
+            {
+                let p_aid = *next_atom_id;
+                *next_atom_id += 1;
+                diffs_out.push(DifferenceConstraint {
+                    atom_id: p_aid,
+                    var_u: fnv1a_32(&format!("{}::{u_leaf}", u_files[0])),
+                    var_v: fnv1a_32(&format!("{}::{v_leaf}", v_files[0])),
+                    max_diff,
+                    valid_from_epoch,
+                    valid_to_epoch,
+                });
+                on_atom(p_aid);
+            }
+
             let u_matches: Vec<&(String, String, u32)> = const_defs
                 .iter()
                 .filter(|(p, id, _)| spec_var_matches_const(&u_name, spec_module_id, p, id))
@@ -1248,27 +1388,33 @@ fn emit_parsed_spec_expr(
                 .filter(|(p, id, _)| spec_var_matches_const(&v_name, spec_module_id, p, id))
                 .collect();
 
-            let mut emitted_same_file = false;
+            let mut emitted_same_const_file = false;
             for u_def in &u_matches {
                 for v_def in &v_matches {
                     if u_def.0 == v_def.0 {
-                        emitted_same_file = true;
-                        let p_aid = *next_atom_id;
-                        *next_atom_id += 1;
-                        diffs_out.push(DifferenceConstraint {
-                            atom_id: p_aid,
-                            var_u: u_def.2,
-                            var_v: v_def.2,
-                            max_diff,
-                            valid_from_epoch,
-                            valid_to_epoch,
-                        });
-                        on_atom(p_aid);
+                        emitted_same_const_file = true;
+                        if emitted_file_pairs.insert((u_def.0.clone(), v_def.0.clone())) {
+                            let p_aid = *next_atom_id;
+                            *next_atom_id += 1;
+                            diffs_out.push(DifferenceConstraint {
+                                atom_id: p_aid,
+                                var_u: u_def.2,
+                                var_v: v_def.2,
+                                max_diff,
+                                valid_from_epoch,
+                                valid_to_epoch,
+                            });
+                            on_atom(p_aid);
+                        }
                     }
                 }
             }
 
-            if !emitted_same_file && u_matches.len() == 1 && v_matches.len() == 1 {
+            if !emitted_same_const_file
+                && u_matches.len() == 1
+                && v_matches.len() == 1
+                && emitted_file_pairs.insert((u_matches[0].0.clone(), v_matches[0].0.clone()))
+            {
                 let p_aid = *next_atom_id;
                 *next_atom_id += 1;
                 diffs_out.push(DifferenceConstraint {
@@ -1297,10 +1443,15 @@ pub fn extract_scoped_workspace_constraints(
 ) -> ScopedWorkspaceConstraints {
     let mut out = ScopedWorkspaceConstraints::default();
     let mut const_defs: Vec<(String, String, u32)> = Vec::new();
+    let mut rs_paths: Vec<String> = Vec::new();
     let mut pending_specs: Vec<PendingSpecExpr> = Vec::new();
 
     for (rel_path, content) in files {
-        let is_rs = rel_path.ends_with(".rs");
+        let norm_rel = normalize_rel_spec_str(rel_path);
+        let is_rs = norm_rel.ends_with(".rs");
+        if is_rs && !rs_paths.iter().any(|x| x == &norm_rel) {
+            rs_paths.push(norm_rel);
+        }
         for raw_line in content.lines() {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
@@ -1432,6 +1583,7 @@ pub fn extract_scoped_workspace_constraints(
                 parsed,
                 &spec.module_id,
                 &const_defs,
+                &rs_paths,
                 &explicit_modules,
                 valid_from_epoch,
                 valid_to_epoch,
@@ -1447,6 +1599,7 @@ pub fn extract_scoped_workspace_constraints(
     }
 
     out.const_defs = const_defs;
+    out.rs_paths = rs_paths;
     out.explicit_modules = explicit_modules;
     out.next_atom_id = next_atom_id;
     out
@@ -1868,6 +2021,7 @@ pub struct CounterfactualWorkspace {
     specs: Vec<SpecConstraintRecord>,
     atom_to_spec_idx: HashMap<u32, usize>,
     const_defs: Vec<(String, String, u32)>,
+    rs_paths: Vec<String>,
     explicit_modules: Vec<String>,
     global_unqualified_exprs: Vec<String>,
     next_atom_id: u32,
@@ -1895,6 +2049,7 @@ impl CounterfactualWorkspace {
             i16::MAX,
         );
         let const_defs = scoped.const_defs;
+        let rs_paths = scoped.rs_paths;
         let explicit_modules = scoped.explicit_modules;
         let global_unqualified_exprs = scoped.global_unqualified_exprs;
         next_atom_id = scoped.next_atom_id;
@@ -2048,6 +2203,7 @@ impl CounterfactualWorkspace {
             specs,
             atom_to_spec_idx,
             const_defs,
+            rs_paths,
             explicit_modules,
             global_unqualified_exprs,
             next_atom_id,
@@ -2115,6 +2271,7 @@ impl CounterfactualWorkspace {
                 item,
                 "global",
                 &self.const_defs,
+                &self.rs_paths,
                 &combined_mods,
                 0,
                 i16::MAX,
@@ -2134,6 +2291,7 @@ impl CounterfactualWorkspace {
                         gitem,
                         "global",
                         &[],
+                        &self.rs_paths,
                         &new_mods,
                         0,
                         i16::MAX,
