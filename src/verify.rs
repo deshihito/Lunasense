@@ -58,20 +58,6 @@ pub struct DeltaCleanroomSync {
 ///
 /// Uses `std::thread::scope` to stream OIDs into stdin concurrently while reading headers and blob
 /// payloads from stdout (and draining stderr), preventing OS pipe buffer deadlocks on large trees.
-impl DeltaCleanroomSync {
-    /// Mark paths that are about to be mutated (including transient `@new_file` paths) as dirty in
-    /// the persisted manifest so a subsequent sync after any failure or `SIGKILL` either restores
-    /// tracked blobs from Git or deletes untracked leftover files.
-    pub(crate) fn mark_dirty_paths(&mut self, paths: &[String]) {
-        for p in paths {
-            self.file_entries.insert(
-                p.clone(),
-                ("__dirty__".to_string(), "__dirty__".to_string()),
-            );
-        }
-    }
-}
-
 pub fn read_git_blobs_batch(
     repo_root: &Path,
     oids: &[String],

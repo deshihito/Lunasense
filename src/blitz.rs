@@ -1456,13 +1456,35 @@ fn prune_empty_parent_dirs(child_path: &Path, stop_root: &Path) {
     }
 }
 
-fn write_cleanroom_file_unlinked(dest: &Path, content: &str) -> Result<(), String> {
+fn write_cleanroom_file_unlinked(
+    cleanroom_root: &Path,
+    dest: &Path,
+    content: &str,
+) -> Result<(), String> {
+    if let Ok(rel) = dest.strip_prefix(cleanroom_root) {
+        let mut cur = cleanroom_root.to_path_buf();
+        let comps: Vec<_> = rel.components().collect();
+        for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+            cur.push(comp.as_os_str());
+            if let Ok(anc_meta) = fs::symlink_metadata(&cur) {
+                if !anc_meta.is_dir() {
+                    return Err(format!(
+                        "patch path `{}` collides with existing file `{}` on disk",
+                        dest.display(),
+                        cur.display()
+                    ));
+                }
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.is_dir() {
-            let _ = fs::remove_dir_all(dest);
-        } else {
-            let _ = fs::remove_file(dest);
+            return Err(format!(
+                "patch path `{}` collides with an existing directory on disk",
+                dest.display()
+            ));
         }
+        let _ = fs::remove_file(dest);
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
@@ -1801,9 +1823,13 @@ fn attribute_culprits_from_diagnostics(
 }
 
 fn check_clean_worktree(repo_root: &Path) -> Result<(), String> {
+    let filter_overrides = offline_filter_override_args(repo_root);
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
+        .args(&filter_overrides)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args(["status", "--porcelain", "--untracked-files=no"])
         .output()
         .map_err(|e| format!("failed to run `git status`: {e}"))?;
@@ -1952,11 +1978,14 @@ fn resolve_and_guard_target_ref(
     Ok((target_ref, parent_oid))
 }
 
-/// List all tracked paths and detect gitlink (`160000 commit`) submodules in one `git ls-tree -r -z` call.
-fn list_commit_tree_paths(
+type CommitTreeMap = BTreeMap<String, (String, String)>;
+
+/// List all tracked entries (`rel_path -> (mode, oid)`) and detect gitlink (`160000 commit`)
+/// submodules in one `git ls-tree -r -z` call.
+fn list_commit_tree_entries(
     repo_root: &Path,
     commit_oid: &str,
-) -> Result<(BTreeSet<String>, bool), String> {
+) -> Result<(BTreeSet<String>, CommitTreeMap, bool), String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -1970,6 +1999,7 @@ fn list_commit_tree_paths(
         ));
     }
     let mut paths = BTreeSet::new();
+    let mut blobs = BTreeMap::new();
     let mut has_submodules = false;
     for chunk in out.stdout.split(|&b| b == 0) {
         if chunk.is_empty() {
@@ -1977,14 +2007,20 @@ fn list_commit_tree_paths(
         }
         if let Ok(text) = std::str::from_utf8(chunk) {
             if let Some((meta, rel_path)) = text.split_once('\t') {
-                if meta.starts_with("160000 ") {
+                let mut parts = meta.split_whitespace();
+                let mode = parts.next().unwrap_or("");
+                let kind = parts.next().unwrap_or("");
+                let oid = parts.next().unwrap_or("");
+                if mode == "160000" || kind == "commit" {
                     has_submodules = true;
+                } else if kind == "blob" && !oid.is_empty() {
+                    blobs.insert(rel_path.to_string(), (mode.to_string(), oid.to_string()));
                 }
                 paths.insert(rel_path.to_string());
             }
         }
     }
-    Ok((paths, has_submodules))
+    Ok((paths, blobs, has_submodules))
 }
 
 /// Read a single UTF-8 file from `commit_oid`'s Git tree (`git show <commit_oid>:<rel_path>`).
@@ -2015,97 +2051,313 @@ fn read_commit_blob_utf8(
 /// Acquire the persistent Warm Delta Cleanroom (`<git_dir>/lunasense/blitz_warm_cr` + shared
 /// `rustc -C incremental` cache) when no gitlink submodules are present and the non-blocking lock
 /// is free; seamlessly fall back to [`prepare_isolated_cleanroom`] under concurrency or submodules.
-/// Detect whether Git checkout conversions (`.gitattributes` in `tree_paths`, `.git/info/attributes`,
-/// global/system attributes, or `core.autocrlf=true`) could make `git checkout-index` produce bytes
-/// different from raw `git cat-file` blobs. Falls back fail-closed to `true` on any query error.
-fn repo_requires_checkout_conversion(
-    repo_root: &Path,
-    abs_git_dir: &Path,
-    tree_paths: &BTreeSet<String>,
-) -> bool {
-    if tree_paths
-        .iter()
-        .any(|p| p == ".gitattributes" || p.ends_with("/.gitattributes"))
-    {
-        return true;
-    }
-    if abs_git_dir.join("info/attributes").is_file() {
-        return true;
-    }
-    if let Ok(common_raw) = git_stdout(repo_root, &["rev-parse", "--git-common-dir"]) {
-        let common_dir = if Path::new(&common_raw).is_absolute() {
-            PathBuf::from(common_raw)
-        } else {
-            repo_root.join(common_raw)
-        };
-        if common_dir.join("info/attributes").is_file() {
-            return true;
-        }
-    }
-    if let Ok(autocrlf) = git_stdout(repo_root, &["config", "--get", "core.autocrlf"]) {
-        if matches!(
-            autocrlf.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        ) {
-            return true;
-        }
-    }
-    if tree_paths.is_empty() {
-        return false;
-    }
-    let mut stdin_buf = Vec::new();
-    for p in tree_paths {
-        stdin_buf.extend_from_slice(p.as_bytes());
-        stdin_buf.push(0);
-    }
-    let mut child = match Command::new("git")
+/// Build `-c filter.<name>.*` CLI overrides disabling all external smudge/process filter commands
+/// so `git checkout-index` stays 100% offline (`SECURITY.md`) while keeping built-in Git EOL,
+/// `ident`, and `working-tree-encoding` conversions active.
+fn offline_filter_override_args(repo_root: &Path) -> Vec<String> {
+    let mut filter_names: BTreeSet<String> = BTreeSet::new();
+    filter_names.insert("lfs".to_string());
+    if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .args([
-            "check-attr",
-            "-z",
-            "--stdin",
-            "text",
-            "eol",
-            "crlf",
-            "filter",
-            "ident",
-            "working-tree-encoding",
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(smudge|process|required)$",
         ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("filter.") {
+                if let Some((name, _)) = rest.rsplit_once('.') {
+                    if !name.is_empty()
+                        && !name
+                            .chars()
+                            .any(|c| c.is_control() || c == '=' || c.is_whitespace())
+                    {
+                        filter_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut args = Vec::with_capacity(filter_names.len() * 8);
+    for name in filter_names {
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.clean="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.smudge="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.process="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{name}.required=false"));
+    }
+    args
+}
+
+fn resolve_common_git_dir(repo_root: &Path, abs_git_dir: &Path) -> PathBuf {
+    if let Ok(raw) = git_stdout(repo_root, &["rev-parse", "--git-common-dir"]) {
+        let p = Path::new(&raw);
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        return repo_root.join(p);
+    }
+    abs_git_dir.to_path_buf()
+}
+
+/// Parse a Git LFS v1 pointer (`<= 256` bytes) and return its validated 64-hex SHA-256 OID.
+fn parse_lfs_pointer_sha256(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.starts_with("version https://git-lfs.github.com/spec/v1\n")
+        && !text.starts_with("version https://git-lfs.github.com/spec/v1\r\n")
+    {
+        return None;
+    }
+    for line in text.lines() {
+        if let Some(hex) = line.trim().strip_prefix("oid sha256:") {
+            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Some(hex);
+            }
+        }
+    }
+    None
+}
+
+/// Hydrate checked-out Git LFS pointer files strictly from the local `.git/lfs/objects` cache,
+/// never attempting any network fetch when an LFS object is uncached locally.
+fn hydrate_local_lfs_pointers<'a, I>(
+    abs_git_dir: &Path,
+    common_git_dir: &Path,
+    work_dir: &Path,
+    rel_paths: I,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    let lfs_roots = [
+        common_git_dir.join("lfs").join("objects"),
+        abs_git_dir.join("lfs").join("objects"),
+    ];
+    if !lfs_roots.iter().any(|r| r.is_dir()) {
+        return;
+    }
+    for rel in rel_paths {
+        let disk = work_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&disk) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 256 {
+            continue;
+        }
+        let Ok(raw) = fs::read(&disk) else {
+            continue;
+        };
+        let Some(oid) = parse_lfs_pointer_sha256(&raw) else {
+            continue;
+        };
+        for root in &lfs_roots {
+            let cached = root.join(&oid[0..2]).join(&oid[2..4]).join(oid);
+            if cached.is_file() {
+                let _ = fs::remove_file(&disk);
+                let _ = fs::copy(&cached, &disk);
+                break;
+            }
+        }
+    }
+}
+
+/// Run `git checkout-index` into `dest_worktree` with external smudge/process filters disabled
+/// (`SECURITY.md` offline guarantee), streaming NUL-delimited `paths` from a background writer
+/// thread so arbitrarily large path lists can never deadlock OS pipes.
+fn checkout_index_paths_offline(
+    abs_git_dir: &Path,
+    index_file: &Path,
+    dest_worktree: &Path,
+    filter_overrides: &[String],
+    paths: &[String],
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut stdin_bytes = Vec::with_capacity(paths.len() * 32);
+    for p in paths {
+        stdin_bytes.extend_from_slice(p.as_bytes());
+        stdin_bytes.push(0);
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir")
+        .arg(abs_git_dir)
+        .arg("--work-tree")
+        .arg(dest_worktree)
+        .args(filter_overrides)
+        .env("GIT_INDEX_FILE", index_file)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["checkout-index", "-f", "-z", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
         .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return true,
-    };
-    if let Some(mut sin) = child.stdin.take() {
-        if sin.write_all(&stdin_buf).is_err() {
-            return true;
+        .map_err(|e| format!("failed to spawn `git checkout-index`: {e}"))?;
+    let child_stdin = child.stdin.take();
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        if let Some(mut sin) = child_stdin {
+            sin.write_all(&stdin_bytes)
+                .map_err(|e| format!("failed writing paths to `git checkout-index`: {e}"))?;
         }
-    }
-    let Ok(out) = child.wait_with_output() else {
-        return true;
-    };
+        Ok(())
+    });
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on `git checkout-index`: {e}"))?;
+    let write_res = writer
+        .join()
+        .map_err(|_| "`git checkout-index` stdin writer thread panicked".to_string())?;
+    write_res?;
     if !out.status.success() {
-        return true;
+        return Err(format!(
+            "`git checkout-index` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    // `git check-attr -z` emits triplets: `<path> <attr> <value> `
-    let fields: Vec<&[u8]> = out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if fields.len() % 3 != 0 {
-        return true;
-    }
-    for tri in fields.chunks_exact(3) {
-        if tri[2] != b"unspecified" {
-            return true;
+    Ok(())
+}
+
+/// Compute a deterministic 64-bit FNV-1a fingerprint of all checkout-conversion inputs:
+/// every `.gitattributes` blob OID in `tree_blobs`, `core.autocrlf`/`core.eol`/`core.attributesfile`,
+/// `.git/info/attributes`, and global gitattributes file contents.
+fn compute_checkout_attr_fingerprint(
+    repo_root: &Path,
+    abs_git_dir: &Path,
+    common_git_dir: &Path,
+    tree_blobs: &CommitTreeMap,
+) -> String {
+    let mut buf = Vec::new();
+    for (path, (mode, oid)) in tree_blobs {
+        if path == ".gitattributes" || path.ends_with("/.gitattributes") {
+            buf.extend_from_slice(b"tree_attr:");
+            buf.extend_from_slice(path.as_bytes());
+            buf.push(b':');
+            buf.extend_from_slice(mode.as_bytes());
+            buf.push(b':');
+            buf.extend_from_slice(oid.as_bytes());
+            buf.push(b'\n');
         }
     }
-    false
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "config",
+            "--get-regexp",
+            r"^core\.(autocrlf|eol|attributesfile)$",
+        ])
+        .output()
+    {
+        buf.extend_from_slice(b"cfg:");
+        buf.extend_from_slice(&out.stdout);
+        buf.push(b'\n');
+    }
+
+    let mut attr_files = vec![
+        abs_git_dir.join("info").join("attributes"),
+        common_git_dir.join("info").join("attributes"),
+    ];
+    if let Ok(custom) = git_stdout(
+        repo_root,
+        &["config", "--path", "--get", "core.attributesfile"],
+    ) {
+        if !custom.is_empty() {
+            attr_files.push(PathBuf::from(custom));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            attr_files.push(PathBuf::from(xdg).join("git").join("attributes"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            attr_files.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("git")
+                    .join("attributes"),
+            );
+        }
+    }
+    for af in attr_files {
+        if let Ok(bytes) = fs::read(&af) {
+            buf.extend_from_slice(b"file:");
+            buf.extend_from_slice(af.to_string_lossy().as_bytes());
+            buf.push(b':');
+            buf.extend_from_slice(&bytes);
+            buf.push(b'\n');
+        }
+    }
+    format!("{:016x}", crate::bvocab::fnv1a_64_raw(&buf))
+}
+
+fn load_warm_checkout_state(
+    state_path: &Path,
+) -> (Option<String>, BTreeMap<String, String>, BTreeSet<String>) {
+    let Ok(raw) = fs::read_to_string(state_path) else {
+        return (None, BTreeMap::new(), BTreeSet::new());
+    };
+    let Ok(doc) = JsonVal::parse(&raw) else {
+        return (None, BTreeMap::new(), BTreeSet::new());
+    };
+    let attr_fp = doc.get_str("attr_fp").map(str::to_string);
+    let mut blobs = BTreeMap::new();
+    if let Some(arr) = doc.get("blobs").and_then(JsonVal::as_arr) {
+        for item in arr {
+            if let (Some(p), Some(tag)) = (item.get_str("path"), item.get_str("tag")) {
+                blobs.insert(p.to_string(), tag.to_string());
+            }
+        }
+    }
+    let mut dirty = BTreeSet::new();
+    if let Some(arr) = doc.get("dirty").and_then(JsonVal::as_arr) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                dirty.insert(p.to_string());
+            }
+        }
+    }
+    (attr_fp, blobs, dirty)
+}
+
+fn save_warm_checkout_state(
+    state_path: &Path,
+    attr_fp: &str,
+    tree_blobs: &CommitTreeMap,
+    dirty_paths: &[String],
+) -> Result<(), String> {
+    let blobs_arr: Vec<JsonVal> = tree_blobs
+        .iter()
+        .map(|(p, (mode, oid))| {
+            JsonVal::Obj(vec![
+                ("path".to_string(), JsonVal::Str(p.clone())),
+                ("tag".to_string(), JsonVal::Str(format!("{mode}:{oid}"))),
+            ])
+        })
+        .collect();
+    let dirty_arr: Vec<JsonVal> = dirty_paths
+        .iter()
+        .map(|p| JsonVal::Str(p.clone()))
+        .collect();
+    let doc = JsonVal::Obj(vec![
+        ("attr_fp".to_string(), JsonVal::Str(attr_fp.to_string())),
+        ("blobs".to_string(), JsonVal::Arr(blobs_arr)),
+        ("dirty".to_string(), JsonVal::Arr(dirty_arr)),
+    ]);
+    fs::write(state_path, doc.to_json_string())
+        .map_err(|e| format!("failed writing warm checkout state: {e}"))
 }
 
 /// Remove every untracked file (e.g. Cargo-generated `Cargo.lock` or verify artifacts) and every
@@ -2187,15 +2439,117 @@ fn sanitize_warm_cleanroom_workspace(
     walk_clean(warm_dir, "", tree_paths, &expected_dirs)
 }
 
+/// Sync `warm_dir` to `parent_oid` via Git's native `checkout-index` (preserving unchanged file
+/// `mtime`s for `rustc -C incremental`, honoring `.gitattributes`/`core.autocrlf`, re-checking out
+/// all files if attributes/config changed, and keeping all filters strictly offline).
+#[allow(clippy::too_many_arguments)]
+fn sync_warm_cleanroom_via_git(
+    repo_root: &Path,
+    abs_git_dir: &Path,
+    warm_dir: &Path,
+    state_path: &Path,
+    parent_oid: &str,
+    tree_paths: &BTreeSet<String>,
+    tree_blobs: &CommitTreeMap,
+    touched_paths: &[String],
+) -> Result<(), String> {
+    fs::create_dir_all(warm_dir).map_err(|e| {
+        format!(
+            "failed creating warm cleanroom `{}`: {e}",
+            warm_dir.display()
+        )
+    })?;
+    sanitize_warm_cleanroom_workspace(warm_dir, tree_paths)?;
+
+    let common_git_dir = resolve_common_git_dir(repo_root, abs_git_dir);
+    let attr_fp =
+        compute_checkout_attr_fingerprint(repo_root, abs_git_dir, &common_git_dir, tree_blobs);
+    let (prev_fp, prev_blobs, prev_dirty) = load_warm_checkout_state(state_path);
+    let full_refresh = prev_fp.as_deref() != Some(attr_fp.as_str());
+
+    let mut attr_paths: Vec<String> = Vec::new();
+    let mut to_checkout: Vec<String> = Vec::new();
+    for (path, (mode, oid)) in tree_blobs {
+        if path == ".gitattributes" || path.ends_with("/.gitattributes") {
+            attr_paths.push(path.clone());
+        }
+        let tag = format!("{mode}:{oid}");
+        let disk_path = warm_dir.join(path);
+        let needs_checkout = full_refresh
+            || prev_dirty.contains(path)
+            || prev_blobs.get(path) != Some(&tag)
+            || disk_path.symlink_metadata().is_err();
+        if needs_checkout {
+            // Unlink before checkout so any hardlink or mode change is replaced cleanly
+            let _ = fs::remove_file(&disk_path);
+            to_checkout.push(path.clone());
+        }
+    }
+
+    if !to_checkout.is_empty() {
+        let tmp_idx = abs_git_dir.join(format!("lunasense_warm_idx_{}", next_unique_nonce()));
+        let read_res = Command::new("git")
+            .arg("--git-dir")
+            .arg(abs_git_dir)
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .args(["read-tree", parent_oid])
+            .output()
+            .map_err(|e| format!("warm `git read-tree` failed: {e}"))?;
+        if !read_res.status.success() {
+            let _ = fs::remove_file(&tmp_idx);
+            return Err(format!(
+                "warm `git read-tree` failed: {}",
+                String::from_utf8_lossy(&read_res.stderr).trim()
+            ));
+        }
+
+        let filter_overrides = offline_filter_override_args(repo_root);
+        // Materialize in-tree `.gitattributes` files first so `--work-tree=<warm_dir>` applies
+        // `parent_oid`'s exact checkout attributes even when `repo_root` is on a different branch.
+        let attr_res = if !attr_paths.is_empty() {
+            checkout_index_paths_offline(
+                abs_git_dir,
+                &tmp_idx,
+                warm_dir,
+                &filter_overrides,
+                &attr_paths,
+            )
+        } else {
+            Ok(())
+        };
+        let co_res = attr_res.and_then(|()| {
+            checkout_index_paths_offline(
+                abs_git_dir,
+                &tmp_idx,
+                warm_dir,
+                &filter_overrides,
+                &to_checkout,
+            )
+        });
+        let _ = fs::remove_file(&tmp_idx);
+        co_res?;
+
+        hydrate_local_lfs_pointers(
+            abs_git_dir,
+            &common_git_dir,
+            warm_dir,
+            to_checkout.iter().map(String::as_str),
+        );
+    }
+
+    save_warm_checkout_state(state_path, &attr_fp, tree_blobs, touched_paths)
+}
+
 fn prepare_blitz_cleanroom(
     repo_root: &Path,
     abs_git_dir: &Path,
     parent_oid: &str,
     tree_paths: &BTreeSet<String>,
+    tree_blobs: &CommitTreeMap,
     has_submodules: bool,
-    touched_existing: &[String],
+    touched_paths: &[String],
 ) -> Result<CleanroomGuard, String> {
-    if !has_submodules && !repo_requires_checkout_conversion(repo_root, abs_git_dir, tree_paths) {
+    if !has_submodules {
         let base_dir = abs_git_dir.join("lunasense");
         let _ = fs::create_dir_all(&base_dir);
         let lock_path = base_dir.join("blitz_warm.lock");
@@ -2207,35 +2561,31 @@ fn prepare_blitz_cleanroom(
         if lock_acquired {
             let warm_dir = base_dir.join("blitz_warm_cr");
             let incr_dir = base_dir.join("blitz_rustc_incr");
-            let manifest_path = base_dir.join("blitz_warm_manifest.json");
+            let state_path = base_dir.join("blitz_warm_checkout_state.json");
             let guard = CleanroomGuard::Warm {
                 dir: warm_dir.clone(),
                 lock_path,
                 incr_dir,
                 transient_new_files: Vec::new(),
             };
-            if sanitize_warm_cleanroom_workspace(&warm_dir, tree_paths).is_ok() {
-                if let Ok(mut sync_state) = crate::verify::sync_warm_delta_cleanroom(
-                    repo_root,
-                    &warm_dir,
-                    &manifest_path,
-                    parent_oid,
-                    "blitz",
-                ) {
-                    let host_deps = repo_root.join("target/debug/deps");
-                    let clean_deps = warm_dir.join("target/debug/deps");
-                    if host_deps.is_dir() && !clean_deps.is_dir() {
-                        let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
-                    }
-                    sync_state.mark_dirty_paths(touched_existing);
-                    let _ = crate::verify::save_cleanroom_manifest(
-                        &manifest_path,
-                        &sync_state,
-                        "blitz",
-                        true,
-                    );
-                    return Ok(guard);
+            if sync_warm_cleanroom_via_git(
+                repo_root,
+                abs_git_dir,
+                &warm_dir,
+                &state_path,
+                parent_oid,
+                tree_paths,
+                tree_blobs,
+                touched_paths,
+            )
+            .is_ok()
+            {
+                let host_deps = repo_root.join("target/debug/deps");
+                let clean_deps = warm_dir.join("target/debug/deps");
+                if host_deps.is_dir() && !clean_deps.is_dir() {
+                    let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
                 }
+                return Ok(guard);
             }
             drop(guard);
         }
@@ -2243,6 +2593,9 @@ fn prepare_blitz_cleanroom(
     prepare_isolated_cleanroom(repo_root, abs_git_dir, parent_oid)
 }
 
+/// Materialize the **complete** Git tree of `parent_oid` (including `Cargo.toml`, `src/`,
+/// `tests/`, `examples/`, `benches/`, workspace members) into a unique per-batch Cleanroom
+/// directory using an isolated temporary index file with external network filters disabled.
 fn prepare_isolated_cleanroom(
     repo_root: &Path,
     abs_git_dir: &Path,
@@ -2255,11 +2608,13 @@ fn prepare_isolated_cleanroom(
     fs::create_dir_all(&cleanroom)
         .map_err(|e| format!("failed to create cleanroom `{}`: {e}", cleanroom.display()))?;
     let guard = CleanroomGuard::Isolated(cleanroom);
+    let common_git_dir = resolve_common_git_dir(repo_root, abs_git_dir);
+    let filter_overrides = offline_filter_override_args(repo_root);
 
     let tmp_idx = abs_git_dir.join(format!("lunasense_blitz_cr_idx_{nonce}"));
     let read_res = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+        .arg("--git-dir")
+        .arg(abs_git_dir)
         .env("GIT_INDEX_FILE", &tmp_idx)
         .args(["read-tree", parent_oid])
         .output()
@@ -2272,15 +2627,16 @@ fn prepare_isolated_cleanroom(
         ));
     }
 
-    let mut prefix = guard.path().to_string_lossy().replace('\\', "/");
-    if !prefix.ends_with('/') {
-        prefix.push('/');
-    }
     let co_res = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+        .arg("--git-dir")
+        .arg(abs_git_dir)
+        .arg("--work-tree")
+        .arg(guard.path())
+        .args(&filter_overrides)
         .env("GIT_INDEX_FILE", &tmp_idx)
-        .args(["checkout-index", "-a", "-f", &format!("--prefix={prefix}")])
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["checkout-index", "-a", "-f"])
         .output()
         .map_err(|e| format!("failed to run `git checkout-index` for cleanroom: {e}"))?;
     let _ = fs::remove_file(&tmp_idx);
@@ -2300,6 +2656,7 @@ fn prepare_isolated_cleanroom(
         .output()
         .map_err(|e| format!("failed to inspect submodules via `git ls-tree`: {e}"))?;
     if ls_out.status.success() {
+        let mut blob_paths: Vec<&str> = Vec::new();
         for entry in ls_out.stdout.split(|&b| b == 0) {
             if entry.is_empty() {
                 continue;
@@ -2314,6 +2671,10 @@ fn prepare_isolated_cleanroom(
             let mode = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("");
             let sub_oid = parts.next().unwrap_or("");
+            if kind == "blob" {
+                blob_paths.push(sub_path);
+                continue;
+            }
             if mode != "160000" || kind != "commit" || sub_oid.is_empty() {
                 continue;
             }
@@ -2358,6 +2719,7 @@ fn prepare_isolated_cleanroom(
                     String::from_utf8_lossy(&sub_rt.stderr).trim()
                 ));
             }
+            let sub_filter_overrides = offline_filter_override_args(&sub_git_source);
             let mut sub_prefix = sub_dest.to_string_lossy().replace('\\', "/");
             if !sub_prefix.ends_with('/') {
                 sub_prefix.push('/');
@@ -2365,7 +2727,10 @@ fn prepare_isolated_cleanroom(
             let sub_co = Command::new("git")
                 .arg("-C")
                 .arg(&sub_git_source)
+                .args(&sub_filter_overrides)
                 .env("GIT_INDEX_FILE", &sub_idx)
+                .env("GIT_LFS_SKIP_SMUDGE", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .args([
                     "checkout-index",
                     "-a",
@@ -2382,10 +2747,9 @@ fn prepare_isolated_cleanroom(
                 ));
             }
         }
+        hydrate_local_lfs_pointers(abs_git_dir, &common_git_dir, guard.path(), blob_paths);
     }
 
-    // Same-FS hardlink seed of host `target/debug/deps` when available; patch writes always
-    // unlink before writing and `target/**` patches are blocked by `validate_blitz_patch_path`.
     let host_deps = repo_root.join("target/debug/deps");
     let clean_deps = guard.path().join("target/debug/deps");
     if host_deps.is_dir() && !clean_deps.is_dir() {
@@ -2531,7 +2895,22 @@ fn promote_files_to_git(
     )?;
 
     if sync_worktree {
-        let _ = git_stdout(repo_root, &["reset", "--hard", &commit_oid])?;
+        let filter_overrides = offline_filter_override_args(repo_root);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(&filter_overrides)
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["reset", "--hard", &commit_oid])
+            .output()
+            .map_err(|e| format!("failed to run `git reset --hard`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git `reset --hard` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
     }
 
     Ok(commit_oid)
@@ -2557,7 +2936,8 @@ pub fn run_blitz(
     let abs_git_dir = resolve_absolute_git_dir(repo_root)?;
     let (target_ref, parent_oid) =
         resolve_and_guard_target_ref(repo_root, &cfg.branch, cfg.sync_worktree)?;
-    let (tree_paths, has_submodules) = list_commit_tree_paths(repo_root, &parent_oid)?;
+    let (tree_paths, tree_blobs, has_submodules) =
+        list_commit_tree_entries(repo_root, &parent_oid)?;
 
     let mut parsed_patches: Vec<AgentPatch> = Vec::new();
     let mut isolated_agents: BTreeSet<String> = BTreeSet::new();
@@ -2623,6 +3003,7 @@ pub fn run_blitz(
         &abs_git_dir,
         &parent_oid,
         &tree_paths,
+        &tree_blobs,
         has_submodules,
         &touched_vec,
     )?;
@@ -2631,7 +3012,7 @@ pub fn run_blitz(
         if !base_files.contains_key(rel) {
             cleanroom.track_transient_new_file(rel);
         }
-        write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
+        write_cleanroom_file_unlinked(cleanroom.path(), &cleanroom.path().join(rel), content)?;
     }
 
     let (pass1_ok, pass1_diags, ver_mode) = verify_cleanroom(
@@ -2719,7 +3100,7 @@ pub fn run_blitz(
         for rel in pass1_files.keys() {
             let dest = cleanroom.path().join(rel);
             if let Some(orig) = base_files.get(rel) {
-                write_cleanroom_file_unlinked(&dest, orig)?;
+                write_cleanroom_file_unlinked(cleanroom.path(), &dest, orig)?;
             } else {
                 let _ = fs::remove_file(&dest);
                 prune_empty_parent_dirs(&dest, cleanroom.path());
@@ -2731,7 +3112,7 @@ pub fn run_blitz(
 
         let (pass2_files, _) = synthesize_patches(&base_files, &tree_paths, &healthy_refs)?;
         for (rel, content) in &pass2_files {
-            write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
+            write_cleanroom_file_unlinked(cleanroom.path(), &cleanroom.path().join(rel), content)?;
         }
 
         let (pass2_ok, pass2_diags, _) = verify_cleanroom(
