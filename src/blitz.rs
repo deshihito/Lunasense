@@ -1583,11 +1583,74 @@ fn write_cleanroom_file_unlinked(
     fs::write(dest, content).map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
 }
 
+fn cleanroom_join_raw(cleanroom_root: &Path, rel_raw: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(cleanroom_root.join(std::ffi::OsStr::from_bytes(rel_raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(rel_raw)
+            .ok()
+            .map(|s| cleanroom_root.join(s))
+    }
+}
+
+fn is_same_physical_dir(path_a: &Path, meta_a: &fs::Metadata, path_b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path_a;
+        fs::symlink_metadata(path_b).is_ok_and(|meta_b| {
+            meta_b.is_dir() && meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta_a;
+        match (fs::canonicalize(path_a), fs::canonicalize(path_b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+fn has_ambiguous_cleanroom_dir_alias(
+    cleanroom_root: &Path,
+    dir_rel: &str,
+    cur_path: &Path,
+    cur_meta: &fs::Metadata,
+    active_dirs: &BTreeSet<Vec<u8>>,
+    case_insensitive_fs: bool,
+) -> bool {
+    let dir_bytes = dir_rel.as_bytes();
+    let target_depth = dir_bytes.iter().filter(|&&b| b == b'/').count();
+    for other in active_dirs {
+        if other.as_slice() == dir_bytes {
+            continue;
+        }
+        if other.iter().filter(|&&b| b == b'/').count() != target_depth {
+            continue;
+        }
+        if case_insensitive_fs && other.eq_ignore_ascii_case(dir_bytes) {
+            return true;
+        }
+        if let Some(other_path) = cleanroom_join_raw(cleanroom_root, other) {
+            if is_same_physical_dir(cur_path, cur_meta, &other_path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn write_cleanroom_new_file_exclusive(
     cleanroom_root: &Path,
     rel_path: &str,
     content: &str,
     active_dirs: &mut BTreeSet<Vec<u8>>,
+    case_insensitive_fs: bool,
 ) -> Result<(), String> {
     for (idx, b) in rel_path.bytes().enumerate() {
         if b == b'/' && idx > 0 {
@@ -1600,7 +1663,16 @@ fn write_cleanroom_new_file_exclusive(
                         cur.display()
                     ));
                 }
-                if !active_dirs.contains(dir_rel.as_bytes()) {
+                if !active_dirs.contains(dir_rel.as_bytes())
+                    || has_ambiguous_cleanroom_dir_alias(
+                        cleanroom_root,
+                        dir_rel,
+                        &cur,
+                        &meta,
+                        active_dirs,
+                        case_insensitive_fs,
+                    )
+                {
                     return Err(format!(
                         "`@new_file` path `{rel_path}` collides case-insensitively or by normalization with existing directory `{}`",
                         cur.display()
@@ -2224,6 +2296,7 @@ fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) ->
     let Some((idx_mode, idx_oid)) = matched_mode_oid else {
         return false;
     };
+    let _ = idx_mode;
 
     let disk_path = repo_root.join(rel_path);
     let Ok(meta) = fs::symlink_metadata(&disk_path) else {
@@ -2980,7 +3053,13 @@ pub fn run_blitz(
         if base_files.contains_key(rel) {
             write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
         } else {
-            write_cleanroom_new_file_exclusive(cleanroom.path(), rel, content, &mut active_dirs)?;
+            write_cleanroom_new_file_exclusive(
+                cleanroom.path(),
+                rel,
+                content,
+                &mut active_dirs,
+                case_insensitive_fs,
+            )?;
         }
     }
 
@@ -3089,6 +3168,7 @@ pub fn run_blitz(
                     rel,
                     content,
                     &mut active_dirs,
+                    case_insensitive_fs,
                 )?;
             }
         }

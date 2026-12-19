@@ -4828,6 +4828,7 @@ fn blitz_literal_pathspecs_case_sensitive_filter_lfs_owner_exec_unicode_dirs_and
         &["init", "-b", "main"][..],
         &["config", "user.email", "test@lunasense.local"][..],
         &["config", "user.name", "Lunasense Test"][..],
+        &["config", "core.autocrlf", "false"][..],
     ] {
         let st = std::process::Command::new("git")
             .arg("-C")
@@ -4999,6 +5000,115 @@ fn blitz_literal_pathspecs_case_sensitive_filter_lfs_owner_exec_unicode_dirs_and
         std::fs::read_to_string(dir.join(nfc_new_cafe).join("two.txt")).unwrap(),
         "two\n"
     );
+
+    // Dual-case Git directories (`src/Assets/a.txt` + `src/assets/b.txt`) in non-checked-out branch:
+    // On case-insensitive filesystems (macOS/Windows), `@new_file src/assets/settings.txt` MUST be rejected
+    // because both Git directories alias to the same Cleanroom directory on disk!
+    let blob_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["hash-object", "-w", "Cargo.toml"])
+        .output()
+        .unwrap();
+    let sample_blob = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+    let alt_idx = dir.join(".git/dual_case_test_idx");
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .env("GIT_INDEX_FILE", &alt_idx)
+        .args(["read-tree", "HEAD"])
+        .status()
+        .unwrap()
+        .success());
+    let mut upd = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .env("GIT_INDEX_FILE", &alt_idx)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        upd.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                format!(
+                    "100644 blob {sample_blob}\tsrc/Assets/a.txt\n100644 blob {sample_blob}\tsrc/assets/b.txt\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+    assert!(upd.wait().unwrap().success());
+    let dual_tree = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .env("GIT_INDEX_FILE", &alt_idx)
+            .args(["write-tree"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let _ = std::fs::remove_file(&alt_idx);
+    let dual_commit = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args([
+                "commit-tree",
+                &dual_tree,
+                "-p",
+                "HEAD",
+                "-m",
+                "dual case dirs",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["update-ref", "refs/heads/dual_case", &dual_commit])
+        .status()
+        .unwrap()
+        .success());
+
+    let fs_is_case_insensitive = std::fs::symlink_metadata(dir.join("CARGO.TOML")).is_ok();
+    let dual_res = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_dual".to_string(),
+            raw_text: "@new_file src/assets/settings.txt {\ncfg = 1\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "dual_case".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: false,
+            strict_clean_worktree: false,
+            commit_message: Some("dual case check".to_string()),
+        },
+    );
+    if fs_is_case_insensitive {
+        assert!(
+            dual_res.is_err(),
+            "case-insensitive FS must reject @new_file into ambiguous Assets/assets Git directory"
+        );
+    } else {
+        assert!(
+            dual_res.is_ok(),
+            "case-sensitive FS separates Assets/ and assets/ cleanly"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
