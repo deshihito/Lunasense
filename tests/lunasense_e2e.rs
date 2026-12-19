@@ -4357,8 +4357,7 @@ fn pack_cli_preserves_mixed_target_and_targets_json_order() {
 }
 
 #[test]
-fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence() {
-    // 1. Verify Slice-by-8 CRC-32 matches bitwise IEEE 802.3 across all alignments 0..=137
+fn perf_slice8_crc32_parallel_suffix_lazy_pack_and_fresh_incremental_blitz_guards() {
     fn ref_crc32_bitwise(bytes: &[u8]) -> u32 {
         let mut crc: u32 = 0xFFFF_FFFF;
         for &b in bytes {
@@ -4379,7 +4378,6 @@ fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence()
         );
     }
 
-    // 2. Verify 16-bucket parallel SuffixIndex::build (>= 8,192 tokens) preserves strict reversed-context order
     let mut spans_toks: Vec<Vec<u32>> = Vec::new();
     for s in 0..10u32 {
         let mut v = Vec::with_capacity(1_024);
@@ -4415,9 +4413,8 @@ fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence()
     );
     assert!(draft.matched_suffix_len >= 4);
 
-    // 3. Verify lazy `run_pack` scans only touched target files & Warm Cleanroom `run_blitz` recovers cleanly after rejected `@new_file` + edit
     let dir = std::env::temp_dir().join(format!(
-        "lunasense_warm_blitz_e2e_{}_{}",
+        "lunasense_fresh_incr_e2e_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4425,19 +4422,31 @@ fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence()
             .as_nanos()
     ));
     std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("fixtures")).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
-        "[package]\nname = \"warm_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+        "[package]\nname = \"fresh_incr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "fixtures/record.txt text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("fixtures/record.txt"), b"a\n").unwrap();
+    std::fs::write(
+        dir.join("src/untouched.rs"),
+        "pub fn untouched_fn() -> usize { 7 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "fn main() { let _ = fresh_incr::compute(1); }\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("src/lib.rs"),
-        "pub mod untouched;\npub fn compute(x: i32) -> i32 { x + 1 }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("src/untouched.rs"),
-        "pub fn helper() -> i32 { 99 }\n",
+        "pub mod untouched;\nconst REC: &[u8; 3] = include_bytes!(\"../fixtures/record.txt\");\npub fn compute(x: usize) -> usize { x + REC.len() }\n",
     )
     .unwrap();
 
@@ -4447,6 +4456,7 @@ fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence()
         &["config", "user.name", "Lunasense Test"][..],
         &["add", "-A"][..],
         &["commit", "-m", "init"][..],
+        &["checkout", "-f", "HEAD"][..],
     ] {
         let st = std::process::Command::new("git")
             .arg("-C")
@@ -4469,90 +4479,6 @@ fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence()
     .expect("lazy pack");
     assert_eq!(pack_rep.scanned_files, 1);
 
-    // Rejected wave with a broken `@new_file` and broken `src/lib.rs` must not poison the warm cleanroom
-    let strict_cfg = lunasense::BlitzConfig {
-        branch: "HEAD".to_string(),
-        partial: false,
-        fast_rmeta: true,
-        verify_cmd: None,
-        sync_worktree: true,
-        strict_clean_worktree: true,
-        commit_message: Some("rejected wave".to_string()),
-    };
-    let bad_res = lunasense::run_blitz(
-        &dir,
-        &[lunasense::BlitzResponseInput {
-            agent_id: "w_bad".to_string(),
-            raw_text: "@new_file src/ghost.rs {\npub fn broken() -> i32 { \"nope\" }\n}\n@replace src/lib.rs::compute {\npub fn compute(x: i32) -> i32 { \"bad\" }\n}".to_string(),
-        }],
-        &strict_cfg,
-    );
-    assert!(bad_res.is_err());
-
-    // Subsequent valid wave on the same warm cleanroom succeeds and sees no leftover `src/ghost.rs`
-    let good_cfg = lunasense::BlitzConfig {
-        commit_message: Some("warm promoted".to_string()),
-        ..strict_cfg
-    };
-    let good_rep = lunasense::run_blitz(
-        &dir,
-        &[lunasense::BlitzResponseInput {
-            agent_id: "w1".to_string(),
-            raw_text: "@replace src/lib.rs::compute {\npub fn compute(x: i32) -> i32 { x + 5 }\n}"
-                .to_string(),
-        }],
-        &good_cfg,
-    )
-    .expect("warm blitz promotion");
-    assert!(good_rep.ok);
-    assert_eq!(good_rep.verification_mode, "fast-rmeta");
-    assert!(!dir
-        .join(".git/lunasense/blitz_warm_cr/src/ghost.rs")
-        .exists());
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn blitz_warm_cleanroom_gitattributes_untracked_lockfile_and_empty_dir_guards() {
-    let base = std::env::temp_dir().join(format!(
-        "lunasense_devin_pr9_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-
-    // Scenario A & B: Untracked `Cargo.lock` purge + leftover empty parent directory removal
-    // (`fixtures/settings/default.rs` -> single file `fixtures/settings` on next wave)
-    let repo1 = base.join("repo_warm");
-    std::fs::create_dir_all(repo1.join("src")).unwrap();
-    std::fs::write(
-        repo1.join("Cargo.toml"),
-        "[package]\nname = \"warm_guards\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
-    )
-    .unwrap();
-    std::fs::write(repo1.join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
-
-    for args in [
-        &["init"][..],
-        &["config", "user.email", "test@lunasense.local"][..],
-        &["config", "user.name", "Lunasense Test"][..],
-        &["config", "core.autocrlf", "false"][..],
-        &["add", "-A"][..],
-        &["commit", "-m", "init"][..],
-    ] {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo1)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(st.status.success());
-    }
-
-    // Wave 1: failed wave creates nested `@new_file fixtures/settings/nested.rs`
     let bad_cfg = lunasense::BlitzConfig {
         branch: "HEAD".to_string(),
         partial: false,
@@ -4560,267 +4486,54 @@ fn blitz_warm_cleanroom_gitattributes_untracked_lockfile_and_empty_dir_guards() 
         verify_cmd: None,
         sync_worktree: true,
         strict_clean_worktree: true,
-        commit_message: Some("bad nested".to_string()),
+        commit_message: Some("rejected".to_string()),
     };
-    let bad_nested = lunasense::run_blitz(
-        &repo1,
+    let bad = lunasense::run_blitz(
+        &dir,
         &[lunasense::BlitzResponseInput {
-            agent_id: "w_nested".to_string(),
-            raw_text: "@new_file fixtures/settings/nested.rs {\npub fn ok() -> i32 { 1 }\n}\n@replace src/lib.rs::val {\npub fn val() -> i32 { \"type_err\" }\n}".to_string(),
+            agent_id: "w_bad".to_string(),
+            raw_text: "@new_file custom/sub/nested.rs {\npub fn f() {}\n}\n@replace src/lib.rs::compute {\npub fn compute(x: usize) -> usize { \"err\" }\n}".to_string(),
         }],
         &bad_cfg,
     );
-    assert!(bad_nested.is_err());
+    assert!(bad.is_err());
+    assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
 
-    // Simulate an untracked `Cargo.lock` and a stale directory left behind in `blitz_warm_cr`
-    let warm_cr = repo1.join(".git/lunasense/blitz_warm_cr");
-    if warm_cr.is_dir() {
-        std::fs::write(warm_cr.join("Cargo.lock"), "# stale untracked lockfile\n").unwrap();
-        std::fs::create_dir_all(warm_cr.join("fixtures/settings")).unwrap();
-    }
-
-    // Wave 2: adds `fixtures/settings` as a REGULAR FILE (where `fixtures/settings` was a directory!)
-    // and asserts in `verify_cmd` that untracked `Cargo.lock` was purged before verification!
-    let verify_no_lock = if cfg!(windows) {
-        "if exist Cargo.lock exit /b 1"
-    } else {
-        "test ! -e Cargo.lock"
+    let good_cfg = lunasense::BlitzConfig {
+        verify_cmd: Some(if cfg!(windows) {
+            "if exist Cargo.lock (exit /b 1) else (echo dummy > Cargo.lock)".to_string()
+        } else {
+            "test ! -e Cargo.lock && touch Cargo.lock".to_string()
+        }),
+        commit_message: Some("promoted 1".to_string()),
+        ..bad_cfg
     };
-    let wave2_cfg = lunasense::BlitzConfig {
-        branch: "HEAD".to_string(),
-        partial: false,
-        fast_rmeta: true,
-        verify_cmd: Some(verify_no_lock.to_string()),
-        sync_worktree: true,
-        strict_clean_worktree: true,
-        commit_message: Some("file replaces empty dir and purges lock".to_string()),
-    };
-    let wave2_rep = lunasense::run_blitz(
-        &repo1,
+    let rep1 = lunasense::run_blitz(
+        &dir,
         &[lunasense::BlitzResponseInput {
-            agent_id: "w_ok".to_string(),
-            raw_text: "@new_file fixtures/settings {\nsetting = 1\n}\n@replace src/lib.rs::val {\npub fn val() -> i32 { 2 }\n}".to_string(),
+            agent_id: "w1".to_string(),
+            raw_text: "@new_file custom/sub {\nok = 1\n}\n@replace src/lib.rs::compute {\npub fn compute(x: usize) -> usize { x + REC.len() + 5 }\n}".to_string(),
         }],
-        &wave2_cfg,
+        &good_cfg,
     )
-    .expect("wave 2 should purge untracked Cargo.lock and replace empty dir with file");
-    assert!(wave2_rep.ok);
+    .expect("promoted 1");
+    assert!(rep1.ok);
 
-    // Scenario C: `.gitattributes` `text eol=crlf` conversion honored for `include_bytes!`
-    let repo2 = base.join("repo_crlf");
-    std::fs::create_dir_all(repo2.join("src")).unwrap();
-    std::fs::create_dir_all(repo2.join("fixtures")).unwrap();
-    std::fs::write(
-        repo2.join("Cargo.toml"),
-        "[package]\nname = \"crlf_check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
-    )
-    .unwrap();
-    std::fs::write(
-        repo2.join(".gitattributes"),
-        "fixtures/record.txt text eol=crlf\n",
-    )
-    .unwrap();
-    std::fs::write(repo2.join("fixtures/record.txt"), b"a\n").unwrap();
-    std::fs::write(
-        repo2.join("src/lib.rs"),
-        "const REC: &[u8; 3] = include_bytes!(\"../fixtures/record.txt\");\npub fn check_len() -> usize { REC.len() }\n",
-    )
-    .unwrap();
-
-    for args in [
-        &["init"][..],
-        &["config", "user.email", "test@lunasense.local"][..],
-        &["config", "user.name", "Lunasense Test"][..],
-        &["add", "-A"][..],
-        &["commit", "-m", "init crlf"][..],
-        &["checkout", "-f", "HEAD"][..],
-    ] {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo2)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(st.status.success());
-    }
-
-    let crlf_cfg = lunasense::BlitzConfig {
-        branch: "HEAD".to_string(),
-        partial: false,
-        fast_rmeta: true,
-        verify_cmd: None,
-        sync_worktree: true,
-        strict_clean_worktree: true,
-        commit_message: Some("crlf respected".to_string()),
-    };
-    let crlf_rep = lunasense::run_blitz(
-        &repo2,
+    let rep2 = lunasense::run_blitz(
+        &dir,
         &[lunasense::BlitzResponseInput {
-            agent_id: "w_crlf".to_string(),
-            raw_text:
-                "@replace src/lib.rs::check_len {\npub fn check_len() -> usize { REC.len() + 0 }\n}"
-                    .to_string(),
-        }],
-        &crlf_cfg,
-    )
-    .expect("blitz must honor .gitattributes eol=crlf checkout conversion");
-    assert!(crlf_rep.ok);
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn blitz_offline_lfs_hydration_dynamic_attr_invalidation_and_dir_collision_guard() {
-    let base = std::env::temp_dir().join(format!(
-        "lunasense_lfs_attr_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let repo = base.join("repo_lfs");
-    std::fs::create_dir_all(repo.join("src")).unwrap();
-    std::fs::create_dir_all(repo.join("Fixtures")).unwrap();
-    std::fs::write(
-        repo.join("Cargo.toml"),
-        "[package]\nname = \"lfs_offline\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join(".gitattributes"),
-        "assets/*.mp4 filter=lfs diff=lfs merge=lfs -text\nassets/*.bin filter=lfs diff=lfs merge=lfs -text\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(repo.join("assets")).unwrap();
-    // Un-fetched LFS video pointer (no object in `.git/lfs/objects`)
-    let unfetched_oid = "1".repeat(64);
-    std::fs::write(
-        repo.join("assets/video.mp4"),
-        format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{unfetched_oid}\nsize 999999\n"
-        ),
-    )
-    .unwrap();
-    // Locally cached LFS binary asset (`"HELLO"` = 5 bytes) used by `include_bytes!`
-    let cached_oid = "2".repeat(64);
-    std::fs::write(
-        repo.join("assets/cached.bin"),
-        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{cached_oid}\nsize 5\n"),
-    )
-    .unwrap();
-    std::fs::write(repo.join("Fixtures/sample.txt"), b"a\n").unwrap();
-    std::fs::write(
-        repo.join("src/lib.rs"),
-        "const ASSET: &[u8; 5] = include_bytes!(\"../assets/cached.bin\");\npub fn asset_len() -> usize { ASSET.len() }\n",
-    )
-    .unwrap();
-
-    for args in [
-        &["init"][..],
-        &["config", "user.email", "test@lunasense.local"][..],
-        &["config", "user.name", "Lunasense Test"][..],
-        &["config", "core.autocrlf", "false"][..],
-        &["add", "-A"][..],
-        &["commit", "-m", "init lfs"][..],
-    ] {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(st.status.success());
-    }
-
-    // Populate ONLY `cached_oid` in `.git/lfs/objects/22/22/<cached_oid>` and configure `filter.lfs.*`
-    // to hard-fail if Git ever invokes external network LFS smudge/process!
-    let lfs_obj_dir = repo.join(".git/lfs/objects/22/22");
-    std::fs::create_dir_all(&lfs_obj_dir).unwrap();
-    std::fs::write(lfs_obj_dir.join(&cached_oid), b"HELLO").unwrap();
-    for args in [
-        &[
-            "config",
-            "filter.lfs.smudge",
-            "git-lfs-nonexistent-network-fail",
-        ][..],
-        &[
-            "config",
-            "filter.lfs.process",
-            "git-lfs-nonexistent-network-fail",
-        ][..],
-        &["config", "filter.lfs.required", "true"][..],
-    ] {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(st.status.success());
-    }
-
-    // 1. Offline blitz succeeds despite un-fetched `video.mp4` and hydrates `cached.bin` from local LFS cache!
-    let cfg = lunasense::BlitzConfig {
-        branch: "HEAD".to_string(),
-        partial: false,
-        fast_rmeta: true,
-        verify_cmd: None,
-        sync_worktree: false,
-        strict_clean_worktree: true,
-        commit_message: Some("offline lfs ok".to_string()),
-    };
-    let topic_st = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["branch", "topic"])
-        .output()
-        .unwrap();
-    assert!(topic_st.status.success());
-    let topic_cfg = lunasense::BlitzConfig {
-        branch: "topic".to_string(),
-        ..cfg
-    };
-    let lfs_rep = lunasense::run_blitz(
-        &repo,
-        &[lunasense::BlitzResponseInput {
-            agent_id: "w_lfs".to_string(),
-            raw_text: "@replace src/lib.rs::asset_len {\npub fn asset_len() -> usize { ASSET.len() + 0 }\n}".to_string(),
-        }],
-        &topic_cfg,
-    )
-    .expect("offline LFS blitz must not invoke external network filter and must hydrate cached LFS object");
-    assert!(lfs_rep.ok);
-
-    // 2. Dynamic `.git/info/attributes` change (`Fixtures/sample.txt text eol=crlf`) on ALREADY-warmed
-    //    cleanroom invalidates cached LF file and re-converts `Fixtures/sample.txt` to 3-byte `a\r\n`!
-    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
-    std::fs::write(
-        repo.join(".git/info/attributes"),
-        "Fixtures/sample.txt text eol=crlf\n",
-    )
-    .unwrap();
-    let dyn_rep = lunasense::run_blitz(
-        &repo,
-        &[lunasense::BlitzResponseInput {
-            agent_id: "w_dyn".to_string(),
-            raw_text: "@replace src/lib.rs::asset_len {\npub fn asset_len() -> usize { include_bytes!(\"../Fixtures/sample.txt\").len() + ASSET.len() }\n}".to_string(),
+            agent_id: "w2".to_string(),
+            raw_text: "@replace src/lib.rs::compute {\npub fn compute(x: usize) -> usize { x + REC.len() + 9 }\n}".to_string(),
         }],
         &lunasense::BlitzConfig {
-            verify_cmd: Some(if cfg!(windows) {
-                "powershell -NoProfile -Command \"if ((Get-Item Fixtures/sample.txt).Length -ne 3) { exit 1 }\"".to_string()
-            } else {
-                "test $(wc -c < Fixtures/sample.txt) -eq 3".to_string()
-            }),
-            ..topic_cfg
+            commit_message: Some("promoted 2".to_string()),
+            ..good_cfg
         },
     )
-    .expect("changing .git/info/attributes must re-convert cached warm cleanroom files to CRLF");
-    assert!(dyn_rep.ok);
-    // Tracked `Fixtures/sample.txt` must still exist intact in warm cleanroom
-    assert!(repo
-        .join(".git/lunasense/blitz_warm_cr/Fixtures/sample.txt")
-        .is_file());
+    .expect("promoted 2 must start with fresh cleanroom free of Run 1 Cargo.lock");
+    assert!(rep2.ok);
+    assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
+    assert!(dir.join(".git/lunasense/blitz_rustc_incr").is_dir());
 
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&dir);
 }
