@@ -5,7 +5,7 @@
 //! gates) directly into `Lunasense`'s Stigmergic Epistemic Swarm Engine.
 
 use crate::blast::{
-    analyze_counterfactual_what_if, extract_minimal_unsat_core,
+    analyze_counterfactual_what_if, check_neighborhood_satisfiability, extract_minimal_unsat_core,
     extract_scoped_workspace_constraints, BlastRadiusReport, CounterfactualWorkspace,
     HypotheticalChange, WhatIfConfig,
 };
@@ -1197,6 +1197,11 @@ impl AgentGitSpace {
         {
             return Err(format!(
                 "could not parse algebraic, const, or range constraint from `{clean}`"
+            ));
+        }
+        if check_neighborhood_satisfiability(&check_scoped.atoms, &check_scoped.diffs).is_unsat() {
+            return Err(format!(
+                "constraint statement `{clean}` is self-contradictory (e.g. inverted range `lo > hi` or unsatisfiable bounds)"
             ));
         }
         let count = {
@@ -4966,6 +4971,269 @@ mod tests {
                 .unwrap()
                 .passed,
             "integrate must fail closed when a staged `@invariant:` contains an out-of-range `-1e40` bound"
+        );
+        let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn test_const_vs_file_spec_diff_large_f64_const_inverted_range_rustdoc_fence_and_config_strings(
+    ) {
+        use crate::blast::{HypotheticalChange, WhatIfConfig};
+
+        // 1. Mixed unique `const` (`src/a.rs::A = 10`) + unique file-qualified constraint (`src/b.rs::B == 0`)
+        //    with an extra annotation on a third file (`src/extra.rs::A == 0`) under global `A - B <= 0` (#4986690336):
+        //    MUST be UNSAT in both `what-if` and `integrate`!
+        let dir1 = make_temp_dir("const_vs_file_spec_diff");
+        fs::create_dir_all(dir1.join("src")).unwrap();
+        fs::write(dir1.join("src/a.rs"), "pub const A: i32 = 10;\n").unwrap();
+        fs::write(dir1.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(dir1.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        fs::write(
+            dir1.join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub mod extra;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        run_git(&dir1, &["add", "."], None).unwrap();
+        run_git(&dir1, &["commit", "-m", "seed const vs file spec"], None).unwrap();
+        let space1 = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        space1
+            .register_spec_constraint("global", "A - B <= 0")
+            .unwrap();
+        space1
+            .register_spec_constraint("global", "src/extra.rs::A == 0")
+            .unwrap();
+
+        let wi_mixed_cf = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/b.rs::B == 0".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_mixed_cf.violated_mucs.is_empty(),
+            "what-if must catch `src/a.rs::A (10) - src/b.rs::B (0) <= 0` even with `src/extra.rs::A == 0`"
+        );
+        space1
+            .register_spec_constraint("global", "src/b.rs::B == 0")
+            .unwrap();
+        let f1 = space1
+            .claim_and_focus(
+                "w-cf",
+                "lib",
+                "touch lib",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space1
+            .submit_worker_changes(
+                "w-cf",
+                f1.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub mod a;\npub mod b;\npub mod extra;\npub fn ok() {}\n".to_string(),
+                }],
+                "touch lib",
+            )
+            .unwrap();
+        assert!(
+            !space1
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "integrate must reject `src/a.rs::A (10) - src/b.rs::B (0) <= 0`"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. Large valid `f64` Rust constant (`pub const CAP: f64 = 1e40;`) exceeding `f32` range (#4986690458):
+        //    - Unconstrained `const UNCONSTRAINED_BIG: f64 = 1e300;` must NOT block integration.
+        //    - Constrained `CAP <= 100` + `pub const CAP: f64 = 1e40;` MUST be rejected by `integrate` and `what-if`!
+        let dir2 = make_temp_dir("large_f64_const_overflow");
+        fs::create_dir_all(dir2.join("src")).unwrap();
+        fs::write(
+            dir2.join("src/config.rs"),
+            "pub const CAP: f64 = 10.0;\npub const UNCONSTRAINED_BIG: f64 = 1e300;\n",
+        )
+        .unwrap();
+        fs::write(dir2.join("src/lib.rs"), "pub mod config;\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        run_git(&dir2, &["add", "."], None).unwrap();
+        run_git(&dir2, &["commit", "-m", "seed f64 consts"], None).unwrap();
+        let space2 = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        space2
+            .register_spec_constraint("global", "CAP <= 100")
+            .unwrap();
+
+        let wi_sig_big = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSymbolSignature {
+                    symbol: "CAP".to_string(),
+                    new_signature: "pub const CAP: f64 = 1e40;".to_string(),
+                    added_constraints: vec![],
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_sig_big.violated_mucs.is_empty(),
+            "MutateSymbolSignature must reject `pub const CAP: f64 = 1e40;` when `CAP` is constrained"
+        );
+        let wi_sig_unconstrained = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSymbolSignature {
+                    symbol: "UNCONSTRAINED_BIG".to_string(),
+                    new_signature: "pub const UNCONSTRAINED_BIG: f64 = 1e250;".to_string(),
+                    added_constraints: vec![],
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_sig_unconstrained.violated_mucs.is_empty(),
+            "MutateSymbolSignature on unconstrained large f64 const must stay SAT"
+        );
+
+        let f2 = space2
+            .claim_and_focus(
+                "w-f64",
+                "config",
+                "overflow CAP to 1e40",
+                vec!["src/config.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space2
+            .submit_worker_changes(
+                "w-f64",
+                f2.fencing_token,
+                &[FileArtifact {
+                    path: "src/config.rs".to_string(),
+                    content:
+                        "pub const CAP: f64 = 1e40;\npub const UNCONSTRAINED_BIG: f64 = 1e300;\n"
+                            .to_string(),
+                }],
+                "stage CAP = 1e40",
+            )
+            .unwrap();
+        let rep2 = space2
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep2.passed,
+            "integrate must reject constrained `pub const CAP: f64 = 1e40;` instead of dropping it"
+        );
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 3. Inverted range `CAP in 10..=1` rejected at `register_spec_constraint` without poisoning state (#4986690572),
+        //    plus Rustdoc fenced code blocks (#4986690710) and TOML/JSON/YAML config string literals (#4986690833)
+        //    must NEVER false-trigger as live constraints!
+        let dir3 = make_temp_dir("inverted_range_rustdoc_and_toml_json");
+        fs::create_dir_all(dir3.join("src")).unwrap();
+        fs::write(
+            dir3.join("config.toml"),
+            "annotation_prefix = \"@invariant:\"\nalt_prefix = '@constraint:'\n# 上限コメント: @invariant: MAX_BATCH <= 100\nmax_batch = 64\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("settings.json"),
+            "{\"marker\": \"@invariant:\", \"other\": \"@constraint: CAP <= 0\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("app.yaml"),
+            "prefix: \"@invariant:\"\nsingle: '@constraint: CAP <= 0'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("src/lib.rs"),
+            "/// Example usage:\n/// ```rust\n/// // @invariant: CAP <= 0\n/// pub const CAP: u32 = 0;\n/// ```\npub const CAP: u32 = 5;\npub const MAX_BATCH: u32 = 64;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        run_git(&dir3, &["add", "."], None).unwrap();
+        run_git(
+            &dir3,
+            &["commit", "-m", "seed rustdoc + config strings"],
+            None,
+        )
+        .unwrap();
+        let space3 = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+
+        // Attempting to register an inverted range `CAP in 10..=1` MUST return `Err(...)` and NOT poison `spec_constraints`!
+        assert!(
+            space3
+                .register_spec_constraint("global", "CAP in 10..=1")
+                .is_err(),
+            "register_spec_constraint must reject inverted range `CAP in 10..=1`"
+        );
+
+        // Clean edit must integrate smoothly despite Rustdoc fenced `// @invariant: CAP <= 0`
+        // and TOML/JSON/YAML `"@invariant:"` string values!
+        let f3 = space3
+            .claim_and_focus(
+                "w-doc",
+                "lib",
+                "add helper fn",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space3
+            .submit_worker_changes(
+                "w-doc",
+                f3.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "/// Example usage:\n/// ```rust\n/// // @invariant: CAP <= 0\n/// ```\n/** Block doc:\n * ~~~rust\n * // @constraint: CAP >= 999\n * ~~~\n */\npub const CAP: u32 = 5;\npub const MAX_BATCH: u32 = 64;\npub fn active() -> bool { true }\n"
+                        .to_string(),
+                }],
+                "add docs and fn",
+            )
+            .unwrap();
+        let rep3 = space3
+            .integrate_wave_full(None, true, false, false)
+            .unwrap();
+        assert!(
+            rep3.passed,
+            "Rustdoc fenced examples and TOML/JSON/YAML quoted strings must not block integration: {}",
+            rep3.diagnostic
+        );
+
+        // Meanwhile, violating the REAL `# 上限コメント: @invariant: MAX_BATCH <= 100` comment in `config.toml` MUST still fail!
+        let f3_bad = space3
+            .claim_and_focus(
+                "w-toml-violate",
+                "lib",
+                "exceed MAX_BATCH",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space3
+            .submit_worker_changes(
+                "w-toml-violate",
+                f3_bad.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub const CAP: u32 = 5;\npub const MAX_BATCH: u32 = 250;\n"
+                        .to_string(),
+                }],
+                "exceed MAX_BATCH",
+            )
+            .unwrap();
+        assert!(
+            !space3
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "actual `# @invariant: MAX_BATCH <= 100` comment in `config.toml` must still reject `MAX_BATCH = 250`"
         );
         let _ = fs::remove_dir_all(&dir3);
     }

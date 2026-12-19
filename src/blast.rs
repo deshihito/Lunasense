@@ -685,18 +685,22 @@ pub fn extract_constraints_from_source(
             if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
                 let ident = lhs.split(':').next().unwrap_or("").trim();
                 if !ident.is_empty() {
-                    if let Some(v) = parse_finite_f32(rhs) {
-                        atoms.push(TypedConstraintAtom::with_epochs(
-                            next_atom_id,
-                            fnv1a_32(ident),
-                            0,
-                            ConstraintOp::Eq,
-                            v,
-                            v,
-                            valid_from_epoch,
-                            valid_to_epoch,
-                        ));
-                        next_atom_id += 1;
+                    match classify_rust_const_numeric_rhs(rhs) {
+                        Some(PreScannedConstValue::Finite(v)) => {
+                            atoms.push(TypedConstraintAtom::with_epochs(
+                                next_atom_id,
+                                fnv1a_32(ident),
+                                0,
+                                ConstraintOp::Eq,
+                                v,
+                                v,
+                                valid_from_epoch,
+                                valid_to_epoch,
+                            ));
+                            next_atom_id += 1;
+                        }
+                        Some(PreScannedConstValue::OverflowNumeric(_)) => {}
+                        None => {}
                     }
                 }
             }
@@ -904,6 +908,138 @@ fn parse_finite_f32(raw: &str) -> Option<f32> {
         .filter(|v| v.is_finite() && (-*v).is_finite())
 }
 
+fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue> {
+    let trimmed = raw_rhs.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(
+        trimmed,
+        "f64::INFINITY"
+            | "f32::INFINITY"
+            | "std::f64::INFINITY"
+            | "std::f32::INFINITY"
+            | "core::f64::INFINITY"
+            | "core::f32::INFINITY"
+            | "f64::NEG_INFINITY"
+            | "f32::NEG_INFINITY"
+            | "std::f64::NEG_INFINITY"
+            | "std::f32::NEG_INFINITY"
+            | "core::f64::NEG_INFINITY"
+            | "core::f32::NEG_INFINITY"
+            | "f64::NAN"
+            | "f32::NAN"
+            | "f64::MAX"
+            | "f64::MIN"
+            | "u128::MAX"
+            | "i128::MIN"
+    ) {
+        return Some(PreScannedConstValue::OverflowNumeric(trimmed.to_string()));
+    }
+
+    let (sign, after_sign) = if let Some(r) = trimmed.strip_prefix('-') {
+        (-1.0_f64, r.trim_start())
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (1.0_f64, r.trim_start())
+    } else {
+        (1.0_f64, trimmed)
+    };
+
+    let first = after_sign.as_bytes().first().copied()?;
+    if !first.is_ascii_digit() && first != b'.' {
+        return None;
+    }
+
+    let suffixes = [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "f64", "f32",
+    ];
+    let is_hex = after_sign.starts_with("0x") || after_sign.starts_with("0X");
+    let mut body = after_sign;
+    for suf in suffixes {
+        if let Some(stripped) = body.strip_suffix(suf) {
+            // In hex literals `0x1f32`.. wait: `f32`/`f64` end in digits so `0x` hex cannot have float suffix;
+            // only strip `f32`/`f64` when not hex!
+            if is_hex && (suf == "f32" || suf == "f64") {
+                continue;
+            }
+            if !stripped.is_empty() {
+                body = stripped;
+                break;
+            }
+        }
+    }
+    let clean = body.replace('_', "");
+    if clean.is_empty() {
+        return None;
+    }
+
+    if let Some(hex_digits) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        if !hex_digits.is_empty() && hex_digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(u) = u128::from_str_radix(hex_digits, 16) {
+                let v64 = sign * (u as f64);
+                let vf32 = v64 as f32;
+                return if vf32.is_finite() && (-vf32).is_finite() {
+                    Some(PreScannedConstValue::Finite(vf32))
+                } else {
+                    Some(PreScannedConstValue::OverflowNumeric(trimmed.to_string()))
+                };
+            }
+            return Some(PreScannedConstValue::OverflowNumeric(trimmed.to_string()));
+        }
+        return None;
+    }
+    if let Some(oct_digits) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        if let Ok(u) = u128::from_str_radix(oct_digits, 8) {
+            let v64 = sign * (u as f64);
+            let vf32 = v64 as f32;
+            return if vf32.is_finite() && (-vf32).is_finite() {
+                Some(PreScannedConstValue::Finite(vf32))
+            } else {
+                Some(PreScannedConstValue::OverflowNumeric(trimmed.to_string()))
+            };
+        }
+        return None;
+    }
+    if let Some(bin_digits) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        if let Ok(u) = u128::from_str_radix(bin_digits, 2) {
+            let v64 = sign * (u as f64);
+            let vf32 = v64 as f32;
+            return if vf32.is_finite() && (-vf32).is_finite() {
+                Some(PreScannedConstValue::Finite(vf32))
+            } else {
+                Some(PreScannedConstValue::OverflowNumeric(trimmed.to_string()))
+            };
+        }
+        return None;
+    }
+
+    // Standard decimal / scientific numeric literal
+    let signed_clean = if sign < 0.0 {
+        format!("-{clean}")
+    } else {
+        clean
+    };
+    if let Ok(vf32) = signed_clean.parse::<f32>() {
+        if vf32.is_finite() && (-vf32).is_finite() {
+            return Some(PreScannedConstValue::Finite(vf32));
+        }
+    }
+    if signed_clean.parse::<f64>().is_ok() {
+        return Some(PreScannedConstValue::OverflowNumeric(trimmed.to_string()));
+    }
+    None
+}
+
 #[derive(Clone, Debug)]
 struct PendingSpecExpr {
     module_id: String,
@@ -914,11 +1050,17 @@ struct PendingSpecExpr {
 }
 
 #[derive(Clone, Debug)]
+enum PreScannedConstValue {
+    Finite(f32),
+    OverflowNumeric(String),
+}
+
+#[derive(Clone, Debug)]
 struct PreScannedConst {
     raw_path: String,
     norm_path: String,
     ident: String,
-    value: f32,
+    value: PreScannedConstValue,
     scoped_var_id: u32,
 }
 
@@ -1683,20 +1825,44 @@ fn emit_parsed_spec_expr(
                         };
                     let u_consts = collect_const_candidates(u_sel, &u_sel_key, u_leaf);
                     let v_consts = collect_const_candidates(v_sel, &v_sel_key, v_leaf);
-                    if u_consts.len() == 1 && v_consts.len() == 1 {
-                        let (up, uvid) = &u_consts[0];
-                        let (vp, vvid) = &v_consts[0];
+                    let u_unique = if u_consts.len() == 1 {
+                        Some(u_consts[0].clone())
+                    } else if u_consts.is_empty()
+                        && same_target_files.is_empty()
+                        && u_files.len() == 1
+                    {
+                        Some((
+                            u_files[0].clone(),
+                            fnv1a_32(&format!("{}::{u_leaf}", u_files[0])),
+                        ))
+                    } else {
+                        None
+                    };
+                    let v_unique = if v_consts.len() == 1 {
+                        Some(v_consts[0].clone())
+                    } else if v_consts.is_empty()
+                        && same_target_files.is_empty()
+                        && v_files.len() == 1
+                    {
+                        Some((
+                            v_files[0].clone(),
+                            fnv1a_32(&format!("{}::{v_leaf}", v_files[0])),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let (Some((up, uvid)), Some((vp, vvid))) = (u_unique, v_unique) {
                         if up != vp
-                            && !same_target_files.contains(up)
-                            && !same_target_files.contains(vp)
-                            && emitted_file_pairs.insert((up.clone(), vp.clone()))
+                            && !same_target_files.contains(&up)
+                            && !same_target_files.contains(&vp)
+                            && emitted_file_pairs.insert((up, vp))
                         {
                             let p_aid = *next_atom_id;
                             *next_atom_id += 1;
                             diffs_out.push(DifferenceConstraint {
                                 atom_id: p_aid,
-                                var_u: *uvid,
-                                var_v: *vvid,
+                                var_u: uvid,
+                                var_v: vvid,
                                 max_diff,
                                 valid_from_epoch,
                                 valid_to_epoch,
@@ -1733,6 +1899,246 @@ fn strip_matched_backtick_spans(line: &str) -> String {
         idx += ch.len_utf8();
     }
     out
+}
+
+fn filter_out_markdown_fenced_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut active_fence: Option<(u8, usize)> = None;
+
+    for &line in lines {
+        let trimmed = line.trim_start();
+        let bytes = trimmed.as_bytes();
+        if let Some((f_ch, f_len)) = active_fence {
+            let mut run = 0usize;
+            while run < bytes.len() && bytes[run] == f_ch {
+                run += 1;
+            }
+            if run >= f_len && trimmed[run..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(&first) = bytes.first() {
+            if first == b'`' || first == b'~' {
+                let mut run = 0usize;
+                while run < bytes.len() && bytes[run] == first {
+                    run += 1;
+                }
+                if run >= 3 {
+                    let info = &trimmed[run..];
+                    // CommonMark: backtick fence opening info string cannot contain backticks
+                    if first == b'~' || !info.contains('`') {
+                        active_fence = Some((first, run));
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn strip_quoted_string_spans(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let mut k = i + 1;
+            let mut closed = None;
+            while k < n {
+                if q == b'"' && bytes[k] == b'\\' {
+                    k += 1;
+                    if k < n {
+                        let ch = line[k..].chars().next().unwrap_or(' ');
+                        k += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[k] == q {
+                    closed = Some(k + 1);
+                    break;
+                }
+                let ch = line[k..].chars().next().unwrap_or(' ');
+                k += ch.len_utf8();
+            }
+            if let Some(end_idx) = closed {
+                out.push(' ');
+                i = end_idx;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_toml_or_yaml_comments(
+    source: &str,
+    allow_triple_quotes: bool,
+    require_ws_before_hash: bool,
+) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut comments = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+
+        if allow_triple_quotes
+            && i + 2 < n
+            && (bytes[i..i + 3] == *b"\"\"\"" || bytes[i..i + 3] == *b"'''")
+        {
+            let delim = &source[i..i + 3];
+            let is_double = bytes[i] == b'"';
+            i += 3;
+            while i < n {
+                if is_double && bytes[i] == b'\\' {
+                    i += 1;
+                    if i < n {
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if source[i..].starts_with(delim) {
+                    i += 3;
+                    break;
+                }
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < n {
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        if b == b'\'' {
+            i += 1;
+            while i < n {
+                if require_ws_before_hash && i + 1 < n && bytes[i] == b'\'' && bytes[i + 1] == b'\''
+                {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        if b == b'#' {
+            let valid_hash = !require_ws_before_hash
+                || i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r');
+            if valid_hash {
+                let start = i + 1;
+                i += 1;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                comments.push(source[start..i].to_string());
+                continue;
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+
+    comments
+}
+
+fn extract_json_or_c_style_comments(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut comments = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < n {
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let start = i + 2;
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            comments.push(source[start..i].to_string());
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i + 2;
+            i += 2;
+            let mut end_pos = n;
+            while i < n {
+                if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    end_pos = i;
+                    i += 2;
+                    break;
+                }
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            for cline in source[start..end_pos].lines() {
+                comments.push(cline.to_string());
+            }
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    comments
 }
 
 fn extract_annotations_from_comment_text(comment_line: &str) -> Vec<(&'static str, String)> {
@@ -1773,6 +2179,7 @@ fn extract_annotations_from_comment_text(comment_line: &str) -> Vec<(&'static st
             .unwrap_or(cleaned.len());
         let raw_seg = cleaned[m_start + m_len..seg_end]
             .trim_end_matches("*/")
+            .trim_end_matches("-->")
             .trim();
         let expr = raw_seg.split(';').next().unwrap_or("").trim().to_string();
         out.push((kind, expr));
@@ -1785,27 +2192,78 @@ fn split_rust_code_and_comments(source: &str) -> (String, Vec<String>) {
     let n = bytes.len();
     let mut code_out = String::with_capacity(n);
     let mut comments: Vec<String> = Vec::new();
+    let mut doc_group: Vec<String> = Vec::new();
     let mut i = 0usize;
+
+    let flush_doc_group = |doc_group: &mut Vec<String>, comments: &mut Vec<String>| {
+        if !doc_group.is_empty() {
+            let refs: Vec<&str> = doc_group.iter().map(String::as_str).collect();
+            for kept in filter_out_markdown_fenced_lines(&refs) {
+                comments.push(kept.to_string());
+            }
+            doc_group.clear();
+        }
+    };
 
     let is_ident_continue = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
 
     while i < n {
         let b = bytes[i];
 
-        // Line comment `//...`
-        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            let start = i + 2;
-            i += 2;
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
+        // Allow horizontal whitespace and single newline between consecutive `///` / `//!` doc lines
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            code_out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            code_out.push('\n');
+            i += 1;
+            // Peek ahead across horizontal whitespace on the next line; if it isn't another line doc comment, flush `doc_group`
+            let mut peek = i;
+            while peek < n && matches!(bytes[peek], b' ' | b'\t' | b'\r') {
+                peek += 1;
             }
-            comments.push(source[start..i].to_string());
+            let next_is_line_doc = peek + 2 < n
+                && bytes[peek] == b'/'
+                && bytes[peek + 1] == b'/'
+                && (bytes[peek + 2] == b'!'
+                    || (bytes[peek + 2] == b'/' && (peek + 3 >= n || bytes[peek + 3] != b'/')));
+            if !next_is_line_doc {
+                flush_doc_group(&mut doc_group, &mut comments);
+            }
             continue;
         }
 
-        // Nested block comment `/* ... */`
+        // Line comment `//...` (distinguishing `///` and `//!` Rustdoc lines from normal `//` / `////` comments)
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let is_line_doc = i + 2 < n
+                && (bytes[i + 2] == b'!'
+                    || (bytes[i + 2] == b'/' && (i + 3 >= n || bytes[i + 3] != b'/')));
+            let start = if is_line_doc { i + 3 } else { i + 2 };
+            i = start;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if is_line_doc {
+                doc_group.push(source[start..i].to_string());
+            } else {
+                flush_doc_group(&mut doc_group, &mut comments);
+                comments.push(source[start..i].to_string());
+            }
+            continue;
+        }
+
+        // Nested block comment `/* ... */` (distinguishing `/** ... */` and `/*! ... */` Rustdoc blocks)
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-            let start = i + 2;
+            flush_doc_group(&mut doc_group, &mut comments);
+            let is_block_doc = i + 2 < n
+                && (bytes[i + 2] == b'!'
+                    || (bytes[i + 2] == b'*'
+                        && i + 3 < n
+                        && bytes[i + 3] != b'*'
+                        && bytes[i + 3] != b'/'));
+            let start = if is_block_doc { i + 3 } else { i + 2 };
             i += 2;
             let mut depth = 1usize;
             let mut block_end = n;
@@ -1829,12 +2287,33 @@ fn split_rust_code_and_comments(source: &str) -> (String, Vec<String>) {
                     i += ch.len_utf8();
                 }
             }
-            for cline in source[start..block_end].lines() {
-                comments.push(cline.to_string());
+            let body = if start <= block_end {
+                &source[start..block_end]
+            } else {
+                ""
+            };
+            if is_block_doc {
+                let stripped_doc_lines: Vec<String> = body
+                    .lines()
+                    .map(|l| {
+                        let t = l.trim_start();
+                        t.strip_prefix('*').unwrap_or(t).to_string()
+                    })
+                    .collect();
+                let refs: Vec<&str> = stripped_doc_lines.iter().map(String::as_str).collect();
+                for kept in filter_out_markdown_fenced_lines(&refs) {
+                    comments.push(kept.to_string());
+                }
+            } else {
+                for cline in body.lines() {
+                    comments.push(cline.to_string());
+                }
             }
             code_out.push(' ');
             continue;
         }
+
+        flush_doc_group(&mut doc_group, &mut comments);
 
         // Raw string literal `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`
         if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'r'))
@@ -1870,14 +2349,14 @@ fn split_rust_code_and_comments(source: &str) -> (String, Vec<String>) {
             }
         }
 
-        // Normal or byte string literal `"..."` / `b"..."`
+        // Normal, byte, or C-string literal `"..."` / `b"..."` / `c"..."`
         if b == b'"'
-            || (b == b'b'
+            || ((b == b'b' || b == b'c')
                 && i + 1 < n
                 && bytes[i + 1] == b'"'
                 && (i == 0 || !is_ident_continue(bytes[i - 1])))
         {
-            i += if b == b'b' { 2 } else { 1 };
+            i += if b == b'"' { 1 } else { 2 };
             while i < n {
                 if bytes[i] == b'\\' {
                     i += 1;
@@ -1949,7 +2428,29 @@ fn split_rust_code_and_comments(source: &str) -> (String, Vec<String>) {
         i += ch.len_utf8();
     }
 
+    flush_doc_group(&mut doc_group, &mut comments);
     (code_out, comments)
+}
+
+fn extract_non_rust_annotation_lines(norm_rel: &str, content: &str) -> Vec<String> {
+    if norm_rel.ends_with(".toml") {
+        return extract_toml_or_yaml_comments(content, true, false);
+    }
+    if norm_rel.ends_with(".yaml") || norm_rel.ends_with(".yml") {
+        return extract_toml_or_yaml_comments(content, false, true);
+    }
+    if norm_rel.ends_with(".json") {
+        return extract_json_or_c_style_comments(content);
+    }
+    if norm_rel.ends_with(".md") || norm_rel.ends_with(".txt") {
+        let raw_lines: Vec<&str> = content.lines().collect();
+        return filter_out_markdown_fenced_lines(&raw_lines)
+            .into_iter()
+            .map(strip_quoted_string_spans)
+            .collect();
+    }
+    // `.spec` or custom annotation files: strip quoted string literals so config-like `key = "@invariant:"` never mis-triggers
+    content.lines().map(strip_quoted_string_spans).collect()
 }
 
 fn prescan_workspace_constraint_parts(
@@ -1991,7 +2492,7 @@ fn prescan_workspace_constraint_parts(
                     if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
                         let ident = lhs.split(':').next().unwrap_or("").trim();
                         if !ident.is_empty() {
-                            if let Some(v) = parse_finite_f32(rhs) {
+                            if let Some(classified) = classify_rust_const_numeric_rhs(rhs) {
                                 let effective_norm = if is_synthetic_contracts {
                                     format!(
                                         "__crystallized_contracts__/{}__.rs",
@@ -2005,7 +2506,7 @@ fn prescan_workspace_constraint_parts(
                                     raw_path: rel_path.clone(),
                                     norm_path: effective_norm,
                                     ident: ident.to_string(),
-                                    value: v,
+                                    value: classified,
                                     scoped_var_id,
                                 });
                             }
@@ -2014,8 +2515,8 @@ fn prescan_workspace_constraint_parts(
                 }
             }
         } else {
-            for raw_line in content.lines() {
-                let trimmed = raw_line.trim();
+            for candidate_line in extract_non_rust_annotation_lines(&norm_rel, content) {
+                let trimmed = candidate_line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -2087,6 +2588,58 @@ fn append_pending_specs_from_statement(
     }
 }
 
+fn is_const_targeted_by_specs(
+    norm_path: &str,
+    ident: &str,
+    parsed_specs: &[(&PendingSpecExpr, Vec<ParsedSpecExpr>)],
+) -> bool {
+    let is_synth = norm_path.starts_with("__crystallized_contracts__/");
+    for (sp, items) in parsed_specs {
+        for item in items {
+            match item {
+                ParsedSpecExpr::Unary { var_name, .. } => {
+                    let (sel, leaf) = split_var_selector_and_leaf(var_name, &sp.module_id);
+                    if leaf_base_ident(leaf) == ident {
+                        let sel_key = canonical_module_key(sel);
+                        if sel_key.is_empty()
+                            || (!is_synth && path_matches_spec_prefix(norm_path, sel))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                ParsedSpecExpr::Diff { u_name, v_name, .. } => {
+                    let (u_sel, u_leaf) = split_var_selector_and_leaf(u_name, &sp.module_id);
+                    let (v_sel, v_leaf) = split_var_selector_and_leaf(v_name, &sp.module_id);
+                    let u_sel_key = canonical_module_key(u_sel);
+                    let v_sel_key = canonical_module_key(v_sel);
+                    let eff_u_sel = if u_sel_key.is_empty() && !v_sel_key.is_empty() {
+                        v_sel
+                    } else {
+                        u_sel
+                    };
+                    let eff_v_sel = if v_sel_key.is_empty() && !u_sel_key.is_empty() {
+                        u_sel
+                    } else {
+                        v_sel
+                    };
+                    for (eff_sel, leaf) in [(eff_u_sel, u_leaf), (eff_v_sel, v_leaf)] {
+                        if leaf_base_ident(leaf) == ident {
+                            let eff_key = canonical_module_key(eff_sel);
+                            if eff_key.is_empty()
+                                || (!is_synth && path_matches_spec_prefix(norm_path, eff_sel))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn compile_scoped_constraints_from_parts(
     const_records: &[PreScannedConst],
     base_rs_paths: &[String],
@@ -2101,33 +2654,6 @@ fn compile_scoped_constraints_from_parts(
     let mut known_rs_paths: Vec<String> = base_rs_paths.to_vec();
     let mut active_paths: Vec<String> = base_rs_paths.to_vec();
     let mut active_file_vars: HashSet<(String, String)> = HashSet::new();
-
-    for c in const_records {
-        let aid = next_atom_id;
-        next_atom_id += 1;
-        out.atoms.push(TypedConstraintAtom::with_epochs(
-            aid,
-            c.scoped_var_id,
-            0,
-            ConstraintOp::Eq,
-            c.value,
-            c.value,
-            valid_from_epoch,
-            valid_to_epoch,
-        ));
-        out.atom_sources.insert(aid, c.raw_path.clone());
-        out.atom_labels.insert(
-            aid,
-            format!("const `{}::{}` = {}", c.raw_path, c.ident, c.value),
-        );
-        record_active_file_var(
-            c.norm_path.clone(),
-            &c.ident,
-            &mut active_paths,
-            &mut active_file_vars,
-        );
-        const_defs.push((c.norm_path.clone(), c.ident.clone(), c.scoped_var_id));
-    }
 
     let mut parsed_specs: Vec<(&PendingSpecExpr, Vec<ParsedSpecExpr>)> =
         Vec::with_capacity(pending_specs.len());
@@ -2174,6 +2700,59 @@ fn compile_scoped_constraints_from_parts(
             }
         }
         parsed_specs.push((sp, items));
+    }
+
+    for c in const_records {
+        match &c.value {
+            PreScannedConstValue::Finite(v) => {
+                let aid = next_atom_id;
+                next_atom_id += 1;
+                out.atoms.push(TypedConstraintAtom::with_epochs(
+                    aid,
+                    c.scoped_var_id,
+                    0,
+                    ConstraintOp::Eq,
+                    *v,
+                    *v,
+                    valid_from_epoch,
+                    valid_to_epoch,
+                ));
+                out.atom_sources.insert(aid, c.raw_path.clone());
+                out.atom_labels
+                    .insert(aid, format!("const `{}::{}` = {}", c.raw_path, c.ident, v));
+                record_active_file_var(
+                    c.norm_path.clone(),
+                    &c.ident,
+                    &mut active_paths,
+                    &mut active_file_vars,
+                );
+                const_defs.push((c.norm_path.clone(), c.ident.clone(), c.scoped_var_id));
+            }
+            PreScannedConstValue::OverflowNumeric(raw_lit) => {
+                if is_const_targeted_by_specs(&c.norm_path, &c.ident, &parsed_specs) {
+                    let bad_aid = next_atom_id;
+                    next_atom_id += 1;
+                    out.atoms.push(TypedConstraintAtom {
+                        atom_id: bad_aid,
+                        subj_hash32: c.scoped_var_id,
+                        prop_id: u16::MAX,
+                        op: ConstraintOp::InRange,
+                        flags: 0,
+                        valid_from_epoch,
+                        valid_to_epoch,
+                        val_min: 1.0,
+                        val_max: -1.0,
+                    });
+                    let msg = format!(
+                        "const `{}::{}` = {} exceeds f32 solver representation range",
+                        c.raw_path, c.ident, raw_lit
+                    );
+                    out.unparsed_specs.push(msg.clone());
+                    out.atom_sources.insert(bad_aid, c.raw_path.clone());
+                    out.atom_labels.insert(bad_aid, msg);
+                }
+            }
+        }
     }
 
     let mut explicit_modules: Vec<String> = Vec::new();
@@ -3085,10 +3664,91 @@ pub fn analyze_counterfactual_what_if(
                 ));
                 hyp_id += 1;
             }
-            let (sig_a, sig_d, _) =
+            let (sig_a, sig_d, mut next_hyp_id) =
                 extract_constraints_from_source(&non_annotated_sig_lines, hyp_id, 0, i16::MAX);
             atoms.extend(sig_a);
             diffs.extend(sig_d);
+            for raw_line in non_annotated_sig_lines.lines() {
+                let trimmed = raw_line.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("pub const ")
+                    .or_else(|| trimmed.strip_prefix("const "))
+                {
+                    if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
+                        let ident = lhs.split(':').next().unwrap_or("").trim();
+                        if !ident.is_empty()
+                            && matches!(
+                                classify_rust_const_numeric_rhs(rhs),
+                                Some(PreScannedConstValue::OverflowNumeric(_))
+                            )
+                        {
+                            let mut combined_pending = workspace.base_pending_specs.clone();
+                            for stmt in &sig_scoped_stmts {
+                                append_pending_specs_from_statement(
+                                    &mut combined_pending,
+                                    "global",
+                                    "__what_if_hypothetical__",
+                                    stmt,
+                                    true,
+                                );
+                            }
+                            let parsed_all: Vec<(&PendingSpecExpr, Vec<ParsedSpecExpr>)> =
+                                combined_pending
+                                    .iter()
+                                    .map(|sp| (sp, parse_single_spec_expr(&sp.expr)))
+                                    .collect();
+                            let target_paths: Vec<String> = workspace
+                                .name_to_indices
+                                .get(ident)
+                                .map(|idxs| {
+                                    idxs.iter()
+                                        .map(|&idx| {
+                                            normalize_rel_spec_str(&workspace.symbols[idx].file)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let is_targeted = if target_paths.is_empty() {
+                                parsed_all.iter().any(|(_, items)| {
+                                    items.iter().any(|it| match it {
+                                        ParsedSpecExpr::Unary { var_name, .. } => {
+                                            let (_, leaf) =
+                                                split_var_selector_and_leaf(var_name, "global");
+                                            leaf_base_ident(leaf) == ident
+                                        }
+                                        ParsedSpecExpr::Diff { u_name, v_name, .. } => {
+                                            let (_, ul) =
+                                                split_var_selector_and_leaf(u_name, "global");
+                                            let (_, vl) =
+                                                split_var_selector_and_leaf(v_name, "global");
+                                            leaf_base_ident(ul) == ident
+                                                || leaf_base_ident(vl) == ident
+                                        }
+                                    })
+                                })
+                            } else {
+                                target_paths
+                                    .iter()
+                                    .any(|tp| is_const_targeted_by_specs(tp, ident, &parsed_all))
+                            };
+                            if is_targeted {
+                                atoms.push(TypedConstraintAtom {
+                                    atom_id: next_hyp_id,
+                                    subj_hash32: fnv1a_32(ident),
+                                    prop_id: u16::MAX,
+                                    op: ConstraintOp::InRange,
+                                    flags: 0,
+                                    valid_from_epoch: 0,
+                                    valid_to_epoch: i16::MAX,
+                                    val_min: 1.0,
+                                    val_max: -1.0,
+                                });
+                                next_hyp_id += 1;
+                            }
+                        }
+                    }
+                }
+            }
             (atoms, diffs)
         }
     };
