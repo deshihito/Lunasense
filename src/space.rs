@@ -3851,4 +3851,135 @@ pub mod other;
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_large_expanded_diff_edges_past_256_and_distinct_explicit_file_namespaces() {
+        let dir = make_temp_dir("bf_256_and_paths");
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::create_dir_all(dir.join("src/tests")).unwrap();
+        fs::create_dir_all(dir.join("src/foo")).unwrap();
+        fs::write(
+            dir.join("tests/codec.rs"),
+            "pub const LIMIT: u32 = 20;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/tests/codec.rs"),
+            "pub const LIMIT: u32 = 10;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/foo.rs"),
+            "pub const VAL: u32 = 5;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/foo/mod.rs"),
+            "pub const VAL: u32 = 500;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn ok() {}
+",
+        )
+        .unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        run_git(&dir, &["add", "."], None).unwrap();
+        run_git(&dir, &["commit", "-m", "seed paths"], None).unwrap();
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+
+        // 1. Distinct explicit file paths `tests/codec.rs` vs `src/tests/codec.rs` and `src/foo.rs` vs `src/foo/mod.rs`
+        //    must NEVER collide or leak onto each other!
+        space
+            .register_spec_constraint("tests/codec.rs", "LIMIT >= 20")
+            .unwrap();
+        space
+            .register_spec_constraint("src/tests/codec.rs", "LIMIT <= 10")
+            .unwrap();
+        space
+            .register_spec_constraint("src/foo.rs", "VAL <= 10")
+            .unwrap();
+
+        let f_ok = space
+            .claim_and_focus(
+                "w-clean",
+                "lib",
+                "touch lib",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-clean",
+                f_ok.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub fn ok() -> u32 { 1 }
+"
+                    .to_string(),
+                }],
+                "clean lib edit",
+            )
+            .unwrap();
+        let rep_clean = space.integrate_wave_full(None, true, false, false).unwrap();
+        assert!(
+            rep_clean.passed,
+            "distinct explicit file paths must not collide: {}",
+            rep_clean.diagnostic
+        );
+
+        // 2. Register 20 module unary specs + 20 global diff constraints (> 420 expanded diff edges, well past 256!)
+        //    and confirm a contradiction on the 20th pair (`B20 - A20 <= -2` vs `A20 - B20 <= 1`) is STILL caught!
+        for idx in 1..=20 {
+            space
+                .register_spec_constraint(&format!("mod_{idx}"), "CAP <= 100")
+                .unwrap();
+        }
+        for idx in 1..=20 {
+            space
+                .register_spec_constraint("global", &format!("A{idx} - B{idx} <= 1"))
+                .unwrap();
+        }
+        let f_cycle = space
+            .claim_and_focus(
+                "w-cycle",
+                "lib",
+                "violate 20th diff past 256 edges",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-cycle",
+                f_cycle.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "// @invariant: B20 - A20 <= -2
+pub fn ok() -> u32 { 2 }
+"
+                    .to_string(),
+                }],
+                "violate 20th diff",
+            )
+            .unwrap();
+        let rep_cycle = space
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep_cycle.passed,
+            "dynamic Bellman-Ford must catch negative cycle past 256 expanded edges"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

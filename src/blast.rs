@@ -346,115 +346,184 @@ pub fn check_neighborhood_satisfiability(
         return SatResult::Sat;
     }
 
-    // 2. Stack-allocated Bellman-Ford negative-cycle check on active epoch cutpoints
-    let mut cutpoints: [i16; 64] = [0; 64];
-    let mut cp_len = 0usize;
-    for e in diff_edges {
-        if e.valid_from_epoch < e.valid_to_epoch
-            && cp_len < 64
-            && !cutpoints[..cp_len].contains(&e.valid_from_epoch)
-        {
-            cutpoints[cp_len] = e.valid_from_epoch;
-            cp_len += 1;
-        }
-    }
-
-    let mut var_ids = [0u32; MAX_NEIGHBORHOOD_VARS];
-    let mut dist = [0.0_f64; MAX_NEIGHBORHOOD_VARS];
-    let mut pred_var = [usize::MAX; MAX_NEIGHBORHOOD_VARS];
-    let mut pred_edge = [usize::MAX; MAX_NEIGHBORHOOD_VARS];
-
-    for &probe_epoch in &cutpoints[..cp_len] {
-        let mut v_cnt = 0usize;
-        let mut map_var = |raw_v: u32| -> Option<usize> {
-            if let Some(pos) = var_ids[..v_cnt].iter().position(|&x| x == raw_v) {
-                return Some(pos);
-            }
-            if v_cnt >= MAX_NEIGHBORHOOD_VARS {
-                return None;
-            }
-            var_ids[v_cnt] = raw_v;
-            v_cnt += 1;
-            Some(v_cnt - 1)
-        };
-
-        // Collect active edges at `probe_epoch`: `x_u - x_v <= c` => edge `v -> u` with weight `c`
-        let mut active_indices: [usize; MAX_NEIGHBORHOOD_VARS] = [0; MAX_NEIGHBORHOOD_VARS];
-        let mut e_cnt = 0usize;
-        for (ei, e) in diff_edges.iter().enumerate() {
-            if e.valid_from_epoch <= probe_epoch
-                && probe_epoch < e.valid_to_epoch
-                && e_cnt < MAX_NEIGHBORHOOD_VARS
-                && map_var(e.var_u).is_some()
-                && map_var(e.var_v).is_some()
+    // 2. Bellman-Ford negative-cycle check on all active epoch cutpoints (stack fast-path for
+    //    `<= 128` edges, scaling dynamically to unbounded edge/variable counts with zero truncation).
+    if diff_edges.len() <= MAX_NEIGHBORHOOD_VARS / 2 {
+        let mut cutpoints: [i16; MAX_NEIGHBORHOOD_VARS / 2] = [0; MAX_NEIGHBORHOOD_VARS / 2];
+        let mut cp_len = 0usize;
+        for e in diff_edges {
+            if e.valid_from_epoch < e.valid_to_epoch
+                && !cutpoints[..cp_len].contains(&e.valid_from_epoch)
             {
-                active_indices[e_cnt] = ei;
-                e_cnt += 1;
+                cutpoints[cp_len] = e.valid_from_epoch;
+                cp_len += 1;
             }
         }
-        if v_cnt < 2 || e_cnt < 2 {
-            continue;
-        }
 
-        for i in 0..v_cnt {
-            dist[i] = 0.0;
-            pred_var[i] = usize::MAX;
-            pred_edge[i] = usize::MAX;
-        }
+        let mut var_ids = [0u32; MAX_NEIGHBORHOOD_VARS];
+        let mut dist = [0.0_f64; MAX_NEIGHBORHOOD_VARS];
+        let mut pred_var = [usize::MAX; MAX_NEIGHBORHOOD_VARS];
+        let mut pred_edge = [usize::MAX; MAX_NEIGHBORHOOD_VARS];
+        let mut resolved_edges = [(0usize, 0usize, 0usize); MAX_NEIGHBORHOOD_VARS / 2];
 
-        let mut last_updated = usize::MAX;
-        for _round in 0..v_cnt {
-            last_updated = usize::MAX;
-            for &ei in &active_indices[..e_cnt] {
-                let e = &diff_edges[ei];
-                let u = var_ids[..v_cnt].iter().position(|&x| x == e.var_u).unwrap();
-                let v = var_ids[..v_cnt].iter().position(|&x| x == e.var_v).unwrap();
-                let cand = dist[v] + (e.max_diff as f64);
-                if cand + 1e-9 < dist[u] {
-                    dist[u] = cand;
-                    pred_var[u] = v;
-                    pred_edge[u] = ei;
-                    last_updated = u;
+        for &probe_epoch in &cutpoints[..cp_len] {
+            let mut v_cnt = 0usize;
+            let mut e_cnt = 0usize;
+            for (ei, e) in diff_edges.iter().enumerate() {
+                if e.valid_from_epoch <= probe_epoch && probe_epoch < e.valid_to_epoch {
+                    let u = if let Some(p) = var_ids[..v_cnt].iter().position(|&x| x == e.var_u) {
+                        p
+                    } else {
+                        var_ids[v_cnt] = e.var_u;
+                        v_cnt += 1;
+                        v_cnt - 1
+                    };
+                    let v = if let Some(p) = var_ids[..v_cnt].iter().position(|&x| x == e.var_v) {
+                        p
+                    } else {
+                        var_ids[v_cnt] = e.var_v;
+                        v_cnt += 1;
+                        v_cnt - 1
+                    };
+                    resolved_edges[e_cnt] = (ei, u, v);
+                    e_cnt += 1;
                 }
             }
-            if last_updated == usize::MAX {
-                break;
+            if v_cnt < 2 || e_cnt < 2 {
+                continue;
             }
-        }
-
-        if last_updated != usize::MAX {
-            let mut enter = last_updated;
-            for _ in 0..v_cnt {
-                enter = pred_var[enter];
+            for i in 0..v_cnt {
+                dist[i] = 0.0;
+                pred_var[i] = usize::MAX;
+                pred_edge[i] = usize::MAX;
             }
-            let mut cycle_atoms = Vec::new();
-            let mut cycle_w = 0.0_f64;
-            let mut ov_from = i16::MIN;
-            let mut ov_to = i16::MAX;
-            let mut cur = enter;
-            loop {
-                let ei = pred_edge[cur];
-                let e = &diff_edges[ei];
-                if !cycle_atoms.contains(&e.atom_id) {
-                    cycle_atoms.push(e.atom_id);
+            let mut last_updated = usize::MAX;
+            for _round in 0..v_cnt {
+                last_updated = usize::MAX;
+                for &(ei, u, v) in &resolved_edges[..e_cnt] {
+                    let cand = dist[v] + (diff_edges[ei].max_diff as f64);
+                    if cand + 1e-9 < dist[u] {
+                        dist[u] = cand;
+                        pred_var[u] = v;
+                        pred_edge[u] = ei;
+                        last_updated = u;
+                    }
                 }
-                cycle_w += e.max_diff as f64;
-                ov_from = ov_from.max(e.valid_from_epoch);
-                ov_to = ov_to.min(e.valid_to_epoch);
-                cur = pred_var[cur];
-                if cur == enter || cycle_atoms.len() > v_cnt {
+                if last_updated == usize::MAX {
                     break;
                 }
             }
-            cycle_atoms.reverse();
-            return SatResult::Unsat(UnsatWitness {
-                kind: UnsatKind::NegativeDifferenceCycle {
-                    cycle_weight: cycle_w,
-                    overlap_from_epoch: ov_from,
-                    overlap_to_epoch: ov_to,
-                },
-                witness_atom_ids: cycle_atoms,
-            });
+            if last_updated != usize::MAX {
+                let mut enter = last_updated;
+                for _ in 0..v_cnt {
+                    enter = pred_var[enter];
+                }
+                let mut cycle_atoms = Vec::new();
+                let mut cycle_w = 0.0_f64;
+                let mut ov_from = i16::MIN;
+                let mut ov_to = i16::MAX;
+                let mut cur = enter;
+                loop {
+                    let ei = pred_edge[cur];
+                    let e = &diff_edges[ei];
+                    if !cycle_atoms.contains(&e.atom_id) {
+                        cycle_atoms.push(e.atom_id);
+                    }
+                    cycle_w += e.max_diff as f64;
+                    ov_from = ov_from.max(e.valid_from_epoch);
+                    ov_to = ov_to.min(e.valid_to_epoch);
+                    cur = pred_var[cur];
+                    if cur == enter || cycle_atoms.len() > v_cnt {
+                        break;
+                    }
+                }
+                cycle_atoms.reverse();
+                return SatResult::Unsat(UnsatWitness {
+                    kind: UnsatKind::NegativeDifferenceCycle {
+                        cycle_weight: cycle_w,
+                        overlap_from_epoch: ov_from,
+                        overlap_to_epoch: ov_to,
+                    },
+                    witness_atom_ids: cycle_atoms,
+                });
+            }
+        }
+    } else {
+        let mut cutpoints: Vec<i16> = Vec::new();
+        for e in diff_edges {
+            if e.valid_from_epoch < e.valid_to_epoch && !cutpoints.contains(&e.valid_from_epoch) {
+                cutpoints.push(e.valid_from_epoch);
+            }
+        }
+        for probe_epoch in cutpoints {
+            let mut var_map: HashMap<u32, usize> = HashMap::new();
+            let mut resolved_edges: Vec<(usize, usize, usize)> = Vec::new();
+            for (ei, e) in diff_edges.iter().enumerate() {
+                if e.valid_from_epoch <= probe_epoch && probe_epoch < e.valid_to_epoch {
+                    let next_u = var_map.len();
+                    let u = *var_map.entry(e.var_u).or_insert(next_u);
+                    let next_v = var_map.len();
+                    let v = *var_map.entry(e.var_v).or_insert(next_v);
+                    resolved_edges.push((ei, u, v));
+                }
+            }
+            let v_cnt = var_map.len();
+            if v_cnt < 2 || resolved_edges.len() < 2 {
+                continue;
+            }
+            let mut dist = vec![0.0_f64; v_cnt];
+            let mut pred_var = vec![usize::MAX; v_cnt];
+            let mut pred_edge = vec![usize::MAX; v_cnt];
+            let mut last_updated = usize::MAX;
+            for _round in 0..v_cnt {
+                last_updated = usize::MAX;
+                for &(ei, u, v) in &resolved_edges {
+                    let cand = dist[v] + (diff_edges[ei].max_diff as f64);
+                    if cand + 1e-9 < dist[u] {
+                        dist[u] = cand;
+                        pred_var[u] = v;
+                        pred_edge[u] = ei;
+                        last_updated = u;
+                    }
+                }
+                if last_updated == usize::MAX {
+                    break;
+                }
+            }
+            if last_updated != usize::MAX {
+                let mut enter = last_updated;
+                for _ in 0..v_cnt {
+                    enter = pred_var[enter];
+                }
+                let mut cycle_atoms = Vec::new();
+                let mut cycle_w = 0.0_f64;
+                let mut ov_from = i16::MIN;
+                let mut ov_to = i16::MAX;
+                let mut cur = enter;
+                loop {
+                    let ei = pred_edge[cur];
+                    let e = &diff_edges[ei];
+                    if !cycle_atoms.contains(&e.atom_id) {
+                        cycle_atoms.push(e.atom_id);
+                    }
+                    cycle_w += e.max_diff as f64;
+                    ov_from = ov_from.max(e.valid_from_epoch);
+                    ov_to = ov_to.min(e.valid_to_epoch);
+                    cur = pred_var[cur];
+                    if cur == enter || cycle_atoms.len() > v_cnt {
+                        break;
+                    }
+                }
+                cycle_atoms.reverse();
+                return SatResult::Unsat(UnsatWitness {
+                    kind: UnsatKind::NegativeDifferenceCycle {
+                        cycle_weight: cycle_w,
+                        overlap_from_epoch: ov_from,
+                        overlap_to_epoch: ov_to,
+                    },
+                    witness_atom_ids: cycle_atoms,
+                });
+            }
         }
     }
 
@@ -779,72 +848,85 @@ enum ParsedSpecExpr {
     },
 }
 
-fn canonical_module_key(raw: &str) -> String {
+fn normalize_rel_spec_str(raw: &str) -> String {
     let mut s = raw.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
         s = rest.to_string();
     }
-    s = s.trim_matches('/').to_string();
+    s.trim_matches('/').to_string()
+}
+
+fn canonical_module_key(raw: &str) -> String {
+    let s = normalize_rel_spec_str(raw);
     if s.is_empty() || s == "global" {
         return String::new();
     }
-    if let Some(rest) = s.strip_prefix("src/") {
-        s = rest.to_string();
+    if let Some(rest) = s.strip_prefix("file:") {
+        return format!("file:{}", normalize_rel_spec_str(rest));
     }
-    if let Some(rest) = s.strip_suffix("/mod.rs") {
-        s = rest.to_string();
-    } else if let Some(rest) = s.strip_suffix(".rs") {
-        s = rest.to_string();
+    if let Some(rest) = s.strip_prefix("root:") {
+        return format!("root:{}", normalize_rel_spec_str(rest));
     }
-    s.trim_matches('/').replace('/', "::")
+    if let Some(rest) = s.strip_prefix("mod:") {
+        return format!("mod:{}", rest.trim_matches(':'));
+    }
+    if s.ends_with(".rs") {
+        return format!("file:{s}");
+    }
+    if s.starts_with("src/")
+        || s.starts_with("tests/")
+        || s.starts_with("examples/")
+        || s.starts_with("benches/")
+    {
+        return format!("root:{s}");
+    }
+    format!("mod:{}", s.replace('/', "::"))
 }
 
 fn path_matches_spec_prefix(def_path: &str, raw_prefix: &str) -> bool {
-    let mut raw_p = raw_prefix.trim().replace('\\', "/");
-    while let Some(rest) = raw_p.strip_prefix("./") {
-        raw_p = rest.to_string();
-    }
-    let raw_p = raw_p.trim_matches('/');
+    let raw_p = normalize_rel_spec_str(raw_prefix);
     if raw_p.is_empty() || raw_p == "global" {
         return true;
     }
+    let d = normalize_rel_spec_str(def_path);
 
-    let mut d = def_path.trim().replace('\\', "/");
-    while let Some(rest) = d.strip_prefix("./") {
-        d = rest.to_string();
+    // 1. Explicit `.rs` file path (or `file:...` key): exact file match ONLY (never expand `foo.rs` to `foo/mod.rs`
+    //    and never conflate `tests/codec.rs` with `src/tests/codec.rs`).
+    if let Some(explicit_file) = raw_p.strip_prefix("file:") {
+        return d == normalize_rel_spec_str(explicit_file);
     }
-    let d = d.trim_matches('/');
-    if d == raw_p {
-        return true;
+    if raw_p.ends_with(".rs") {
+        return d == raw_p;
     }
 
-    let is_explicit_path = raw_p.starts_with("src/")
-        || raw_p.starts_with("tests/")
-        || raw_p.starts_with("examples/")
-        || raw_p.starts_with("benches/")
-        || raw_p.ends_with(".rs");
-    if is_explicit_path {
-        let base = raw_p
-            .strip_suffix("/mod.rs")
-            .or_else(|| raw_p.strip_suffix(".rs"))
-            .unwrap_or(raw_p);
+    // 2. Explicit rooted path without `.rs` (`src/foo`, `tests/foo`, or `root:...`): keep exact root directory.
+    let rooted_opt = raw_p.strip_prefix("root:").or_else(|| {
+        if raw_p.starts_with("src/")
+            || raw_p.starts_with("tests/")
+            || raw_p.starts_with("examples/")
+            || raw_p.starts_with("benches/")
+        {
+            Some(raw_p.as_str())
+        } else {
+            None
+        }
+    });
+    if let Some(rooted) = rooted_opt {
+        let base = normalize_rel_spec_str(rooted);
         return d == format!("{base}.rs") || d == format!("{base}/mod.rs");
     }
 
-    let mod_key = canonical_module_key(raw_p);
-    if mod_key.is_empty() {
-        return true;
-    }
-    if canonical_module_key(d) == mod_key {
-        return true;
-    }
-    let p_slash = mod_key.replace("::", "/");
+    // 3. Logical module identifier (`codec`, `net::codec`, `mod:codec`): match `src/<m>.rs`, `src/<m>/mod.rs`,
+    //    `<m>.rs`, `<m>/mod.rs`, or workspace crate `.../src/<m>.rs` / `.../src/<m>/mod.rs`.
+    let logical = raw_p.strip_prefix("mod:").unwrap_or(&raw_p);
+    let p_slash = logical.replace("::", "/");
     let is_mod_rs = d == "mod.rs" || d.ends_with("/mod.rs");
-    if is_mod_rs {
-        d == format!("{p_slash}/mod.rs") || d.ends_with(&format!("/{p_slash}/mod.rs"))
-    } else {
-        d == format!("{p_slash}.rs") || d.ends_with(&format!("/{p_slash}.rs"))
-    }
+    d == format!("src/{p_slash}.rs")
+        || d == format!("src/{p_slash}/mod.rs")
+        || d == format!("{p_slash}.rs")
+        || d == format!("{p_slash}/mod.rs")
+        || (is_mod_rs && d.ends_with(&format!("/src/{p_slash}/mod.rs")))
+        || (!is_mod_rs && d.ends_with(&format!("/src/{p_slash}.rs")))
 }
 
 fn is_qualified_ident_like(s: &str) -> bool {
