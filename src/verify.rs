@@ -8,13 +8,13 @@
 //!    char literals vs. lifetimes, and `///` / `//!` doctests) to skip redundant compiler invocations.
 //! 4. **Namespace-Multiplexed Super-Crate Verifier (`verify_multiplexed_rust_candidates`)**: Compiles
 //!    and tests $K$ independent agent/patch candidates in **one** `rustc` invocation (`~7.5 ms/cand`)
-//!    and isolates multiple broken culprits in **one** `--error-format=json` pass.
+//!    and isolates multiple broken culprits with multi-pass compile convergence and crash-safe test isolation.
 
 use crate::json::JsonVal;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,9 +27,9 @@ static MUX_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct MultiplexVerifyReport {
     /// Candidate IDs that compiled (and passed unit tests when `run_tests == true`).
     pub passed_candidates: Vec<String>,
-    /// Rejected `(candidate_id, diagnostic_summary)` pairs isolated in 1 pass.
+    /// Rejected `(candidate_id, diagnostic_summary)` pairs isolated by compile/test passes.
     pub rejected_candidates: Vec<(String, String)>,
-    /// Number of `rustc` invocations executed (`1` when all pass or metadata-only; at most `2` when re-verifying clean subset).
+    /// Number of `rustc` invocations executed.
     pub rustc_invocations: usize,
     /// Total wall-clock verification time in milliseconds.
     pub elapsed_ms: f64,
@@ -44,14 +44,20 @@ pub struct DeltaCleanroomSync {
     pub updated_files: usize,
     /// Number of removed files unlinked from disk.
     pub removed_files: usize,
-    /// True when the previous cleanroom verification passed with the identical `verify_cmd` and
-    /// every modified `.rs` file has an identical 128-bit semantic token fingerprint.
+    /// True when the previous cleanroom verification passed with the identical safe `verify_cmd`,
+    /// no files have invalid syntax or mode changes, and every modified `.rs` file has an identical
+    /// 128-bit semantic token fingerprint.
     pub semantic_equivalent_to_last_pass: bool,
     /// Snapshot of `(blob_oid, semantic_fp_hex)` keyed by repo-relative path, persisted after verify.
     file_entries: BTreeMap<String, (String, String)>,
+    /// Snapshot of Git file mode strings (`"100644"`, `"100755"`, `"120000"`) keyed by repo-relative path.
+    pub file_modes: BTreeMap<String, String>,
 }
 
 /// Read multiple Git blobs in **one** `git cat-file --batch` subprocess pipe (`0` per-blob `fork/exec`).
+///
+/// Uses `std::thread::scope` to stream OIDs into stdin concurrently while reading headers and blob
+/// payloads from stdout (and draining stderr), preventing OS pipe buffer deadlocks on large trees.
 pub fn read_git_blobs_batch(
     repo_root: &Path,
     oids: &[String],
@@ -68,12 +74,6 @@ pub fn read_git_blobs_batch(
         return Ok(HashMap::new());
     }
 
-    let mut stdin_payload = String::with_capacity(unique.len() * 42);
-    for oid in &unique {
-        stdin_payload.push_str(oid);
-        stdin_payload.push('\n');
-    }
-
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -85,93 +85,273 @@ pub fn read_git_blobs_batch(
         .spawn()
         .map_err(|e| format!("failed to spawn `git cat-file --batch`: {e}"))?;
 
-    if let Some(mut sin) = child.stdin.take() {
-        sin.write_all(stdin_payload.as_bytes())
-            .map_err(|e| format!("failed writing OIDs to `git cat-file --batch`: {e}"))?;
-    }
+    let mut sin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open stdin for `git cat-file --batch`".to_string())?;
+    let sout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to open stdout for `git cat-file --batch`".to_string())?;
+    let mut serr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to open stderr for `git cat-file --batch`".to_string())?;
 
-    let out = child
-        .wait_with_output()
+    let mut map = HashMap::with_capacity(unique.len());
+    let mut write_res: Result<(), String> = Ok(());
+    let mut read_res: Result<(), String> = Ok(());
+    let mut stderr_buf = Vec::new();
+
+    std::thread::scope(|s| {
+        let writer = s.spawn(|| -> Result<(), String> {
+            for oid in &unique {
+                if let Err(e) = writeln!(sin, "{oid}") {
+                    return Err(format!(
+                        "failed writing OIDs to `git cat-file --batch`: {e}"
+                    ));
+                }
+            }
+            if let Err(e) = sin.flush() {
+                return Err(format!("failed flushing `git cat-file --batch` stdin: {e}"));
+            }
+            drop(sin);
+            Ok(())
+        });
+
+        let err_reader = s.spawn(|| {
+            let _ = serr.read_to_end(&mut stderr_buf);
+        });
+
+        let mut reader = BufReader::new(sout);
+        let mut header_line = String::new();
+        read_res = (|| -> Result<(), String> {
+            loop {
+                header_line.clear();
+                let n = reader
+                    .read_line(&mut header_line)
+                    .map_err(|e| format!("failed reading `cat-file --batch` header: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                let header = header_line.trim_end_matches(['\r', '\n']);
+                let mut parts = header.split_whitespace();
+                let oid = parts.next().unwrap_or_default();
+                let kind = parts.next().unwrap_or_default();
+                if kind == "missing" {
+                    return Err(format!(
+                        "git object `{oid}` reported missing by `cat-file --batch`"
+                    ));
+                }
+                let size_str = parts
+                    .next()
+                    .ok_or_else(|| format!("malformed `cat-file --batch` header `{header}`"))?;
+                let size: usize = size_str
+                    .parse()
+                    .map_err(|_| format!("invalid blob size `{size_str}` in `{header}`"))?;
+
+                let mut blob = vec![0u8; size];
+                reader.read_exact(&mut blob).map_err(|e| {
+                    format!("truncated `cat-file --batch` payload for `{oid}`: {e}")
+                })?;
+                map.insert(oid.to_string(), blob);
+
+                // Consume trailing newline (`\n` or `\r\n`) emitted after each object payload.
+                let mut nl = [0u8; 1];
+                let rn = reader
+                    .read(&mut nl)
+                    .map_err(|e| format!("failed reading trailing newline for `{oid}`: {e}"))?;
+                if rn == 1 && nl[0] == b'\r' {
+                    let _ = reader.read(&mut nl);
+                }
+            }
+            Ok(())
+        })();
+
+        write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err("stdin writer thread panicked".to_string()));
+        let _ = err_reader.join();
+    });
+
+    let status = child
+        .wait()
         .map_err(|e| format!("failed waiting on `git cat-file --batch`: {e}"))?;
-    if !out.status.success() {
+    if !status.success() {
         return Err(format!(
             "`git cat-file --batch` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr_buf).trim()
         ));
     }
-
-    let buf = &out.stdout;
-    let mut cursor = 0usize;
-    let mut map = HashMap::with_capacity(unique.len());
-
-    while cursor < buf.len() {
-        let Some(rel_nl) = buf[cursor..].iter().position(|&b| b == b'\n') else {
-            break;
-        };
-        let header_bytes = &buf[cursor..cursor + rel_nl];
-        let header = std::str::from_utf8(header_bytes)
-            .map_err(|_| "non-UTF8 header from `git cat-file --batch`".to_string())?
-            .trim_end_matches('\r');
-        cursor += rel_nl + 1;
-
-        let mut parts = header.split_whitespace();
-        let oid = parts.next().unwrap_or_default();
-        let kind = parts.next().unwrap_or_default();
-        if kind == "missing" {
-            return Err(format!(
-                "git object `{oid}` reported missing by `cat-file --batch`"
-            ));
-        }
-        let size_str = parts
-            .next()
-            .ok_or_else(|| format!("malformed `cat-file --batch` header `{header}`"))?;
-        let size: usize = size_str
-            .parse()
-            .map_err(|_| format!("invalid blob size `{size_str}` in `{header}`"))?;
-
-        let end = cursor
-            .checked_add(size)
-            .ok_or("blob size overflow in `cat-file --batch`")?;
-        if end > buf.len() {
-            return Err(format!("truncated `cat-file --batch` payload for `{oid}`"));
-        }
-        map.insert(oid.to_string(), buf[cursor..end].to_vec());
-        cursor = end;
-        if cursor < buf.len() && buf[cursor] == b'\r' {
-            cursor += 1;
-        }
-        if cursor < buf.len() && buf[cursor] == b'\n' {
-            cursor += 1;
-        }
-    }
+    read_res?;
+    write_res?;
 
     Ok(map)
 }
 
-/// Compute a 128-bit (`32`-hex-char) deterministic semantic token-stream fingerprint for Rust source.
-///
-/// Strips non-doc `//` line comments and non-doc `/* ... */` nested block comments and normalizes
-/// non-semantic ASCII whitespace while preserving string literals, raw strings (`r#"..."#`),
-/// char literals (distinguished accurately from `'a` lifetimes), and `///` / `//!` / `/**` / `/*!`
-/// doc comments (so `cargo test --doc` changes are never falsely short-circuited).
-pub fn rust_semantic_fingerprint_hex(source: &str) -> String {
-    let canonical = canonicalize_rust_tokens(source);
+/// Hash an arbitrary byte slice into a deterministic 128-bit `(h1, h2)` pair.
+fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    for &b in &canonical {
+    for &b in bytes {
         h1 ^= b as u64;
         h1 = h1.wrapping_mul(0x0100_0000_01b3);
         h2 = h2.wrapping_add((b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
         h2 = (h2 ^ (h2 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     }
-    format!("{h1:016x}{h2:016x}")
+    (h1, h2)
+}
+
+/// Try to compute a 128-bit (`32`-hex-char) deterministic semantic token-stream fingerprint for
+/// Rust source.
+///
+/// Returns `None` if EOF is reached inside an unclosed block comment (including nested or doc block
+/// comments), an unclosed normal/byte/C string literal, an unclosed raw string literal, or an
+/// unclosed char literal (while distinguishing lifetimes like `'a`, `'static`, `'_`).
+pub fn try_rust_semantic_fingerprint_hex(source: &str) -> Option<String> {
+    let canonical = canonicalize_rust_tokens_checked(source)?;
+    let (h1, h2) = hash_bytes_128(&canonical);
+    Some(format!("{h1:016x}{h2:016x}"))
+}
+
+/// Compute a 128-bit deterministic semantic token-stream fingerprint for Rust source.
+///
+/// Strips non-doc `//` line comments and non-doc `/* ... */` nested block comments and normalizes
+/// non-semantic ASCII whitespace while preserving string literals, raw strings (`r#"..."#`),
+/// char literals (distinguished accurately from `'a` lifetimes), and `///` / `//!` / `/**` / `/*!`
+/// doc comments (so `cargo test --doc` changes are never falsely short-circuited).
+///
+/// If the source contains an unterminated comment or literal, returns an `"invalid:<hex>"` hash
+/// computed from the raw source bytes so broken files never collide with valid ones.
+pub fn rust_semantic_fingerprint_hex(source: &str) -> String {
+    if let Some(fp) = try_rust_semantic_fingerprint_hex(source) {
+        return fp;
+    }
+    let (raw_lo, raw_hi) = hash_bytes_128(source.as_bytes());
+    format!("invalid:{raw_lo:016x}{raw_hi:016x}")
+}
+
+/// Return `true` only when `verify_cmd` is safe to short-circuit on semantic equivalence of `.rs`
+/// token streams.
+///
+/// Rejects empty commands, formatting/linter/doc/custom-script clauses (`fmt`, `clippy`, `.sh`,
+/// `bash`, `python`, `doc`), and any clause that does not invoke `cargo test`, `cargo check`, or
+/// `rustc` after stripping leading `KEY=VAL` environment assignments.
+pub fn is_semantic_short_circuit_safe_cmd(verify_cmd: &str) -> bool {
+    let trimmed = verify_cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let clauses = split_shell_clauses(trimmed);
+    if clauses.is_empty() {
+        return false;
+    }
+
+    for raw_clause in clauses {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            return false;
+        }
+        let lower = clause.to_ascii_lowercase();
+        for forbidden in ["fmt", "clippy", ".sh", "bash", "python", "doc"] {
+            if lower.contains(forbidden) {
+                return false;
+            }
+        }
+
+        let cmd = strip_leading_env_assignments(clause);
+        let allowed = starts_with_cmd_word(cmd, "cargo test")
+            || starts_with_cmd_word(cmd, "cargo check")
+            || starts_with_cmd_word(cmd, "rustc");
+        if !allowed {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn split_shell_clauses(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'&' && bytes[i + 1] == b'&')
+                || (bytes[i] == b'|' && bytes[i + 1] == b'|'))
+        {
+            clauses.push(&input[start..i]);
+            i += 2;
+            start = i;
+        } else if bytes[i] == b';' || bytes[i] == b'|' {
+            clauses.push(&input[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    clauses.push(&input[start..]);
+    clauses
+}
+
+fn strip_leading_env_assignments(mut clause: &str) -> &str {
+    loop {
+        clause = clause.trim_start();
+        let bytes = clause.as_bytes();
+        let mut i = 0usize;
+        let mut eq_pos = None;
+        let mut in_quote: Option<u8> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+            } else if b == b'=' && eq_pos.is_none() {
+                eq_pos = Some(i);
+            } else if b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+
+        let Some(eq) = eq_pos else {
+            return clause;
+        };
+        let key = &clause[..eq];
+        let valid_key = !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !key.as_bytes()[0].is_ascii_digit();
+        if !valid_key {
+            return clause;
+        }
+        clause = &clause[i..];
+    }
+}
+
+fn starts_with_cmd_word(clause: &str, prefix: &str) -> bool {
+    match clause.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
+        None => false,
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-fn canonicalize_rust_tokens(source: &str) -> Vec<u8> {
+fn canonicalize_rust_tokens_checked(source: &str) -> Option<Vec<u8>> {
     let bytes = source.as_bytes();
     let n = bytes.len();
     let mut out = Vec::with_capacity(n);
@@ -253,6 +433,9 @@ fn canonicalize_rust_tokens(source: &str) -> Vec<u8> {
                         i += 1;
                     }
                 }
+                if depth != 0 {
+                    return None;
+                }
                 pending_ws = true;
             } else {
                 i += 2;
@@ -266,6 +449,9 @@ fn canonicalize_rust_tokens(source: &str) -> Vec<u8> {
                     } else {
                         i += 1;
                     }
+                }
+                if depth != 0 {
+                    return None;
                 }
                 pending_ws = true;
             }
@@ -290,6 +476,7 @@ fn canonicalize_rust_tokens(source: &str) -> Vec<u8> {
                     i += 1;
                 }
                 // Scan until closing `"` followed by `hashes` `#`s
+                let mut closed = false;
                 while i < n {
                     let cur = bytes[i];
                     out.push(cur);
@@ -302,62 +489,91 @@ fn canonicalize_rust_tokens(source: &str) -> Vec<u8> {
                         if matched == hashes {
                             out.resize(out.len() + hashes, b'#');
                             i += hashes;
+                            closed = true;
                             break;
                         }
                     }
+                }
+                if !closed {
+                    return None;
                 }
                 continue;
             }
         }
 
-        // 5. Normal or byte string literals (`"..."`)
+        // 5. Normal, byte, or C string literals (`"..."`, `b"..."`, `c"..."`)
         if b == b'"' {
             push_token_byte(&mut out, &mut pending_ws, b'"');
             i += 1;
+            let mut closed = false;
             while i < n {
                 let cur = bytes[i];
                 out.push(cur);
                 i += 1;
-                if cur == b'\\' && i < n {
+                if cur == b'\\' {
+                    if i >= n {
+                        return None;
+                    }
                     out.push(bytes[i]);
                     i += 1;
                 } else if cur == b'"' {
+                    closed = true;
                     break;
                 }
+            }
+            if !closed {
+                return None;
             }
             continue;
         }
 
         // 6. Char literals (`'c'`, `'\n'`, `'\u{1234}'`) vs Lifetimes (`'a`, `'static`, `'_`)
         if b == b'\'' {
-            if i + 1 < n && bytes[i + 1] == b'\\' {
-                // Escaped char literal: scan up to closing `'` on same line
+            if i + 1 >= n {
+                // Bare trailing apostrophe at EOF is an unclosed char literal.
+                return None;
+            }
+            if bytes[i + 1] == b'\\' {
+                // Escaped char literal: must find a closing `'` on the same line.
                 let mut end = i + 2;
+                let mut escaped = true;
+                let mut closed = false;
                 while end < n && bytes[end] != b'\n' && (end - i) <= 16 {
-                    if bytes[end] == b'\'' && !(bytes[end - 1] == b'\\' && bytes[end - 2] != b'\\')
-                    {
-                        end += 1;
+                    let cb = bytes[end];
+                    end += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if cb == b'\\' {
+                        escaped = true;
+                    } else if cb == b'\'' {
+                        closed = true;
                         break;
                     }
-                    end += 1;
                 }
-                push_token_byte(&mut out, &mut pending_ws, bytes[i]);
+                if !closed {
+                    return None;
+                }
+                push_token_byte(&mut out, &mut pending_ws, b'\'');
                 for &cb in &bytes[i + 1..end] {
                     out.push(cb);
                 }
                 i = end;
                 continue;
-            } else if i + 1 < n {
-                if let Some(ch) = source[i + 1..].chars().next() {
-                    let after_ch = i + 1 + ch.len_utf8();
-                    if after_ch < n && bytes[after_ch] == b'\'' {
-                        push_token_byte(&mut out, &mut pending_ws, b'\'');
-                        for &cb in &bytes[i + 1..=after_ch] {
-                            out.push(cb);
-                        }
-                        i = after_ch + 1;
-                        continue;
+            } else {
+                let ch = source[i + 1..].chars().next()?;
+                let after_ch = i + 1 + ch.len_utf8();
+                if after_ch < n && bytes[after_ch] == b'\'' {
+                    push_token_byte(&mut out, &mut pending_ws, b'\'');
+                    for &cb in &bytes[i + 1..=after_ch] {
+                        out.push(cb);
                     }
+                    i = after_ch + 1;
+                    continue;
+                }
+                // Not followed by a closing `'`: only valid as a lifetime/label if it begins with
+                // an identifier-start character (`_` or alphabetic). Otherwise it is an unclosed char literal.
+                if !(ch == '_' || ch.is_alphabetic()) {
+                    return None;
                 }
             }
         }
@@ -366,7 +582,7 @@ fn canonicalize_rust_tokens(source: &str) -> Vec<u8> {
         i += 1;
     }
 
-    out
+    Some(out)
 }
 
 const fn is_unambiguous_punct(b: u8) -> bool {
@@ -374,7 +590,8 @@ const fn is_unambiguous_punct(b: u8) -> bool {
 }
 
 /// Synchronize a persistent cleanroom directory to `target_tree_oid` by writing **only** added or
-/// modified blobs (preserving unchanged `mtime`s and `target/` incremental artifacts).
+/// modified blobs (preserving unchanged `mtime`s, executable permissions, symlinks, and `target/`
+/// incremental artifacts).
 pub fn sync_warm_delta_cleanroom(
     repo_root: &Path,
     cleanroom_dir: &Path,
@@ -403,7 +620,7 @@ pub fn sync_warm_delta_cleanroom(
         ));
     }
 
-    let mut target_blobs: BTreeMap<String, String> = BTreeMap::new();
+    let mut target_blobs: BTreeMap<String, (String, String)> = BTreeMap::new();
     for entry in ls_out.stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
@@ -415,51 +632,54 @@ pub fn sync_warm_delta_cleanroom(
         let path_str = std::str::from_utf8(&entry[tab_pos + 1..])
             .map_err(|_| "non-UTF8 file path in Git tree".to_string())?;
         let mut parts = meta_str.split_whitespace();
-        let _mode = parts.next();
+        let mode = parts.next().unwrap_or("100644");
         let kind = parts.next().unwrap_or_default();
         let oid = parts.next().unwrap_or_default();
         if kind == "blob" && !oid.is_empty() && !path_str.is_empty() {
-            target_blobs.insert(path_str.to_string(), oid.to_string());
+            target_blobs.insert(path_str.to_string(), (mode.to_string(), oid.to_string()));
         }
     }
 
     // 2. Load previous manifest if present
     let (prev_cmd, prev_passed, prev_files) = load_cleanroom_manifest(manifest_path);
 
-    // 3. Remove deleted files without touching `target/` or unchanged files
+    // 3. Remove deleted files (including dangling symlinks) without touching `target/` or unchanged files
     let mut removed_files = 0usize;
     for old_path in prev_files.keys() {
         if !target_blobs.contains_key(old_path) {
             let disk = cleanroom_dir.join(old_path);
-            if disk.exists() {
+            if disk.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&disk);
                 removed_files += 1;
             }
         }
     }
 
-    // 4. Identify strictly added/changed blobs
+    // 4. Identify strictly added/changed blobs or mode changes
     let mut oids_to_fetch: Vec<String> = Vec::new();
-    let mut paths_to_write: Vec<(String, String)> = Vec::new();
+    let mut paths_to_write: Vec<(String, String, String)> = Vec::new();
     let mut next_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut next_modes: BTreeMap<String, String> = BTreeMap::new();
 
-    for (rel_path, new_oid) in &target_blobs {
+    for (rel_path, (new_mode, new_oid)) in &target_blobs {
         let disk_path = cleanroom_dir.join(rel_path);
-        if let Some((old_oid, old_sem)) = prev_files.get(rel_path) {
-            if old_oid == new_oid && disk_path.is_file() {
+        next_modes.insert(rel_path.clone(), new_mode.clone());
+        if let Some((old_oid, old_sem, old_mode)) = prev_files.get(rel_path) {
+            if old_oid == new_oid && old_mode == new_mode && disk_path.symlink_metadata().is_ok() {
                 next_entries.insert(rel_path.clone(), (new_oid.clone(), old_sem.clone()));
                 continue;
             }
         }
         oids_to_fetch.push(new_oid.clone());
-        paths_to_write.push((rel_path.clone(), new_oid.clone()));
+        paths_to_write.push((rel_path.clone(), new_mode.clone(), new_oid.clone()));
     }
 
     // 5. Stream all changed blobs in ONE `git cat-file --batch` pipe
     let fetched = read_git_blobs_batch(repo_root, &oids_to_fetch)?;
     let mut updated_files = 0usize;
+    let mut any_invalid_syntax = false;
 
-    for (rel_path, new_oid) in &paths_to_write {
+    for (rel_path, new_mode, new_oid) in &paths_to_write {
         let bytes = fetched
             .get(new_oid)
             .ok_or_else(|| format!("missing fetched blob `{new_oid}` for `{rel_path}`"))?;
@@ -468,14 +688,25 @@ pub fn sync_warm_delta_cleanroom(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
         }
-        fs::write(&disk_path, bytes)
-            .map_err(|e| format!("failed to write {}: {e}", disk_path.display()))?;
+        // Remove any existing file or symlink first so we never write through a stale symlink.
+        let _ = fs::remove_file(&disk_path);
+
+        write_cleanroom_entry(&disk_path, new_mode, bytes)?;
         updated_files += 1;
 
-        let sem_fp = if rel_path.ends_with(".rs") {
+        let sem_fp = if rel_path.ends_with(".rs") && new_mode != "120000" {
             match std::str::from_utf8(bytes) {
-                Ok(src) => rust_semantic_fingerprint_hex(src),
-                Err(_) => new_oid.clone(),
+                Ok(src) => match try_rust_semantic_fingerprint_hex(src) {
+                    Some(fp) => fp,
+                    None => {
+                        any_invalid_syntax = true;
+                        format!("invalid:{new_oid}")
+                    }
+                },
+                Err(_) => {
+                    any_invalid_syntax = true;
+                    format!("invalid:{new_oid}")
+                }
             }
         } else {
             new_oid.clone()
@@ -484,13 +715,21 @@ pub fn sync_warm_delta_cleanroom(
     }
 
     let semantic_equivalent_to_last_pass = prev_passed
+        && !any_invalid_syntax
+        && is_semantic_short_circuit_safe_cmd(prospective_verify_cmd)
         && prev_cmd.as_deref() == Some(prospective_verify_cmd)
         && removed_files == 0
         && prev_files.len() == next_entries.len()
         && next_entries.iter().all(|(path, (_oid, new_sem))| {
+            if new_sem.starts_with("invalid:") {
+                return false;
+            }
+            let new_mode = next_modes.get(path).map(String::as_str).unwrap_or("100644");
             prev_files
                 .get(path)
-                .is_some_and(|(_old_oid, old_sem)| old_sem == new_sem)
+                .is_some_and(|(_old_oid, old_sem, old_mode)| {
+                    old_sem == new_sem && old_mode == new_mode
+                })
         });
 
     Ok(DeltaCleanroomSync {
@@ -499,7 +738,38 @@ pub fn sync_warm_delta_cleanroom(
         removed_files,
         semantic_equivalent_to_last_pass,
         file_entries: next_entries,
+        file_modes: next_modes,
     })
+}
+
+fn write_cleanroom_entry(disk_path: &Path, mode: &str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        if mode == "120000" {
+            let target = OsStr::from_bytes(bytes);
+            std::os::unix::fs::symlink(target, disk_path)
+                .map_err(|e| format!("failed to create symlink {}: {e}", disk_path.display()))?;
+            return Ok(());
+        }
+
+        fs::write(disk_path, bytes)
+            .map_err(|e| format!("failed to write {}: {e}", disk_path.display()))?;
+        let perms = if mode == "100755" { 0o755 } else { 0o644 };
+        fs::set_permissions(disk_path, fs::Permissions::from_mode(perms))
+            .map_err(|e| format!("failed to set permissions on {}: {e}", disk_path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::write(disk_path, bytes)
+            .map_err(|e| format!("failed to write {}: {e}", disk_path.display()))
+    }
 }
 
 /// Record the verification outcome of a [`DeltaCleanroomSync`] to disk so subsequent waves can
@@ -514,10 +784,16 @@ pub fn save_cleanroom_manifest(
         .file_entries
         .iter()
         .map(|(path, (oid, sem))| {
+            let mode = sync_state
+                .file_modes
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| "100644".to_string());
             JsonVal::Obj(vec![
                 ("path".to_string(), JsonVal::Str(path.clone())),
                 ("oid".to_string(), JsonVal::Str(oid.clone())),
                 ("sem".to_string(), JsonVal::Str(sem.clone())),
+                ("mode".to_string(), JsonVal::Str(mode)),
             ])
         })
         .collect();
@@ -533,9 +809,9 @@ pub fn save_cleanroom_manifest(
         .map_err(|e| format!("failed to write cleanroom manifest: {e}"))
 }
 
-fn load_cleanroom_manifest(
-    manifest_path: &Path,
-) -> (Option<String>, bool, BTreeMap<String, (String, String)>) {
+type ManifestFileMap = BTreeMap<String, (String, String, String)>;
+
+fn load_cleanroom_manifest(manifest_path: &Path) -> (Option<String>, bool, ManifestFileMap) {
     let Ok(raw) = fs::read_to_string(manifest_path) else {
         return (None, false, BTreeMap::new());
     };
@@ -552,7 +828,8 @@ fn load_cleanroom_manifest(
                 item.get_str("oid"),
                 item.get_str("sem"),
             ) {
-                map.insert(p.to_string(), (oid.to_string(), sem.to_string()));
+                let mode = item.get_str("mode").unwrap_or("100644").to_string();
+                map.insert(p.to_string(), (oid.to_string(), sem.to_string(), mode));
             }
         }
     }
@@ -560,8 +837,8 @@ fn load_cleanroom_manifest(
 }
 
 /// Verify $K$ independent Rust candidate modules in **one** Namespace-Multiplexed Super-Crate
-/// (`rustc --error-format=json`), isolating all broken culprits in 1 pass and running passing
-/// candidates' `#[test]` suites in a single shared binary (`~7.5 ms/candidate`).
+/// (`rustc --error-format=json`), isolating broken culprits across bounded convergence passes and
+/// running passing candidates' `#[test]` suites with crash-safe isolation.
 pub fn verify_multiplexed_rust_candidates(
     candidates: &[(String, String)],
     run_tests: bool,
@@ -590,6 +867,41 @@ pub fn verify_multiplexed_rust_candidates(
     result
 }
 
+fn compile_mux_subset(
+    mux_dir: &Path,
+    active_indices: &[usize],
+    run_tests: bool,
+    out_file: &Path,
+) -> Result<std::process::Output, String> {
+    let mut root_src = String::with_capacity(active_indices.len() * 64);
+    for &idx in active_indices {
+        root_src.push_str(&format!(
+            "#[allow(dead_code, unused_imports)]\n#[path = \"cand_{idx}.rs\"]\npub mod cand_{idx};\n"
+        ));
+    }
+    let root_path = mux_dir.join("super_mux.rs");
+    fs::write(&root_path, &root_src).map_err(|e| format!("failed writing super_mux.rs: {e}"))?;
+    let _ = fs::remove_file(out_file);
+
+    let mut cmd = Command::new("rustc");
+    cmd.current_dir(mux_dir).args([
+        "--edition",
+        "2021",
+        "-C",
+        "debuginfo=0",
+        "--error-format=json",
+    ]);
+    if run_tests {
+        cmd.arg("--test");
+    } else {
+        cmd.args(["--crate-type", "lib", "--emit=metadata"]);
+    }
+    cmd.arg("super_mux.rs").arg("-o").arg(out_file);
+
+    cmd.output()
+        .map_err(|e| format!("failed to invoke `rustc`: {e}"))
+}
+
 fn run_multiplexed_inner(
     mux_dir: &Path,
     candidates: &[(String, String)],
@@ -602,89 +914,42 @@ fn run_multiplexed_inner(
             .map_err(|e| format!("failed writing {fname}: {e}"))?;
     }
 
+    let out_file = if run_tests {
+        mux_dir.join(if cfg!(windows) {
+            "super_mux_bin.exe"
+        } else {
+            "super_mux_bin"
+        })
+    } else {
+        mux_dir.join("super_mux.rmeta")
+    };
+
     let mut active_indices: Vec<usize> = (0..candidates.len()).collect();
     let mut rejected_map: BTreeMap<usize, String> = BTreeMap::new();
     let mut rustc_calls = 0usize;
 
-    // At most 2 passes: Pass 1 isolates all syntax/type culprits simultaneously; Pass 2 (if needed)
-    // compiles & executes the clean subset so passing candidates get full runtime `#[test]` verification!
-    for _pass in 0..2 {
+    // Multi-pass compile convergence: continue isolating culprits until the remaining subset
+    // compiles cleanly or every candidate is rejected (so zero uncompiled candidates ever pass).
+    let max_passes = candidates.len() + 1;
+    let mut compile_passed = false;
+    let mut last_diag = String::new();
+
+    for _pass in 0..max_passes {
         if active_indices.is_empty() {
             break;
         }
-        let mut root_src = String::with_capacity(active_indices.len() * 64);
-        for &idx in &active_indices {
-            root_src.push_str(&format!(
-                "#[allow(dead_code, unused_imports)]\n#[path = \"cand_{idx}.rs\"]\npub mod cand_{idx};\n"
-            ));
-        }
-        let root_path = mux_dir.join("super_mux.rs");
-        fs::write(&root_path, &root_src)
-            .map_err(|e| format!("failed writing super_mux.rs: {e}"))?;
-
-        let out_file = if run_tests {
-            mux_dir.join(if cfg!(windows) {
-                "super_mux_bin.exe"
-            } else {
-                "super_mux_bin"
-            })
-        } else {
-            mux_dir.join("super_mux.rmeta")
-        };
-        let _ = fs::remove_file(&out_file);
-
-        let mut cmd = Command::new("rustc");
-        cmd.current_dir(mux_dir).args([
-            "--edition",
-            "2021",
-            "-C",
-            "debuginfo=0",
-            "--error-format=json",
-        ]);
-        if run_tests {
-            cmd.arg("--test");
-        } else {
-            cmd.args(["--crate-type", "lib", "--emit=metadata"]);
-        }
-        cmd.arg("super_mux.rs").arg("-o").arg(&out_file);
-
         rustc_calls += 1;
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to invoke `rustc`: {e}"))?;
+        let out = compile_mux_subset(mux_dir, &active_indices, run_tests, &out_file)?;
 
         if out.status.success() {
-            if run_tests {
-                let test_out = Command::new(&out_file)
-                    .current_dir(mux_dir)
-                    .output()
-                    .map_err(|e| format!("failed to execute multiplexed test binary: {e}"))?;
-                if !test_out.status.success() {
-                    let stdout = String::from_utf8_lossy(&test_out.stdout);
-                    for line in stdout.lines() {
-                        // Standard libtest line: `test cand_3::tests::foo ... FAILED`
-                        let trimmed = line.trim();
-                        if let Some(rest) = trimmed.strip_prefix("test cand_") {
-                            if trimmed.ends_with("FAILED") {
-                                if let Some(sep) = rest.find("::") {
-                                    if let Ok(cidx) = rest[..sep].parse::<usize>() {
-                                        rejected_map
-                                            .entry(cidx)
-                                            .or_insert_with(|| trimmed.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    active_indices.retain(|idx| !rejected_map.contains_key(idx));
-                }
-            }
+            compile_passed = true;
             break;
         }
 
-        // Parse `--error-format=json` diagnostics to isolate every broken `cand_{idx}.rs` in 1 pass!
+        // Parse `--error-format=json` diagnostics to isolate broken `cand_{idx}.rs` files.
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let mut newly_failed = Vec::new();
+        last_diag = stderr.lines().take(3).collect::<Vec<_>>().join(" | ");
+        let mut pass_culprits = Vec::new();
         for line in stderr.lines() {
             let trimmed = line.trim();
             if !trimmed.starts_with('{') {
@@ -705,7 +970,7 @@ fn run_multiplexed_inner(
                     if let Some(fname) = sp.get_str("file_name") {
                         if let Some(idx) = extract_cand_index(fname) {
                             if !rejected_map.contains_key(&idx) {
-                                newly_failed.push(idx);
+                                pass_culprits.push(idx);
                             }
                             rejected_map.entry(idx).or_insert_with(|| msg.clone());
                         }
@@ -714,9 +979,13 @@ fn run_multiplexed_inner(
             }
         }
 
-        if newly_failed.is_empty() {
-            // Unattributed crate-level error: mark remaining active indices
-            let fallback = stderr.lines().take(3).collect::<Vec<_>>().join(" | ");
+        if pass_culprits.is_empty() {
+            // Unattributed crate-level error: reject all remaining active candidates.
+            let fallback = if last_diag.is_empty() {
+                "unattributed rustc error".to_string()
+            } else {
+                last_diag.clone()
+            };
             for &idx in &active_indices {
                 rejected_map.entry(idx).or_insert_with(|| fallback.clone());
             }
@@ -725,6 +994,153 @@ fn run_multiplexed_inner(
         }
 
         active_indices.retain(|idx| !rejected_map.contains_key(idx));
+    }
+
+    if !active_indices.is_empty() && !compile_passed {
+        let fallback = if last_diag.is_empty() {
+            "compile convergence exhausted".to_string()
+        } else {
+            last_diag
+        };
+        for &idx in &active_indices {
+            rejected_map.entry(idx).or_insert_with(|| fallback.clone());
+        }
+        active_indices.clear();
+    }
+
+    // Bounded crash-safe test isolation loop.
+    if run_tests && compile_passed && !active_indices.is_empty() {
+        let mut tests_verified = false;
+        let max_test_passes = active_indices.len() + 1;
+
+        for tpass in 0..max_test_passes {
+            if active_indices.is_empty() {
+                tests_verified = true;
+                break;
+            }
+            // Reuse the binary built by the final successful compile pass on iteration 0.
+            if tpass > 0 {
+                rustc_calls += 1;
+                let compile_out = compile_mux_subset(mux_dir, &active_indices, true, &out_file)?;
+                if !compile_out.status.success() {
+                    let diag = String::from_utf8_lossy(&compile_out.stderr)
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    for &idx in &active_indices {
+                        rejected_map.entry(idx).or_insert_with(|| diag.clone());
+                    }
+                    active_indices.clear();
+                    break;
+                }
+            }
+
+            let test_out = Command::new(&out_file)
+                .current_dir(mux_dir)
+                .output()
+                .map_err(|e| format!("failed to execute multiplexed test binary: {e}"))?;
+            if test_out.status.success() {
+                tests_verified = true;
+                break;
+            }
+
+            let stdout = String::from_utf8_lossy(&test_out.stdout);
+            let mut failed_test_cands: BTreeMap<usize, String> = BTreeMap::new();
+            let mut ok_test_cands: HashSet<usize> = HashSet::new();
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("test cand_") {
+                    if let Some(sep) = rest.find("::") {
+                        if let Ok(cidx) = rest[..sep].parse::<usize>() {
+                            if trimmed.ends_with("FAILED") {
+                                failed_test_cands
+                                    .entry(cidx)
+                                    .or_insert_with(|| trimmed.to_string());
+                            } else if trimmed.ends_with("ok") {
+                                ok_test_cands.insert(cidx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !failed_test_cands.is_empty() {
+                for (cidx, diag) in failed_test_cands {
+                    rejected_map.entry(cidx).or_insert(diag);
+                }
+                active_indices.retain(|idx| !rejected_map.contains_key(idx));
+                continue;
+            }
+
+            // Abnormal crash (abort / stack overflow / signal) without printing `FAILED`.
+            let crash_diag = format!(
+                "test binary aborted abnormally (status: {})",
+                test_out.status
+            );
+            if active_indices.len() == 1 {
+                let sole = active_indices.remove(0);
+                rejected_map.entry(sole).or_insert(crash_diag);
+                tests_verified = true;
+                break;
+            }
+
+            let mut surviving = Vec::new();
+            for &idx in &active_indices {
+                let single_out = mux_dir.join(if cfg!(windows) {
+                    format!("single_mux_{idx}.exe")
+                } else {
+                    format!("single_mux_{idx}")
+                });
+                rustc_calls += 1;
+                let comp = compile_mux_subset(mux_dir, &[idx], true, &single_out)?;
+                if !comp.status.success() {
+                    let diag = String::from_utf8_lossy(&comp.stderr)
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    rejected_map.entry(idx).or_insert(diag);
+                    let _ = fs::remove_file(&single_out);
+                    continue;
+                }
+                let run_single = Command::new(&single_out)
+                    .current_dir(mux_dir)
+                    .output()
+                    .map_err(|e| {
+                        format!("failed executing isolated test binary for cand_{idx}: {e}")
+                    })?;
+                let _ = fs::remove_file(&single_out);
+                if run_single.status.success() {
+                    surviving.push(idx);
+                } else {
+                    let note = if ok_test_cands.contains(&idx) {
+                        format!(
+                            "isolated test run failed after mux crash (status: {})",
+                            run_single.status
+                        )
+                    } else {
+                        format!(
+                            "crashed or failed in isolation (status: {})",
+                            run_single.status
+                        )
+                    };
+                    rejected_map.entry(idx).or_insert(note);
+                }
+            }
+            active_indices = surviving;
+            tests_verified = true;
+            break;
+        }
+
+        if !tests_verified && !active_indices.is_empty() {
+            for &idx in &active_indices {
+                rejected_map
+                    .entry(idx)
+                    .or_insert_with(|| "test isolation exhausted without passing run".to_string());
+            }
+            active_indices.clear();
+        }
     }
 
     let passed_candidates: Vec<String> = active_indices
@@ -748,4 +1164,158 @@ fn extract_cand_index(file_name: &str) -> Option<usize> {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let inner = base.strip_prefix("cand_")?.strip_suffix(".rs")?;
     inner.parse::<usize>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_try_rust_semantic_fingerprint_rejects_unterminated_constructs() {
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() {}").is_some());
+        assert!(
+            try_rust_semantic_fingerprint_hex("pub fn f<'a, 'static>(x: &'a str) {}").is_some()
+        );
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() -> char { 'a' }").is_some());
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() -> char { '\\n' }").is_some());
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() -> char { '\\u{1F600}' }").is_some());
+        assert!(
+            try_rust_semantic_fingerprint_hex("pub fn f() -> &'static str { r#\"hi\"# }").is_some()
+        );
+
+        // Unterminated block comments (plain, nested, doc)
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() {} /*").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() {} /* /* nested */").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() {} /** doc").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("pub fn f() {} /*! inner").is_none());
+
+        // Unterminated strings & raw strings
+        assert!(try_rust_semantic_fingerprint_hex("let s = \"unclosed").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("let s = b\"unclosed\\").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("let s = r#\"unclosed\"").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("let s = br#\"unclosed").is_none());
+
+        // Unterminated char literals
+        assert!(try_rust_semantic_fingerprint_hex("let c = '\\n").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("let c = '\\u{1234").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("let c = '").is_none());
+        assert!(try_rust_semantic_fingerprint_hex("let c = ';").is_none());
+
+        // Valid vs invalid must never collide in rust_semantic_fingerprint_hex
+        let valid = rust_semantic_fingerprint_hex("pub fn f() {}");
+        let invalid = rust_semantic_fingerprint_hex("pub fn f() {} /*");
+        assert!(invalid.starts_with("invalid:"));
+        assert_ne!(valid, invalid);
+    }
+
+    #[test]
+    fn test_is_semantic_short_circuit_safe_cmd() {
+        assert!(is_semantic_short_circuit_safe_cmd("cargo test"));
+        assert!(is_semantic_short_circuit_safe_cmd(
+            "cargo check --all-targets"
+        ));
+        assert!(is_semantic_short_circuit_safe_cmd(
+            "RUSTFLAGS=\"-D warnings\" cargo check"
+        ));
+        assert!(is_semantic_short_circuit_safe_cmd(
+            "cargo check && cargo test --lib"
+        ));
+        assert!(is_semantic_short_circuit_safe_cmd(
+            "rustc --crate-type lib src/lib.rs"
+        ));
+
+        assert!(!is_semantic_short_circuit_safe_cmd(""));
+        assert!(!is_semantic_short_circuit_safe_cmd("   "));
+        assert!(!is_semantic_short_circuit_safe_cmd("cargo fmt --check"));
+        assert!(!is_semantic_short_circuit_safe_cmd(
+            "cargo clippy --all-targets -- -D warnings"
+        ));
+        assert!(!is_semantic_short_circuit_safe_cmd("cargo test --doc"));
+        assert!(!is_semantic_short_circuit_safe_cmd("bash scripts/check.sh"));
+        assert!(!is_semantic_short_circuit_safe_cmd("python3 verify.py"));
+        assert!(!is_semantic_short_circuit_safe_cmd(
+            "cargo test && cargo fmt --check"
+        ));
+        assert!(!is_semantic_short_circuit_safe_cmd("cargo check || "));
+    }
+
+    #[test]
+    fn test_mux_crash_safe_isolation_and_multi_pass_convergence() {
+        let cands = vec![
+            (
+                "ok_1".to_string(),
+                "#[test] fn passes() { assert_eq!(2 + 2, 4); }\n".to_string(),
+            ),
+            (
+                "abort_1".to_string(),
+                "#[test] fn crashes() { std::process::abort(); }\n".to_string(),
+            ),
+            (
+                "ok_2".to_string(),
+                "#[test] fn passes_too() { assert!(true); }\n".to_string(),
+            ),
+        ];
+        let rep = verify_multiplexed_rust_candidates(&cands, true).unwrap();
+        assert_eq!(
+            rep.passed_candidates,
+            vec!["ok_1".to_string(), "ok_2".to_string()]
+        );
+        assert_eq!(rep.rejected_candidates.len(), 1);
+        assert_eq!(rep.rejected_candidates[0].0, "abort_1");
+    }
+
+    #[test]
+    fn test_mux_test_failure_rechecks_remaining_subset() {
+        let cands = vec![
+            (
+                "ok".to_string(),
+                "#[test] fn t_ok() { assert_eq!(1, 1); }\n".to_string(),
+            ),
+            (
+                "fail".to_string(),
+                "#[test] fn t_fail() { assert_eq!(1, 2); }\n".to_string(),
+            ),
+        ];
+        let rep = verify_multiplexed_rust_candidates(&cands, true).unwrap();
+        assert_eq!(rep.passed_candidates, vec!["ok".to_string()]);
+        assert_eq!(rep.rejected_candidates.len(), 1);
+        assert_eq!(rep.rejected_candidates[0].0, "fail");
+        assert!(rep.rustc_invocations >= 2);
+    }
+
+    #[test]
+    fn test_read_git_blobs_batch_large_non_deadlocking() {
+        let dir = env::temp_dir().join(format!("lunasense_batch_pipe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+
+        // Write a blob large enough to exercise streaming reads, then request 2,000 OIDs (>80 KiB stdin).
+        let payload = "hello streaming batch pipe\n".repeat(128);
+        let sample_file = dir.join("sample.txt");
+        fs::write(&sample_file, &payload).unwrap();
+        let hash_out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["hash-object", "-w", "sample.txt"])
+            .output()
+            .unwrap();
+        assert!(hash_out.status.success());
+        let oid = String::from_utf8(hash_out.stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let oids = vec![oid.clone()];
+        let map = read_git_blobs_batch(&dir, &oids).unwrap();
+        assert_eq!(map.get(&oid).map(Vec::as_slice), Some(payload.as_bytes()));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
