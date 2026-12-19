@@ -7,8 +7,8 @@
 
 use crate::blast::{HypotheticalChange, WhatIfConfig};
 use crate::blitz::{
-    blitz_report_to_json, pack_report_to_json, run_blitz, run_pack, BlitzConfig,
-    BlitzResponseInput, PackTarget,
+    blitz_report_to_json, pack_report_to_json, parse_luna_patches, run_blitz, run_pack,
+    BlitzConfig, BlitzResponseInput, PackTarget,
 };
 use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::GateDecision;
@@ -565,25 +565,70 @@ impl McpServer {
                     .get("responses")
                     .and_then(JsonVal::as_arr)
                     .ok_or("missing `responses` array")?;
+                // Enforce active Space leases and fencing tokens so MCP callers cannot bypass
+                // exclusive worker ownership held in `AgentGitSpace`.
+                let status = self.space.status_json();
+                let active_leases: Vec<(String, u64, Vec<String>)> = status
+                    .get("leases")
+                    .and_then(JsonVal::as_arr)
+                    .map(|leases| {
+                        leases
+                            .iter()
+                            .filter_map(|l| {
+                                let owner = l.get_str("agent_id")?.to_string();
+                                let tok = l.get_u64("fencing_token").unwrap_or(0);
+                                let paths = l.get_str_vec("file_paths");
+                                Some((owner, tok, paths))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let mut responses = Vec::with_capacity(arr.len());
                 for item in arr {
                     let agent_id = item
                         .get_str("agent_id")
                         .ok_or("missing `agent_id`")?
                         .to_string();
+                    let provided_token = item.get_u64("fencing_token");
                     let raw_text = item
                         .get_str("raw_text")
                         .or_else(|| item.get_str("patch"))
                         .ok_or("missing `raw_text`")?
                         .to_string();
+
+                    if !active_leases.is_empty() {
+                        if let Ok(parsed) = parse_luna_patches(&agent_id, &raw_text) {
+                            for ap in &parsed {
+                                let target_path = ap.op.file_path();
+                                for (owner, lease_tok, leased_paths) in &active_leases {
+                                    if leased_paths.iter().any(|p| p == target_path) {
+                                        if owner != &agent_id {
+                                            return Err(format!(
+                                                "lease violation: `{target_path}` is exclusively leased by `{owner}` (rejected `{agent_id}`)"
+                                            ));
+                                        }
+                                        if provided_token != Some(*lease_tok) {
+                                            return Err(format!(
+                                                "fencing token mismatch for `{agent_id}` on leased `{target_path}` (expected {lease_tok})"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     responses.push(BlitzResponseInput { agent_id, raw_text });
                 }
+                let branch = args.get_str("branch").unwrap_or("HEAD").to_string();
+                let default_sync = branch == "HEAD";
                 let cfg = BlitzConfig {
-                    branch: args.get_str("branch").unwrap_or("HEAD").to_string(),
+                    branch,
                     partial: args.get_bool("partial").unwrap_or(true),
                     fast_rmeta: args.get_bool("fast_rmeta").unwrap_or(true),
                     verify_cmd: args.get_str("verify_cmd").map(|s| s.to_string()),
-                    sync_worktree: args.get_bool("sync_worktree").unwrap_or(false),
+                    sync_worktree: args.get_bool("sync_worktree").unwrap_or(default_sync),
                     strict_clean_worktree: args.get_bool("strict_clean_worktree").unwrap_or(true),
                     commit_message: args.get_str("commit_message").map(|s| s.to_string()),
                 };

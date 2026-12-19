@@ -1761,6 +1761,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
 fn cmd_blitz(args: &[String]) -> Result<(), String> {
     let mut repo_dir = PathBuf::from(".");
     let mut cfg = BlitzConfig::default();
+    let mut explicit_sync: Option<bool> = None;
     let mut responses: Vec<BlitzResponseInput> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -1786,7 +1787,8 @@ fn cmd_blitz(args: &[String]) -> Result<(), String> {
             "--no-partial" => cfg.partial = false,
             "--fast-rmeta" => cfg.fast_rmeta = true,
             "--no-fast-rmeta" => cfg.fast_rmeta = false,
-            "--sync-worktree" => cfg.sync_worktree = true,
+            "--sync-worktree" => explicit_sync = Some(true),
+            "--no-sync-worktree" => explicit_sync = Some(false),
             "--strict-clean-worktree" => cfg.strict_clean_worktree = true,
             "--no-strict-clean-worktree" => cfg.strict_clean_worktree = false,
             "--response" => {
@@ -1831,6 +1833,7 @@ fn cmd_blitz(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    cfg.sync_worktree = explicit_sync.unwrap_or_else(|| cfg.branch == "HEAD");
     let rep = run_blitz(&repo_dir, &responses, &cfg)?;
     println!("{}", format_blitz_report_json_string(&rep));
     Ok(())

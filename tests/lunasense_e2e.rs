@@ -3624,3 +3624,242 @@ fn blitz_mcp_space_pack_and_space_blitz_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blitz_regression_guards_security_branches_features_and_cleanroom_tests() {
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_blitz_reg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+
+    // Crate with default feature + integration test in `tests/`
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"reg_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = [\"metrics\"]\nmetrics = []\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn alpha(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn beta(x: i32) -> i32 {
+    x + 2
+}
+
+#[cfg(feature = "metrics")]
+pub fn metric_count() -> u32 {
+    10
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tests/integration.rs"),
+        "#[test]\nfn check_alpha() { assert!(reg_demo::alpha(1) >= 2); }\n",
+    )
+    .unwrap();
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&dir, &["init", "-q"]);
+    run_git(&dir, &["add", "."]);
+    run_git(&dir, &["commit", "-q", "-m", "init"]);
+
+    // Create a `topic` branch with a unique `beta` change, then switch back to initial branch
+    let main_branch = run_git(&dir, &["symbolic-ref", "--short", "HEAD"]);
+    run_git(&dir, &["checkout", "-q", "-b", "topic"]);
+    let topic_lib = std::fs::read_to_string(dir.join("src/lib.rs"))
+        .unwrap()
+        .replace("x + 2", "x + 200");
+    std::fs::write(dir.join("src/lib.rs"), &topic_lib).unwrap();
+    run_git(&dir, &["add", "src/lib.rs"]);
+    run_git(&dir, &["commit", "-q", "-m", "topic beta"]);
+    run_git(&dir, &["checkout", "-q", &main_branch]);
+    let main_head_before = run_git(&dir, &["rev-parse", "HEAD"]);
+
+    // Bug #1: `--branch topic` + `--sync-worktree` must fail closed without touching `main` or `topic`
+    let bad_sync = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::alpha { pub fn alpha(x: i32) -> i32 { x + 5 } }"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "topic".to_string(),
+            sync_worktree: true,
+            ..Default::default()
+        },
+    );
+    assert!(bad_sync.is_err());
+    assert_eq!(run_git(&dir, &["rev-parse", "HEAD"]), main_head_before);
+
+    // Bug #2 & #6: `--branch topic` (`sync_worktree: false`) reads `topic`'s tree, preserves
+    // `topic`'s `x + 200`, falls back to `cargo-check-offline` due to `[features]`, and leaves `main` untouched
+    let topic_rep = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::alpha { pub fn alpha(x: i32) -> i32 { x + 5 } }"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "topic".to_string(),
+            sync_worktree: false,
+            ..Default::default()
+        },
+    )
+    .expect("non-checked-out branch blitz");
+    assert_eq!(topic_rep.verification_mode, "cargo-check-offline");
+    assert_eq!(run_git(&dir, &["rev-parse", "HEAD"]), main_head_before);
+    let topic_blob = run_git(&dir, &["show", "topic:src/lib.rs"]);
+    assert!(topic_blob.contains("x + 5"));
+    assert!(topic_blob.contains("x + 200"));
+
+    // Bug #6: Broken code inside `#[cfg(feature = "metrics")]` must be caught by offline cargo check
+    let feat_bug = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_feat".to_string(),
+            raw_text: "@replace src/lib.rs::metric_count { #[cfg(feature = \"metrics\")] pub fn metric_count() -> u32 { \"bad\" } }".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            partial: false,
+            ..Default::default()
+        },
+    );
+    assert!(feat_bug.is_err());
+
+    // Bug #3: Cleanroom contains `tests/integration.rs`, so breaking `alpha(1) >= 2` fails `--verify`
+    let int_fail = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_int".to_string(),
+            raw_text: "@replace src/lib.rs::alpha { pub fn alpha(_x: i32) -> i32 { 0 } }"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            partial: false,
+            verify_cmd: Some("cargo test --offline --all-targets --quiet".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(int_fail.is_err());
+
+    // Bug #4: `@new_file` targeting an existing file in commit tree must be rejected
+    let overwrite_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_nf".to_string(),
+            raw_text: "@new_file src/lib.rs { pub fn clobber() {} }".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            partial: false,
+            ..Default::default()
+        },
+    );
+    assert!(overwrite_err.is_err());
+
+    // Bug #7: Two consecutive default `run_blitz` calls succeed without leaving dirty index
+    let r1 = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::alpha { pub fn alpha(x: i32) -> i32 { x + 11 } }"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig::default(),
+    )
+    .expect("first default blitz");
+    assert!(r1.ok);
+    let r2 = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w2".to_string(),
+            raw_text: "@replace src/lib.rs::beta { pub fn beta(x: i32) -> i32 { x + 22 } }"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig::default(),
+    )
+    .expect("second consecutive default blitz");
+    assert!(r2.ok);
+
+    // Security #9, #12, #13: build.rs / Cargo.toml / target/** / control-char injection blocked
+    assert!(lunasense::validate_blitz_patch_path("build.rs").is_err());
+    assert!(lunasense::validate_blitz_patch_path("Cargo.toml").is_err());
+    assert!(lunasense::validate_blitz_patch_path(".cargo/config.toml").is_err());
+    assert!(lunasense::validate_blitz_patch_path("target/debug/deps/x.rlib").is_err());
+    assert!(
+        lunasense::validate_blitz_patch_path("src/a.rs\n100644 blob deadbeef\tsrc/b.rs").is_err()
+    );
+    assert!(lunasense::validate_blitz_patch_path("src/a.rs\tsrc/b.rs").is_err());
+
+    // Security #10: MCP `space_blitz` enforces active leases & fencing tokens
+    let space = std::sync::Arc::new(
+        lunasense::AgentGitSpace::open_or_init(&dir, &main_branch).expect("open_or_init"),
+    );
+    let mcp = lunasense::McpServer::new(space, None);
+    let claim_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":76,"method":"tools/call","params":{"name":"space_claim","arguments":{"agent_id":"owner-agent","module_id":"mod-lib","file_paths":["src/lib.rs"],"owned_symbols":["alpha"],"goal":"own lib"}}}"#,
+        )
+        .expect("space_claim");
+    assert!(claim_resp.contains("fencing_token"));
+    let unauth_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"space_blitz","arguments":{"responses":[{"agent_id":"intruder","raw_text":"@replace src/lib.rs::alpha { pub fn alpha(x: i32) -> i32 { x + 999 } }"}]}}}"#,
+        )
+        .expect("unauth space_blitz");
+    assert!(unauth_resp.contains("lease violation"));
+
+    // Security #11 (Unix): `run_pack` refuses symlink escape outside repo
+    #[cfg(unix)]
+    {
+        let outside =
+            std::env::temp_dir().join(format!("lunasense_outside_{}.rs", std::process::id()));
+        std::fs::write(&outside, "pub fn secret() -> i32 { 42 }\n").unwrap();
+        let link = dir.join("src/leak.rs");
+        let _ = std::os::unix::fs::symlink(&outside, &link);
+        let leak_res = lunasense::run_pack(
+            &dir,
+            &[lunasense::PackTarget {
+                agent_id: "w_leak".to_string(),
+                file_path: "src/leak.rs".to_string(),
+                symbol: "secret".to_string(),
+                instruction: "read".to_string(),
+            }],
+        );
+        assert!(leak_res.is_err());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

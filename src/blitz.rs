@@ -3,17 +3,21 @@
 //! Eliminates multi-turn subagent tool loops and whole-file lease serialization on large hub
 //! files via three composable stages:
 //!
-//! 1. [`run_pack`]: Scans Rust source files with a zero-dependency lexical state machine,
-//!    extracts exact `Type::fn_name` byte spans (`attr_start..byte_end`), and emits compact
-//!    self-contained Zero-Tool 1-Turn subagent prompt packets.
+//! 1. [`run_pack`]: Scans Rust source files with a zero-dependency lexical state machine
+//!    (rejecting symlinks and out-of-repo escapes), extracts exact `Type::fn_name` byte spans
+//!    (`attr_start..byte_end`), and emits compact self-contained Zero-Tool 1-Turn subagent prompt
+//!    packets.
 //! 2. [`parse_luna_patches`]: Parses `@replace`, `@insert_after`, `@file_header`, and
 //!    `@new_file` patch blocks directly from pure-text LLM responses (inside or outside Markdown
-//!    code fences) using the same string/comment/raw-string-aware brace matcher.
-//! 3. [`run_blitz`]: Synthesizes disjoint intra-file symbol edits in one `O(|file|)` pass per
-//!    file, tracks per-agent synthesized line ranges ([`LineAttribution`]), verifies in a
-//!    same-filesystem hardlink-seeded Cleanroom (or fast `lib*.rmeta` RAM/temp check), isolates
-//!    only broken functions while promoting healthy sibling functions in the **same file**, and
-//!    commits atomically through Git's object store.
+//!    code fences) while blocking path traversal, control characters, `.git/`, `target/`, and
+//!    build-script/manifest execution vectors (`build.rs`, `Cargo.toml`, `Cargo.lock`, `.cargo/`).
+//! 3. [`run_blitz`]: Reads base files directly from the resolved target branch commit
+//!    (`parent_oid`), synthesizes disjoint intra-file symbol edits in one `O(|file|)` pass per
+//!    file, checks out the full `parent_oid` tree into a per-batch isolated Cleanroom (auto-cleaned
+//!    on drop) with unlinked-before-write protection, verifies via offline `cargo check --offline`
+//!    or safe `lib*.rmeta` check, isolates only broken functions while promoting healthy sibling
+//!    functions in the **same file**, and commits atomically via NUL-delimited Git index plumbing
+//!    with CAS `update-ref` and strict branch/worktree guards.
 
 use crate::daemon::escape_json;
 use crate::json::JsonVal;
@@ -22,7 +26,34 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static BLITZ_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_unique_nonce() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = BLITZ_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{}_{}", std::process::id(), ts, seq)
+}
+
+/// RAII cleanup guard ensuring every per-batch Cleanroom directory is removed on exit/error.
+struct CleanroomGuard(PathBuf);
+
+impl CleanroomGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CleanroomGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 /// A lexically extracted Rust function or method span inside a source file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +135,18 @@ pub enum BlitzPatchOp {
     },
 }
 
+impl BlitzPatchOp {
+    /// Return the normalized repository-relative file path targeted by this patch.
+    pub fn file_path(&self) -> &str {
+        match self {
+            BlitzPatchOp::Replace { file_path, .. }
+            | BlitzPatchOp::InsertAfter { file_path, .. }
+            | BlitzPatchOp::FileHeader { file_path, .. }
+            | BlitzPatchOp::NewFile { file_path, .. } => file_path,
+        }
+    }
+}
+
 /// A parsed patch attributed to a specific subagent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPatch {
@@ -157,7 +200,7 @@ impl Default for BlitzConfig {
             partial: true,
             fast_rmeta: true,
             verify_cmd: None,
-            sync_worktree: false,
+            sync_worktree: true,
             strict_clean_worktree: true,
             commit_message: None,
         }
@@ -177,12 +220,23 @@ pub struct BlitzReport {
     pub verification_mode: String,
 }
 
-/// Validate a repository-relative path to block traversal, absolute paths, and `.git/` writes.
+/// Validate a repository-relative path to block traversal, absolute paths, control characters
+/// (preventing `git update-index` line/tab injection), `.git/`, and `target/` writes.
 pub fn validate_repo_rel_path(raw: &str) -> Result<String, String> {
-    let norm = raw.trim().replace('\\', "/");
-    if norm.is_empty() {
-        return Err("empty file path in blitz patch".to_string());
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(format!(
+            "invalid file path `{raw}`: empty or leading/trailing whitespace"
+        ));
     }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\n' | '\r' | '\t' | '\0' | '"' | '\''))
+    {
+        return Err(format!(
+            "invalid file path `{raw}`: control or quote characters are not allowed"
+        ));
+    }
+    let norm = raw.replace('\\', "/");
     let p = Path::new(&norm);
     if p.is_absolute() {
         return Err(format!("absolute path `{norm}` is not allowed"));
@@ -194,7 +248,7 @@ pub fn validate_repo_rel_path(raw: &str) -> Result<String, String> {
                 let s = seg
                     .to_str()
                     .ok_or_else(|| format!("non-UTF-8 path segment in `{norm}`"))?;
-                if s == ".git" {
+                if s.eq_ignore_ascii_case(".git") {
                     return Err(format!("path `{norm}` cannot target `.git`"));
                 }
                 parts.push(s);
@@ -211,13 +265,63 @@ pub fn validate_repo_rel_path(raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+/// Reject patch writes to host-execution or build-artifact paths (`build.rs`, `Cargo.toml`,
+/// `Cargo.lock`, `.cargo/**`, `rust-toolchain*`, `target/**`) so untrusted subagent patches cannot
+/// execute arbitrary build scripts or overwrite hardlinked host artifacts during cleanroom checks.
+pub fn validate_blitz_patch_path(raw: &str) -> Result<String, String> {
+    let norm = validate_repo_rel_path(raw)?;
+    let lower = norm.to_ascii_lowercase();
+    let first_seg = lower.split('/').next().unwrap_or("");
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+
+    if first_seg == "target"
+        || first_seg == ".cargo"
+        || file_name == "build.rs"
+        || file_name == "cargo.toml"
+        || file_name == "cargo.lock"
+        || file_name.starts_with("rust-toolchain")
+    {
+        return Err(format!(
+            "security guard blocked blitz patch to build/artifact path `{norm}`"
+        ));
+    }
+    Ok(norm)
+}
+
+/// Read a repository file for [`run_pack`], refusing any symlink traversal or escape outside
+/// `canon_repo`.
+fn read_repo_file_no_symlink(
+    canon_repo: &Path,
+    repo_root: &Path,
+    rel: &str,
+) -> Result<String, String> {
+    // Walk every path component from `repo_root` and reject any symlink component
+    let mut cur = repo_root.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        let meta =
+            fs::symlink_metadata(&cur).map_err(|e| format!("failed to stat `{rel}`: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "security guard refused symlink component in `{rel}`"
+            ));
+        }
+    }
+    let canon_file =
+        fs::canonicalize(&cur).map_err(|e| format!("failed to canonicalize `{rel}`: {e}"))?;
+    if !canon_file.starts_with(canon_repo) {
+        return Err(format!(
+            "security guard blocked path `{rel}` escaping repository root"
+        ));
+    }
+    fs::read_to_string(&canon_file).map_err(|e| format!("failed to read `{rel}`: {e}"))
+}
+
 fn byte_offset_to_line(src: &str, offset: usize) -> usize {
     let clamped = offset.min(src.len());
     src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
-/// Advance past a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`) if present at `i`.
-/// Returns `Some(next_index)` if matched.
 fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
     let is_r = b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#');
@@ -251,12 +355,9 @@ fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
     Some(n)
 }
 
-/// Advance past a single Rust comment, string, raw string, or char literal at `i`.
-/// Returns `Some(next_index)` if a non-code token was consumed.
 fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
     let c = b[i];
-    // Line comment
     if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
         let mut p = i + 2;
         while p < n && b[p] != b'\n' {
@@ -264,7 +365,6 @@ fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
         }
         return Some(p);
     }
-    // Nested block comment
     if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
         let mut depth = 1usize;
         let mut p = i + 2;
@@ -281,11 +381,9 @@ fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
         }
         return Some(p);
     }
-    // Raw string / raw byte string
     if let Some(next) = try_skip_raw_string(b, i) {
         return Some(next);
     }
-    // Regular string or byte string
     if c == b'"' || (c == b'b' && i + 1 < n && b[i + 1] == b'"') {
         let mut p = if c == b'b' { i + 2 } else { i + 1 };
         while p < n {
@@ -299,7 +397,6 @@ fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
         }
         return Some(n);
     }
-    // Char literal vs lifetime
     if c == b'\'' || (c == b'b' && i + 1 < n && b[i + 1] == b'\'') {
         let q = if c == b'b' { i + 1 } else { i };
         if q + 2 < n && b[q + 1] != b'\\' && b[q + 2] == b'\'' {
@@ -333,9 +430,7 @@ pub fn extract_symbol_spans(rel_path: &str, src: &str) -> Vec<SymbolSpan> {
     let mut bracket_depth: i32 = 0;
     let mut angle_depth: i32 = 0;
 
-    // (target_type, optional_trait_name, impl_body_brace_depth)
     let mut current_impl: Option<(String, Option<String>, i32)> = None;
-    // (qualified_name, trait_qualified_name, attr_start, sig_start, expected_close_depth)
     let mut pending_fn: Option<(String, Option<String>, usize, usize, i32)> = None;
 
     let mut impl_header_active = false;
@@ -364,7 +459,6 @@ pub fn extract_symbol_spans(rel_path: &str, src: &str) -> Vec<SymbolSpan> {
                     .as_ref()
                     .is_some_and(|(_, _, d)| *d == brace_depth));
 
-        // Capture leading outer attributes `#[...]` at item scope
         if at_item_scope
             && pending_fn.is_none()
             && !impl_header_active
@@ -437,7 +531,6 @@ pub fn extract_symbol_spans(rel_path: &str, src: &str) -> Vec<SymbolSpan> {
                         if ident == "for" {
                             impl_saw_for = true;
                         } else if ident == "where" {
-                            // Stop updating type names after `where` clause starts
                             angle_depth = 1_000_000;
                         } else if !matches!(ident, "dyn" | "const" | "mut" | "crate" | "super") {
                             if impl_saw_for {
@@ -529,7 +622,6 @@ pub fn extract_symbol_spans(rel_path: &str, src: &str) -> Vec<SymbolSpan> {
             angle_depth = 0;
             if let Some((_, _, _, _, fn_depth)) = pending_fn {
                 if brace_depth == fn_depth {
-                    // Trait method declaration without body
                     pending_fn = None;
                 }
             }
@@ -610,11 +702,20 @@ pub fn find_symbol_span<'a>(
     }
 }
 
-/// Collect all `.rs` files under `<repo_root>/src` (sorted deterministically).
-fn collect_rust_src_files(repo_root: &Path) -> Result<BTreeMap<String, String>, String> {
+/// Collect all non-symlink `.rs` files under `<repo_root>/src` (sorted deterministically).
+fn collect_rust_src_files(
+    canon_repo: &Path,
+    repo_root: &Path,
+) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     let src_dir = repo_root.join("src");
     if !src_dir.is_dir() {
+        return Ok(out);
+    }
+    if fs::symlink_metadata(&src_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
         return Ok(out);
     }
     let mut stack = vec![src_dir];
@@ -623,14 +724,19 @@ fn collect_rust_src_files(repo_root: &Path) -> Result<BTreeMap<String, String>, 
             fs::read_dir(&dir).map_err(|e| format!("failed to read `{}`: {e}", dir.display()))?;
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
                 if let Ok(rel) = p.strip_prefix(repo_root) {
                     let rel_posix = rel.to_string_lossy().replace('\\', "/");
-                    let content = fs::read_to_string(&p)
-                        .map_err(|e| format!("failed to read `{rel_posix}`: {e}"))?;
-                    out.insert(rel_posix, content);
+                    let txt = read_repo_file_no_symlink(canon_repo, repo_root, &rel_posix)?;
+                    out.insert(rel_posix, txt);
                 }
             }
         }
@@ -645,15 +751,14 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     if targets.is_empty() {
         return Err("`pack` requires at least one target".to_string());
     }
+    let canon_repo = fs::canonicalize(repo_root)
+        .map_err(|e| format!("failed to canonicalize repo `{}`: {e}", repo_root.display()))?;
 
-    let mut files = collect_rust_src_files(repo_root)?;
-    // Also load any explicitly targeted `.rs` files outside `src/` (e.g. `tests/*.rs`)
+    let mut files = collect_rust_src_files(&canon_repo, repo_root)?;
     for t in targets {
         let rel = validate_repo_rel_path(&t.file_path)?;
         if let std::collections::btree_map::Entry::Vacant(ent) = files.entry(rel) {
-            let abs = repo_root.join(ent.key());
-            let txt = fs::read_to_string(&abs)
-                .map_err(|e| format!("failed to read target file `{}`: {e}", ent.key()))?;
+            let txt = read_repo_file_no_symlink(&canon_repo, repo_root, ent.key())?;
             ent.insert(txt);
         }
     }
@@ -682,7 +787,6 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
         let sp = find_symbol_span(file_spans, &rel, &t.symbol)?;
 
         let current_source = src[sp.attr_start..sp.byte_end].to_string();
-        // Compact 1-hop sibling signature context from the same file (capped at 16 signatures)
         let contract_context: Vec<String> = file_spans
             .iter()
             .filter(|other| other.qualified_name != sp.qualified_name)
@@ -750,8 +854,6 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     })
 }
 
-/// Find the matching closing `}` for an opening `{` at `open_brace_idx`, ignoring Rust comments,
-/// strings, raw strings, and char literals.
 fn find_matching_brace(src: &str, open_brace_idx: usize) -> Option<usize> {
     let b = src.as_bytes();
     let n = b.len();
@@ -815,8 +917,7 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
                         "agent `{agent_id}`: unclosed `{{` block for `{kind} {target_spec}`"
                     ));
                 };
-                let inner_raw = &raw_text[open_idx + 1..close_idx];
-                let inner = inner_raw.trim().to_string();
+                let inner = raw_text[open_idx + 1..close_idx].trim().to_string();
 
                 let op = match kind {
                     "@replace" => {
@@ -825,7 +926,7 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
                                 "agent `{agent_id}`: `@replace` target `{target_spec}` must be `<file>::<symbol>`"
                             )
                         })?;
-                        let fp = validate_repo_rel_path(fp_raw)?;
+                        let fp = validate_blitz_patch_path(fp_raw)?;
                         let sym = sym_raw.trim().to_string();
                         if sym.is_empty() {
                             return Err(format!("agent `{agent_id}`: empty symbol in `@replace`"));
@@ -842,7 +943,7 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
                                 "agent `{agent_id}`: `@insert_after` target `{target_spec}` must be `<file>::<symbol>`"
                             )
                         })?;
-                        let fp = validate_repo_rel_path(fp_raw)?;
+                        let fp = validate_blitz_patch_path(fp_raw)?;
                         let sym = sym_raw.trim().to_string();
                         if sym.is_empty() {
                             return Err(format!(
@@ -856,14 +957,14 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
                         }
                     }
                     "@file_header" => {
-                        let fp = validate_repo_rel_path(target_spec)?;
+                        let fp = validate_blitz_patch_path(target_spec)?;
                         BlitzPatchOp::FileHeader {
                             file_path: fp,
                             body: inner,
                         }
                     }
                     "@new_file" => {
-                        let fp = validate_repo_rel_path(target_spec)?;
+                        let fp = validate_blitz_patch_path(target_spec)?;
                         BlitzPatchOp::NewFile {
                             file_path: fp,
                             body: inner,
@@ -891,10 +992,29 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
     Ok(out)
 }
 
+/// Check whether `candidate_path` collides with any existing path or directory prefix in `tree_paths`.
+fn collides_with_existing_tree(candidate_path: &str, tree_paths: &BTreeSet<String>) -> bool {
+    if tree_paths.contains(candidate_path) {
+        return true;
+    }
+    let as_dir_prefix = format!("{candidate_path}/");
+    for existing in tree_paths {
+        if existing.starts_with(&as_dir_prefix) {
+            return true;
+        }
+        let existing_as_dir = format!("{existing}/");
+        if candidate_path.starts_with(&existing_as_dir) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Synthesize a set of disjoint intra-file patches into complete file contents + per-agent line
 /// attribution table.
 fn synthesize_patches(
     base_files: &BTreeMap<String, String>,
+    tree_paths: &BTreeSet<String>,
     patches: &[&AgentPatch],
 ) -> Result<(BTreeMap<String, String>, Vec<LineAttribution>), String> {
     let mut header_edits: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
@@ -917,6 +1037,11 @@ fn synthesize_patches(
                     .push((p.agent_id.as_str(), body.as_str()));
             }
             BlitzPatchOp::NewFile { file_path, body } => {
+                if collides_with_existing_tree(file_path, tree_paths) {
+                    return Err(format!(
+                        "`@new_file` collision: `{file_path}` already exists in target commit tree"
+                    ));
+                }
                 if new_files.contains_key(file_path) {
                     return Err(format!("duplicate `@new_file` collision on `{file_path}`"));
                 }
@@ -925,10 +1050,18 @@ fn synthesize_patches(
         }
     }
 
+    // Reject `@new_file` colliding with same-batch edits on the same path
+    for nf in new_files.keys() {
+        if span_edits_by_file.contains_key(nf) || header_edits.contains_key(nf) {
+            return Err(format!(
+                "`@new_file` collision: `{nf}` also targeted by existing-file patch in same batch"
+            ));
+        }
+    }
+
     let mut modified: BTreeMap<String, String> = BTreeMap::new();
     let mut attrs: Vec<LineAttribution> = Vec::new();
 
-    // 1. Handle `@new_file`
     for (fpath, (aid, body)) in new_files {
         let mut content = body.to_string();
         if !content.ends_with('\n') {
@@ -945,7 +1078,6 @@ fn synthesize_patches(
         modified.insert(fpath, content);
     }
 
-    // 2. Handle existing files with `@file_header`, `@replace`, `@insert_after`
     let mut touched_existing: BTreeSet<String> = BTreeSet::new();
     for k in header_edits.keys() {
         touched_existing.insert(k.clone());
@@ -957,10 +1089,9 @@ fn synthesize_patches(
     for fpath in touched_existing {
         let orig = base_files
             .get(&fpath)
-            .ok_or_else(|| format!("target file `{fpath}` does not exist in repository"))?;
+            .ok_or_else(|| format!("target file `{fpath}` does not exist in target commit"))?;
         let spans = extract_symbol_spans(&fpath, orig);
 
-        // Build ordered byte edits: (start, end, is_insert, replacement_text, agent_id, op_label)
         let mut edits: Vec<(usize, usize, bool, String, String, String)> = Vec::new();
         let mut replaced_syms: HashSet<String> = HashSet::new();
 
@@ -1012,10 +1143,8 @@ fn synthesize_patches(
             }
         }
 
-        // Sort: by start byte, with replacements before insertions at the exact same offset
         edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
-        // Verify disjointness across edits
         let mut prev_end = 0usize;
         for (s, e, is_ins, _, _, label) in &edits {
             if !*is_ins && *s < prev_end {
@@ -1029,7 +1158,6 @@ fn synthesize_patches(
         let mut out = String::with_capacity(orig.len() + 1024);
         let mut cur_line = 1usize;
 
-        // Prepend `@file_header` edits (placed right after leading `#![...]` inner attributes / `//!` doc comments)
         let header_insert_pos = find_header_insert_offset(orig);
         let mut cursor = 0usize;
 
@@ -1101,7 +1229,6 @@ fn find_header_insert_offset(src: &str) -> usize {
     offset
 }
 
-/// Recursively hardlink `src` into `dst` (same-FS zero-byte copy). Silently skips entries on error.
 fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.is_dir() {
         return Ok(());
@@ -1120,11 +1247,25 @@ fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse `(package_name, package_version)` from `Cargo.toml` without external dependencies.
-fn read_cargo_pkg_meta(repo_root: &Path) -> (String, String) {
+/// Write a file into the Cleanroom, always unlinking any existing file first so a hardlinked
+/// host artifact can never be mutated in place.
+fn write_cleanroom_file_unlinked(dest: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
+    }
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::write(dest, content).map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
+}
+
+/// Parse `(package_name, package_version, edition)` from `cleanroom_dir/Cargo.toml`.
+fn read_cargo_pkg_meta(cleanroom_dir: &Path) -> (String, String, String) {
     let mut name = "crate_root".to_string();
     let mut version = "0.0.0".to_string();
-    if let Ok(toml) = fs::read_to_string(repo_root.join("Cargo.toml")) {
+    let mut edition = "2021".to_string();
+    if let Ok(toml) = fs::read_to_string(cleanroom_dir.join("Cargo.toml")) {
         let mut in_pkg = false;
         for line in toml.lines() {
             let t = line.trim();
@@ -1149,29 +1290,55 @@ fn read_cargo_pkg_meta(repo_root: &Path) -> (String, String) {
                         version = v.to_string();
                     }
                 }
+            } else if let Some(rest) = t.strip_prefix("edition") {
+                if let Some((_, val)) = rest.split_once('=') {
+                    let v = val.trim().trim_matches('"');
+                    if !v.is_empty() {
+                        edition = v.to_string();
+                    }
+                }
             }
         }
     }
-    (name, version)
+    (name, version, edition)
 }
 
-/// Check if `Cargo.toml` declares zero external dependencies so direct `rustc --emit=metadata`
-/// can run in RAM without Cargo overhead.
-fn is_zero_dep_crate(repo_root: &Path) -> bool {
-    let Ok(toml) = fs::read_to_string(repo_root.join("Cargo.toml")) else {
+/// Strictly check whether `cleanroom_dir` is eligible for direct `rustc --emit=metadata` fast
+/// checking without Cargo: zero dependencies, no `[features]`, no `build.rs`, no `[workspace]`,
+/// no custom `[lib]`/`[[bin]]` targets, and standard `src/lib.rs` layout.
+fn is_safe_for_direct_rustc(cleanroom_dir: &Path) -> bool {
+    if cleanroom_dir.join("build.rs").is_file() || !cleanroom_dir.join("src/lib.rs").is_file() {
+        return false;
+    }
+    let Ok(toml) = fs::read_to_string(cleanroom_dir.join("Cargo.toml")) else {
         return false;
     };
-    let mut in_deps = false;
+    let mut section = String::new();
     for line in toml.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
         if t.starts_with('[') {
-            in_deps = t == "[dependencies]" || t == "[build-dependencies]";
+            section = t.to_string();
+            if section == "[features]"
+                || section == "[workspace]"
+                || section == "[lib]"
+                || section == "[[bin]]"
+                || section == "[[example]]"
+            {
+                return false;
+            }
             continue;
         }
-        if in_deps && t.contains('=') {
+        if (section == "[dependencies]"
+            || section == "[build-dependencies]"
+            || section == "[target]")
+            && t.contains('=')
+        {
+            return false;
+        }
+        if section == "[package]" && t.starts_with("build") && t.contains('=') {
             return false;
         }
     }
@@ -1187,27 +1354,21 @@ fn fast_scratch_dir() -> PathBuf {
     }
 }
 
-/// Run verification on `cleanroom_dir`, returning `(passed, json_diagnostics_lines)`.
+/// Run verification on `cleanroom_dir`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom_dir: &Path,
-    repo_root: &Path,
     fast_rmeta: bool,
     verify_cmd: Option<&str>,
 ) -> Result<(bool, Vec<String>, String), String> {
     let mut diag_lines = Vec::new();
-    let (pkg_name, pkg_ver) = read_cargo_pkg_meta(repo_root);
-    let can_fast_rmeta =
-        fast_rmeta && is_zero_dep_crate(repo_root) && cleanroom_dir.join("src/lib.rs").is_file();
+    let (pkg_name, pkg_ver, pkg_edition) = read_cargo_pkg_meta(cleanroom_dir);
+    let can_fast_rmeta = fast_rmeta && is_safe_for_direct_rustc(cleanroom_dir);
 
     let mode = if can_fast_rmeta {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id();
+        let nonce = next_unique_nonce();
         let scratch = fast_scratch_dir();
-        let lib_rmeta = scratch.join(format!("lib{pkg_name}_blitz_{pid}_{nonce}.rmeta"));
-        let bin_rmeta = scratch.join(format!("{pkg_name}_blitz_bin_{pid}_{nonce}.rmeta"));
+        let lib_rmeta = scratch.join(format!("lib{pkg_name}_blitz_{nonce}.rmeta"));
+        let bin_rmeta = scratch.join(format!("{pkg_name}_blitz_bin_{nonce}.rmeta"));
 
         let lib_out = Command::new("rustc")
             .current_dir(cleanroom_dir)
@@ -1215,7 +1376,7 @@ fn verify_cleanroom(
             .env("CARGO_PKG_NAME", &pkg_name)
             .args([
                 "--edition",
-                "2021",
+                &pkg_edition,
                 "--crate-type",
                 "lib",
                 "--emit=metadata",
@@ -1240,7 +1401,7 @@ fn verify_cleanroom(
                 .env("CARGO_PKG_NAME", &pkg_name)
                 .args([
                     "--edition",
-                    "2021",
+                    &pkg_edition,
                     "--crate-type",
                     "bin",
                     "--emit=metadata",
@@ -1267,11 +1428,12 @@ fn verify_cleanroom(
         }
         "fast-rmeta".to_string()
     } else {
+        // Strictly offline per SECURITY.md (never triggers network fetches)
         let out = Command::new("cargo")
             .current_dir(cleanroom_dir)
-            .args(["check", "--message-format=json", "--quiet"])
+            .args(["check", "--offline", "--message-format=json", "--quiet"])
             .output()
-            .map_err(|e| format!("failed to run `cargo check`: {e}"))?;
+            .map_err(|e| format!("failed to run `cargo check --offline`: {e}"))?;
         for l in String::from_utf8_lossy(&out.stdout).lines() {
             diag_lines.push(l.to_string());
         }
@@ -1279,9 +1441,9 @@ fn verify_cleanroom(
             diag_lines.push(l.to_string());
         }
         if !out.status.success() {
-            return Ok((false, diag_lines, "cargo-check".to_string()));
+            return Ok((false, diag_lines, "cargo-check-offline".to_string()));
         }
-        "cargo-check".to_string()
+        "cargo-check-offline".to_string()
     };
 
     if let Some(cmd) = verify_cmd {
@@ -1314,7 +1476,6 @@ fn verify_cleanroom(
     Ok((true, diag_lines, mode))
 }
 
-/// Attribute `rustc`/`cargo` JSON diagnostics to specific `agent_id`s using synthesized line ranges.
 fn attribute_culprits_from_diagnostics(
     diag_lines: &[String],
     attrs: &[LineAttribution],
@@ -1326,7 +1487,6 @@ fn attribute_culprits_from_diagnostics(
         let Ok(val) = JsonVal::parse(line) else {
             continue;
         };
-        // Support both raw `rustc --error-format=json` and `cargo --message-format=json` wrapper
         let msg_obj = if val.get_str("reason") == Some("compiler-message") {
             match val.get("message") {
                 Some(m) => m,
@@ -1407,16 +1567,170 @@ fn git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Resolve absolute Git directory (works for both relative `--repo` paths and linked worktrees).
+fn resolve_absolute_git_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    let raw = git_stdout(repo_root, &["rev-parse", "--absolute-git-dir"])?;
+    Ok(PathBuf::from(raw))
+}
+
+/// Resolve the canonical target Git ref and enforce branch/worktree consistency guards BEFORE
+/// synthesizing or committing anything.
+fn resolve_and_guard_target_ref(
+    repo_root: &Path,
+    branch: &str,
+    sync_worktree: bool,
+) -> Result<(String, String), String> {
+    let head_sym = git_stdout(repo_root, &["symbolic-ref", "-q", "HEAD"]).ok();
+    let target_ref = if branch == "HEAD" {
+        head_sym.clone().unwrap_or_else(|| "HEAD".to_string())
+    } else if branch.starts_with("refs/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+
+    let targets_checked_out_head = match &head_sym {
+        Some(h) => target_ref == *h || target_ref == "HEAD",
+        None => target_ref == "HEAD",
+    };
+
+    if sync_worktree && !targets_checked_out_head {
+        return Err(format!(
+            "branch guard blocked `--sync-worktree`: target `{target_ref}` does not match checked-out HEAD `{}`",
+            head_sym.as_deref().unwrap_or("DETACHED")
+        ));
+    }
+    if !sync_worktree && targets_checked_out_head {
+        return Err(format!(
+            "worktree consistency guard: advancing checked-out branch `{target_ref}` without `--sync-worktree` would desync index/worktree; pass `--sync-worktree` or target a non-checked-out `--branch`"
+        ));
+    }
+
+    let parent_oid = git_stdout(repo_root, &["rev-parse", "--verify", &target_ref])?;
+    Ok((target_ref, parent_oid))
+}
+
+/// List all tracked blob paths in `commit_oid`'s tree using NUL-delimited `git ls-tree -r -z`.
+fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet<String>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", "-r", "-z", "--name-only", commit_oid])
+        .output()
+        .map_err(|e| format!("failed to run `git ls-tree`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut paths = BTreeSet::new();
+    for chunk in out.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            paths.insert(s.to_string());
+        }
+    }
+    Ok(paths)
+}
+
+/// Read a single UTF-8 file from `commit_oid`'s Git tree (`git show <commit_oid>:<rel_path>`).
+fn read_commit_blob_utf8(
+    repo_root: &Path,
+    commit_oid: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    let spec = format!("{commit_oid}:{rel_path}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "blob", &spec])
+        .output()
+        .map_err(|e| format!("failed to run `git cat-file blob {spec}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "target file `{rel_path}` not found in commit `{commit_oid}`"
+        ));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|_| format!("target file `{rel_path}` in `{commit_oid}` is not valid UTF-8"))
+}
+
+/// Materialize the **complete** Git tree of `parent_oid` (including `Cargo.toml`, `src/`,
+/// `tests/`, `examples/`, `benches/`, workspace members) into a unique per-batch Cleanroom
+/// directory using an isolated temporary index file.
+fn prepare_isolated_cleanroom(
+    repo_root: &Path,
+    abs_git_dir: &Path,
+    parent_oid: &str,
+) -> Result<CleanroomGuard, String> {
+    let nonce = next_unique_nonce();
+    let cleanroom = abs_git_dir
+        .join("lunasense")
+        .join(format!("blitz_run_{nonce}"));
+    fs::create_dir_all(&cleanroom)
+        .map_err(|e| format!("failed to create cleanroom `{}`: {e}", cleanroom.display()))?;
+    let guard = CleanroomGuard(cleanroom);
+
+    let tmp_idx = abs_git_dir.join(format!("lunasense_blitz_cr_idx_{nonce}"));
+    let read_res = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .args(["read-tree", parent_oid])
+        .output()
+        .map_err(|e| format!("failed to run `git read-tree` for cleanroom: {e}"))?;
+    if !read_res.status.success() {
+        let _ = fs::remove_file(&tmp_idx);
+        return Err(format!(
+            "cleanroom read-tree failed: {}",
+            String::from_utf8_lossy(&read_res.stderr).trim()
+        ));
+    }
+
+    let mut prefix = guard.path().to_string_lossy().replace('\\', "/");
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    let co_res = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .args(["checkout-index", "-a", "-f", &format!("--prefix={prefix}")])
+        .output()
+        .map_err(|e| format!("failed to run `git checkout-index` for cleanroom: {e}"))?;
+    let _ = fs::remove_file(&tmp_idx);
+    if !co_res.status.success() {
+        return Err(format!(
+            "cleanroom checkout-index failed: {}",
+            String::from_utf8_lossy(&co_res.stderr).trim()
+        ));
+    }
+
+    // Same-FS hardlink seed of host `target/debug/deps` when available; patch writes always
+    // unlink before writing and `target/**` patches are blocked by `validate_blitz_patch_path`.
+    let host_deps = repo_root.join("target/debug/deps");
+    let clean_deps = guard.path().join("target/debug/deps");
+    if host_deps.is_dir() && !clean_deps.is_dir() {
+        let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+    }
+
+    Ok(guard)
+}
+
 fn promote_files_to_git(
     repo_root: &Path,
+    abs_git_dir: &Path,
+    parent_oid: &str,
+    target_ref: &str,
     modified_files: &BTreeMap<String, String>,
-    branch: &str,
     commit_msg: &str,
     sync_worktree: bool,
 ) -> Result<String, String> {
-    let parent_oid = git_stdout(repo_root, &["rev-parse", branch])?;
-
-    let mut idx_lines = String::new();
+    // Build NUL-delimited `--index-info` stream (immune to newline/tab/quote injection)
+    let mut idx_bytes: Vec<u8> = Vec::new();
     for (rel, content) in modified_files {
         let mut child = Command::new("git")
             .arg("-C")
@@ -1442,24 +1756,16 @@ fn promote_files_to_git(
             ));
         }
         let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        idx_lines.push_str(&format!("100644 blob {oid}\t{rel}\n"));
+        idx_bytes.extend_from_slice(format!("100644 blob {oid}\t{rel}").as_bytes());
+        idx_bytes.push(0);
     }
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let idx_path = repo_root.join(".git").join(format!(
-        "lunasense_blitz_idx_{}_{}",
-        std::process::id(),
-        nonce
-    ));
-
+    let idx_path = abs_git_dir.join(format!("lunasense_blitz_idx_{}", next_unique_nonce()));
     let read_res = Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .env("GIT_INDEX_FILE", &idx_path)
-        .args(["read-tree", &parent_oid])
+        .args(["read-tree", parent_oid])
         .output()
         .map_err(|e| format!("failed to run `git read-tree`: {e}"))?;
     if !read_res.status.success() {
@@ -1474,15 +1780,15 @@ fn promote_files_to_git(
         .arg("-C")
         .arg(repo_root)
         .env("GIT_INDEX_FILE", &idx_path)
-        .args(["update-index", "--index-info"])
+        .args(["update-index", "-z", "--index-info"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn `git update-index`: {e}"))?;
     if let Some(mut stdin) = upd.stdin.take() {
         stdin
-            .write_all(idx_lines.as_bytes())
-            .map_err(|e| format!("failed to pipe index info: {e}"))?;
+            .write_all(&idx_bytes)
+            .map_err(|e| format!("failed to pipe NUL-delimited index info: {e}"))?;
     }
     let upd_out = upd
         .wait_with_output()
@@ -1511,13 +1817,12 @@ fn promote_files_to_git(
     }
     let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
 
-    // Respect configured git author/committer when present; provide deterministic fallback for CI containers
     let mut commit_cmd = Command::new("git");
     commit_cmd.arg("-C").arg(repo_root).args([
         "commit-tree",
         &tree_oid,
         "-p",
-        &parent_oid,
+        parent_oid,
         "-m",
         commit_msg,
     ]);
@@ -1544,23 +1849,11 @@ fn promote_files_to_git(
         .trim()
         .to_string();
 
-    let target_ref = if branch == "HEAD" {
-        git_stdout(repo_root, &["symbolic-ref", "-q", "HEAD"])
-            .unwrap_or_else(|_| "HEAD".to_string())
-    } else if branch.starts_with("refs/") {
-        branch.to_string()
-    } else {
-        format!("refs/heads/{branch}")
-    };
-
-    if target_ref == "HEAD" {
-        let _ = git_stdout(repo_root, &["update-ref", "HEAD", &commit_oid, &parent_oid])?;
-    } else {
-        let _ = git_stdout(
-            repo_root,
-            &["update-ref", &target_ref, &commit_oid, &parent_oid],
-        )?;
-    }
+    // Compare-and-swap ref advance against the exact `parent_oid` we verified against
+    let _ = git_stdout(
+        repo_root,
+        &["update-ref", target_ref, &commit_oid, parent_oid],
+    )?;
 
     if sync_worktree {
         let _ = git_stdout(repo_root, &["reset", "--hard", &commit_oid])?;
@@ -1569,60 +1862,10 @@ fn promote_files_to_git(
     Ok(commit_oid)
 }
 
-fn prepare_cleanroom(repo_root: &Path) -> Result<PathBuf, String> {
-    let cleanroom = repo_root
-        .join(".git")
-        .join("lunasense")
-        .join("blitz_cleanroom");
-    fs::create_dir_all(&cleanroom)
-        .map_err(|e| format!("failed to create cleanroom `{}`: {e}", cleanroom.display()))?;
-
-    // Sync Cargo.toml & src/ into cleanroom
-    if repo_root.join("Cargo.toml").is_file() {
-        fs::copy(repo_root.join("Cargo.toml"), cleanroom.join("Cargo.toml"))
-            .map_err(|e| format!("failed to copy Cargo.toml: {e}"))?;
-    }
-    if repo_root.join("Cargo.lock").is_file() {
-        let _ = fs::copy(repo_root.join("Cargo.lock"), cleanroom.join("Cargo.lock"));
-    }
-    let src_dst = cleanroom.join("src");
-    if src_dst.exists() {
-        let _ = fs::remove_dir_all(&src_dst);
-    }
-    copy_dir_recursive(&repo_root.join("src"), &src_dst)?;
-
-    // Same-FS hardlink seed of `<repo_root>/target/debug/deps` when available
-    let host_deps = repo_root.join("target/debug/deps");
-    let clean_deps = cleanroom.join("target/debug/deps");
-    if host_deps.is_dir() && !clean_deps.is_dir() {
-        let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
-    }
-    Ok(cleanroom)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.is_dir() {
-        return Ok(());
-    }
-    fs::create_dir_all(dst).map_err(|e| format!("create_dir_all `{}`: {e}", dst.display()))?;
-    for entry in fs::read_dir(src)
-        .map_err(|e| format!("read_dir `{}`: {e}", src.display()))?
-        .flatten()
-    {
-        let sp = entry.path();
-        let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
-        } else if sp.is_file() {
-            fs::copy(&sp, &dp).map_err(|e| format!("copy `{}`: {e}", sp.display()))?;
-        }
-    }
-    Ok(())
-}
-
 /// Stage 3 (`lunasense blitz`): merge disjoint intra-file symbol patches from `N` Zero-Tool
-/// subagent responses, verify, isolate broken functions while promoting healthy sibling functions
-/// in the same file, and commit through Git's object store.
+/// subagent responses against the target branch's exact commit tree, verify in an isolated
+/// per-batch Cleanroom, isolate broken functions while promoting healthy sibling functions in the
+/// same file, and commit atomically through Git's object store.
 pub fn run_blitz(
     repo_root: &Path,
     responses: &[BlitzResponseInput],
@@ -1632,39 +1875,22 @@ pub fn run_blitz(
     if responses.is_empty() {
         return Err("`blitz` requires at least one subagent response".to_string());
     }
-    if cfg.strict_clean_worktree {
+    if cfg.strict_clean_worktree && cfg.sync_worktree {
         check_clean_worktree(repo_root)?;
     }
 
-    let mut base_files = collect_rust_src_files(repo_root)?;
+    let abs_git_dir = resolve_absolute_git_dir(repo_root)?;
+    let (target_ref, parent_oid) =
+        resolve_and_guard_target_ref(repo_root, &cfg.branch, cfg.sync_worktree)?;
+    let tree_paths = list_commit_tree_paths(repo_root, &parent_oid)?;
+
     let mut parsed_patches: Vec<AgentPatch> = Vec::new();
     let mut isolated_agents: BTreeSet<String> = BTreeSet::new();
     let mut repair_packets: Vec<MicroRepairPacket> = Vec::new();
 
     for resp in responses {
         match parse_luna_patches(&resp.agent_id, &resp.raw_text) {
-            Ok(list) => {
-                // Ensure any referenced existing file outside `src/` is also loaded into `base_files`
-                for ap in &list {
-                    let fp = match &ap.op {
-                        BlitzPatchOp::Replace { file_path, .. }
-                        | BlitzPatchOp::InsertAfter { file_path, .. }
-                        | BlitzPatchOp::FileHeader { file_path, .. } => Some(file_path.as_str()),
-                        BlitzPatchOp::NewFile { .. } => None,
-                    };
-                    if let Some(rel) = fp {
-                        if !base_files.contains_key(rel) {
-                            let abs = repo_root.join(rel);
-                            if abs.is_file() {
-                                let txt = fs::read_to_string(&abs)
-                                    .map_err(|e| format!("failed to read `{rel}`: {e}"))?;
-                                base_files.insert(rel.to_string(), txt);
-                            }
-                        }
-                    }
-                }
-                parsed_patches.extend(list);
-            }
+            Ok(list) => parsed_patches.extend(list),
             Err(parse_err) => {
                 if !cfg.partial {
                     return Err(parse_err);
@@ -1697,24 +1923,33 @@ pub fn run_blitz(
         });
     }
 
-    let cleanroom = prepare_cleanroom(repo_root)?;
-    let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
-    let (pass1_files, pass1_attrs) = synthesize_patches(&base_files, &all_refs)?;
-
-    for (rel, content) in &pass1_files {
-        let dest = cleanroom.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
+    // Load referenced existing files directly from `parent_oid`'s Git tree (never from a different
+    // checked-out worktree!)
+    let mut base_files: BTreeMap<String, String> = BTreeMap::new();
+    for ap in &parsed_patches {
+        match &ap.op {
+            BlitzPatchOp::Replace { file_path, .. }
+            | BlitzPatchOp::InsertAfter { file_path, .. }
+            | BlitzPatchOp::FileHeader { file_path, .. } => {
+                if !base_files.contains_key(file_path) && tree_paths.contains(file_path) {
+                    let txt = read_commit_blob_utf8(repo_root, &parent_oid, file_path)?;
+                    base_files.insert(file_path.clone(), txt);
+                }
+            }
+            BlitzPatchOp::NewFile { .. } => {}
         }
-        fs::write(&dest, content).map_err(|e| format!("failed to write cleanroom `{rel}`: {e}"))?;
     }
 
-    let (pass1_ok, pass1_diags, ver_mode) = verify_cleanroom(
-        &cleanroom,
-        repo_root,
-        cfg.fast_rmeta,
-        cfg.verify_cmd.as_deref(),
-    )?;
+    let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
+    let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
+    let (pass1_files, pass1_attrs) = synthesize_patches(&base_files, &tree_paths, &all_refs)?;
+
+    for (rel, content) in &pass1_files {
+        write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
+    }
+
+    let (pass1_ok, pass1_diags, ver_mode) =
+        verify_cleanroom(cleanroom.path(), cfg.fast_rmeta, cfg.verify_cmd.as_deref())?;
 
     let (final_files, promoted_agents) = if pass1_ok {
         let promoted: BTreeSet<String> =
@@ -1791,33 +2026,22 @@ pub fn run_blitz(
             });
         }
 
-        // Restore touched files in cleanroom back to base before applying healthy subset
         for rel in pass1_files.keys() {
-            let dest = cleanroom.join(rel);
+            let dest = cleanroom.path().join(rel);
             if let Some(orig) = base_files.get(rel) {
-                fs::write(&dest, orig)
-                    .map_err(|e| format!("failed to restore cleanroom `{rel}`: {e}"))?;
+                write_cleanroom_file_unlinked(&dest, orig)?;
             } else {
                 let _ = fs::remove_file(&dest);
             }
         }
 
-        let (pass2_files, _) = synthesize_patches(&base_files, &healthy_refs)?;
+        let (pass2_files, _) = synthesize_patches(&base_files, &tree_paths, &healthy_refs)?;
         for (rel, content) in &pass2_files {
-            let dest = cleanroom.join(rel);
-            if let Some(parent) = dest.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(&dest, content)
-                .map_err(|e| format!("failed to write pass2 cleanroom `{rel}`: {e}"))?;
+            write_cleanroom_file_unlinked(&cleanroom.path().join(rel), content)?;
         }
 
-        let (pass2_ok, pass2_diags, _) = verify_cleanroom(
-            &cleanroom,
-            repo_root,
-            cfg.fast_rmeta,
-            cfg.verify_cmd.as_deref(),
-        )?;
+        let (pass2_ok, pass2_diags, _) =
+            verify_cleanroom(cleanroom.path(), cfg.fast_rmeta, cfg.verify_cmd.as_deref())?;
         if !pass2_ok {
             return Err(format!(
                 "blitz pass-2 verification failed after isolating {:?}:\n{}",
@@ -1846,8 +2070,10 @@ pub fn run_blitz(
 
     let commit_oid = promote_files_to_git(
         repo_root,
+        &abs_git_dir,
+        &parent_oid,
+        &target_ref,
         &final_files,
-        &cfg.branch,
         &commit_msg,
         cfg.sync_worktree,
     )?;
