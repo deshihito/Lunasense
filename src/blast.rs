@@ -392,7 +392,6 @@ pub fn check_neighborhood_satisfiability(
     //    active epoch cutpoints, bridging unary bounds (`const`, `<=`, `>=`, `==`, `<`, `>`, `in`)
     //    on variables participating in `diff_edges` against a dedicated zero anchor (`u64::MAX`).
     const ZERO_VAR_NODE: u64 = u64::MAX;
-    const BF_EPS: f64 = 1e-9;
 
     #[derive(Clone, Copy)]
     struct BfEdge {
@@ -407,13 +406,13 @@ pub fn check_neighborhood_satisfiability(
 
     #[inline]
     fn delta_lt(lhs: (f64, i32), rhs: (f64, i32)) -> bool {
-        lhs.0 + BF_EPS < rhs.0 || ((lhs.0 - rhs.0).abs() <= BF_EPS && lhs.1 < rhs.1)
+        lhs.0 < rhs.0 || (lhs.0 == rhs.0 && lhs.1 < rhs.1)
     }
 
     let mut diff_vars: HashSet<u32> = HashSet::with_capacity(diff_edges.len() * 2);
     let mut bf_edges: Vec<BfEdge> = Vec::with_capacity(diff_edges.len() + atoms.len().min(64));
     for e in diff_edges {
-        if e.valid_from_epoch < e.valid_to_epoch {
+        if e.valid_from_epoch < e.valid_to_epoch && e.max_diff.is_finite() {
             diff_vars.insert(e.var_u);
             diff_vars.insert(e.var_v);
             bf_edges.push(BfEdge {
@@ -543,10 +542,10 @@ pub fn check_neighborhood_satisfiability(
                 }
             }
             cycle_atoms.reverse();
-            let reported_weight = if cycle_w < -BF_EPS {
+            let reported_weight = if cycle_w < 0.0 {
                 cycle_w
             } else {
-                (cycle_d.min(-1) as f64) * 1e-6
+                (cycle_d.min(-1) as f64) * f64::EPSILON
             };
             return SatResult::Unsat(UnsatWitness {
                 kind: UnsatKind::NegativeDifferenceCycle {
@@ -1408,7 +1407,9 @@ fn emit_parsed_spec_expr(
 
             if prop == 0 {
                 for (def_path, def_ident, scoped_var_id) in const_defs {
+                    let is_synth = def_path.starts_with("__crystallized_contracts__/");
                     if !emitted_paths.contains(def_path)
+                        && (!is_synth || is_var_global)
                         && spec_var_matches_const(&var_name, spec_module_id, def_path, def_ident)
                     {
                         let p_aid = *next_atom_id;
@@ -1438,19 +1439,21 @@ fn emit_parsed_spec_expr(
             let u_sel_key = canonical_module_key(u_sel);
             let v_sel_key = canonical_module_key(v_sel);
 
-            let qu = qualify_spec_var_name(&u_name, spec_module_id);
-            let qv = qualify_spec_var_name(&v_name, spec_module_id);
-            let g_aid = *next_atom_id;
-            *next_atom_id += 1;
-            diffs_out.push(DifferenceConstraint {
-                atom_id: g_aid,
-                var_u: fnv1a_32(&qu),
-                var_v: fnv1a_32(&qv),
-                max_diff,
-                valid_from_epoch,
-                valid_to_epoch,
-            });
-            on_atom(g_aid);
+            if u_sel_key.is_empty() == v_sel_key.is_empty() {
+                let qu = qualify_spec_var_name(&u_name, spec_module_id);
+                let qv = qualify_spec_var_name(&v_name, spec_module_id);
+                let g_aid = *next_atom_id;
+                *next_atom_id += 1;
+                diffs_out.push(DifferenceConstraint {
+                    atom_id: g_aid,
+                    var_u: fnv1a_32(&qu),
+                    var_v: fnv1a_32(&qv),
+                    max_diff,
+                    valid_from_epoch,
+                    valid_to_epoch,
+                });
+                on_atom(g_aid);
+            }
 
             if u_sel_key.is_empty() && v_sel_key.is_empty() {
                 for m in explicit_modules {
@@ -1610,6 +1613,78 @@ fn emit_parsed_spec_expr(
                         valid_to_epoch,
                     });
                     on_atom(p_aid);
+                } else {
+                    let collect_const_candidates =
+                        |sel: &str, sel_key: &str, leaf: &str| -> Vec<(String, u32)> {
+                            let mut real_out: Vec<(String, u32)> = Vec::new();
+                            let mut synth_out: Vec<(String, u32)> = Vec::new();
+                            for (p, id, vid) in const_defs {
+                                if id != leaf {
+                                    continue;
+                                }
+                                let is_synth = p.starts_with("__crystallized_contracts__/");
+                                if !sel_key.is_empty()
+                                    && (is_synth || !path_matches_spec_prefix(p, sel))
+                                {
+                                    continue;
+                                }
+                                let dst = if is_synth {
+                                    &mut synth_out
+                                } else {
+                                    &mut real_out
+                                };
+                                if !dst.iter().any(|(ep, _)| ep == p) {
+                                    dst.push((p.clone(), *vid));
+                                }
+                            }
+                            if !real_out.is_empty() {
+                                real_out
+                            } else {
+                                synth_out
+                            }
+                        };
+                    let u_consts = collect_const_candidates(u_sel, &u_sel_key, u_leaf);
+                    let v_consts = collect_const_candidates(v_sel, &v_sel_key, v_leaf);
+                    let has_same_const_file = u_consts
+                        .iter()
+                        .any(|(up, _)| v_consts.iter().any(|(vp, _)| up == vp));
+                    let u_unique = if u_consts.len() == 1 {
+                        Some(u_consts[0].clone())
+                    } else if !emitted_same_target && u_files.len() == 1 {
+                        Some((
+                            u_files[0].clone(),
+                            fnv1a_32(&format!("{}::{u_leaf}", u_files[0])),
+                        ))
+                    } else {
+                        None
+                    };
+                    let v_unique = if v_consts.len() == 1 {
+                        Some(v_consts[0].clone())
+                    } else if !emitted_same_target && v_files.len() == 1 {
+                        Some((
+                            v_files[0].clone(),
+                            fnv1a_32(&format!("{}::{v_leaf}", v_files[0])),
+                        ))
+                    } else {
+                        None
+                    };
+                    if !has_same_const_file {
+                        if let (Some((up, uvid)), Some((vp, vvid))) = (u_unique, v_unique) {
+                            if up != vp && emitted_file_pairs.insert((up, vp)) {
+                                let p_aid = *next_atom_id;
+                                *next_atom_id += 1;
+                                diffs_out.push(DifferenceConstraint {
+                                    atom_id: p_aid,
+                                    var_u: uvid,
+                                    var_v: vvid,
+                                    max_diff,
+                                    valid_from_epoch,
+                                    valid_to_epoch,
+                                });
+                                on_atom(p_aid);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1626,9 +1701,10 @@ fn prescan_workspace_constraint_parts(
 
     for (rel_path, content) in files {
         let norm_rel = normalize_rel_spec_str(rel_path);
+        let is_rs_source = norm_rel.ends_with(".rs");
         let is_synthetic_contracts = norm_rel == "__crystallized_contracts__.rs";
-        let is_rs = norm_rel.ends_with(".rs") && !is_synthetic_contracts;
-        if is_rs && !rs_paths.iter().any(|x| x == &norm_rel) {
+        let is_real_rs = is_rs_source && !is_synthetic_contracts;
+        if is_real_rs && !rs_paths.iter().any(|x| x == &norm_rel) {
             rs_paths.push(norm_rel.clone());
         }
         for raw_line in content.lines() {
@@ -1637,34 +1713,63 @@ fn prescan_workspace_constraint_parts(
                 continue;
             }
 
-            if let Some(pos) = trimmed.find("@invariant:") {
-                let expr = trimmed[pos + 11..].trim();
-                if !expr.is_empty() {
-                    pending_specs.push(PendingSpecExpr {
-                        module_id: "global".to_string(),
-                        source: rel_path.clone(),
-                        label: format!("@invariant in `{rel_path}`: {expr}"),
-                        expr: expr.to_string(),
-                        is_hypothetical: false,
-                    });
+            let annot_target = if is_rs_source {
+                if trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    Some(
+                        trimmed
+                            .trim_start_matches('/')
+                            .trim_start_matches('*')
+                            .trim_start_matches('!')
+                            .trim_end_matches("*/")
+                            .trim(),
+                    )
+                } else {
+                    None
                 }
-                continue;
-            }
-            if let Some(pos) = trimmed.find("@constraint:") {
-                let expr = trimmed[pos + 12..].trim();
-                if !expr.is_empty() {
-                    pending_specs.push(PendingSpecExpr {
-                        module_id: "global".to_string(),
-                        source: rel_path.clone(),
-                        label: format!("@constraint in `{rel_path}`: {expr}"),
-                        expr: expr.to_string(),
-                        is_hypothetical: false,
-                    });
+            } else {
+                Some(trimmed)
+            };
+            if let Some(at) = annot_target {
+                let inv_expr = if is_rs_source {
+                    at.strip_prefix("@invariant:").map(str::trim)
+                } else {
+                    at.find("@invariant:").map(|pos| at[pos + 11..].trim())
+                };
+                if let Some(expr) = inv_expr {
+                    if !expr.is_empty() {
+                        pending_specs.push(PendingSpecExpr {
+                            module_id: "global".to_string(),
+                            source: rel_path.clone(),
+                            label: format!("@invariant in `{rel_path}`: {expr}"),
+                            expr: expr.to_string(),
+                            is_hypothetical: false,
+                        });
+                    }
+                    continue;
                 }
-                continue;
+                let con_expr = if is_rs_source {
+                    at.strip_prefix("@constraint:").map(str::trim)
+                } else {
+                    at.find("@constraint:").map(|pos| at[pos + 12..].trim())
+                };
+                if let Some(expr) = con_expr {
+                    if !expr.is_empty() {
+                        pending_specs.push(PendingSpecExpr {
+                            module_id: "global".to_string(),
+                            source: rel_path.clone(),
+                            label: format!("@constraint in `{rel_path}`: {expr}"),
+                            expr: expr.to_string(),
+                            is_hypothetical: false,
+                        });
+                    }
+                    continue;
+                }
             }
 
-            if !is_rs {
+            if !is_rs_source {
                 continue;
             }
 
@@ -1677,10 +1782,15 @@ fn prescan_workspace_constraint_parts(
                     let val_clean = rhs.trim().replace('_', "");
                     if !ident.is_empty() {
                         if let Ok(v) = val_clean.parse::<f32>() {
-                            let scoped_var_id = fnv1a_32(&format!("{norm_rel}::{ident}"));
+                            let effective_norm = if is_synthetic_contracts {
+                                format!("__crystallized_contracts__/{}__.rs", const_records.len())
+                            } else {
+                                norm_rel.clone()
+                            };
+                            let scoped_var_id = fnv1a_32(&format!("{effective_norm}::{ident}"));
                             const_records.push(PreScannedConst {
                                 raw_path: rel_path.clone(),
-                                norm_path: norm_rel.clone(),
+                                norm_path: effective_norm,
                                 ident: ident.to_string(),
                                 value: v,
                                 scoped_var_id,

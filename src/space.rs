@@ -3667,23 +3667,15 @@ mod tests {
         fs::create_dir_all(dir.join("src/other")).unwrap();
         fs::write(
             dir.join("src/codec/mod.rs"),
-            "pub const MAX_FRAME_BYTES: usize = 512;
-",
+            "pub const MAX_FRAME_BYTES: usize = 512;\n",
         )
         .unwrap();
         fs::write(
             dir.join("src/other/mod.rs"),
-            "pub const MAX_FRAME_BYTES: usize = 8192;
-",
+            "pub const MAX_FRAME_BYTES: usize = 8192;\n",
         )
         .unwrap();
-        fs::write(
-            dir.join("src/lib.rs"),
-            "pub mod codec;
-pub mod other;
-",
-        )
-        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub mod codec;\npub mod other;\n").unwrap();
 
         let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
         run_git(&dir, &["add", "."], None).unwrap();
@@ -3712,9 +3704,7 @@ pub mod other;
                 f_ok.fencing_token,
                 &[FileArtifact {
                     path: "src/other/mod.rs".to_string(),
-                    content: "pub const MAX_FRAME_BYTES: usize = 16384;
-"
-                    .to_string(),
+                    content: "pub const MAX_FRAME_BYTES: usize = 16384;\n".to_string(),
                 }],
                 "bump other",
             )
@@ -3743,9 +3733,7 @@ pub mod other;
                 f_bad.fencing_token,
                 &[FileArtifact {
                     path: "src/codec/mod.rs".to_string(),
-                    content: "pub const MAX_FRAME_BYTES: usize = 4096;
-"
-                    .to_string(),
+                    content: "pub const MAX_FRAME_BYTES: usize = 4096;\n".to_string(),
                 }],
                 "overflow codec",
             )
@@ -3779,11 +3767,8 @@ pub mod other;
                 f_lim.fencing_token,
                 &[FileArtifact {
                     path: "src/lib.rs".to_string(),
-                    content: "pub mod codec;
-pub mod other;
-pub const LIMIT: u32 = 20;
-"
-                    .to_string(),
+                    content: "pub mod codec;\npub mod other;\npub const LIMIT: u32 = 20;\n"
+                        .to_string(),
                 }],
                 "violate const LIMIT",
             )
@@ -3832,11 +3817,9 @@ pub const LIMIT: u32 = 20;
                 f_diff.fencing_token,
                 &[FileArtifact {
                     path: "src/lib.rs".to_string(),
-                    content: "// @invariant: codec::B - codec::A <= -2
-pub mod codec;
-pub mod other;
-"
-                    .to_string(),
+                    content:
+                        "// @invariant: codec::B - codec::A <= -2\npub mod codec;\npub mod other;\n"
+                            .to_string(),
                 }],
                 "contradict diff",
             )
@@ -3858,36 +3841,15 @@ pub mod other;
         fs::create_dir_all(dir.join("tests")).unwrap();
         fs::create_dir_all(dir.join("src/tests")).unwrap();
         fs::create_dir_all(dir.join("src/foo")).unwrap();
-        fs::write(
-            dir.join("tests/codec.rs"),
-            "pub const LIMIT: u32 = 20;
-",
-        )
-        .unwrap();
+        fs::write(dir.join("tests/codec.rs"), "pub const LIMIT: u32 = 20;\n").unwrap();
         fs::write(
             dir.join("src/tests/codec.rs"),
-            "pub const LIMIT: u32 = 10;
-",
+            "pub const LIMIT: u32 = 10;\n",
         )
         .unwrap();
-        fs::write(
-            dir.join("src/foo.rs"),
-            "pub const VAL: u32 = 5;
-",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/foo/mod.rs"),
-            "pub const VAL: u32 = 500;
-",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/lib.rs"),
-            "pub fn ok() {}
-",
-        )
-        .unwrap();
+        fs::write(dir.join("src/foo.rs"), "pub const VAL: u32 = 5;\n").unwrap();
+        fs::write(dir.join("src/foo/mod.rs"), "pub const VAL: u32 = 500;\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
 
         let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
         run_git(&dir, &["add", "."], None).unwrap();
@@ -3922,9 +3884,7 @@ pub mod other;
                 f_ok.fencing_token,
                 &[FileArtifact {
                     path: "src/lib.rs".to_string(),
-                    content: "pub fn ok() -> u32 { 1 }
-"
-                    .to_string(),
+                    content: "pub fn ok() -> u32 { 1 }\n".to_string(),
                 }],
                 "clean lib edit",
             )
@@ -3964,10 +3924,8 @@ pub mod other;
                 f_cycle.fencing_token,
                 &[FileArtifact {
                     path: "src/lib.rs".to_string(),
-                    content: "// @invariant: B20 - A20 <= -2
-pub fn ok() -> u32 { 2 }
-"
-                    .to_string(),
+                    content: "// @invariant: B20 - A20 <= -2\npub fn ok() -> u32 { 2 }\n"
+                        .to_string(),
                 }],
                 "violate 20th diff",
             )
@@ -3991,48 +3949,27 @@ pub fn ok() -> u32 { 2 }
         fs::create_dir_all(dir.join("src/codec")).unwrap();
         fs::write(
             dir.join("src/bin/admin/main.rs"),
-            "mod codec;
-fn main() {}
-",
+            "mod codec;\nfn main() {}\n",
         )
         .unwrap();
         fs::write(
             dir.join("src/bin/admin/codec.rs"),
-            "pub const LIMIT: u32 = 5;
-",
+            "pub const LIMIT: u32 = 5;\n",
         )
         .unwrap();
         fs::write(
             dir.join("src/bin/worker/main.rs"),
-            "mod codec;
-fn main() {}
-",
+            "mod codec;\nfn main() {}\n",
         )
         .unwrap();
         fs::write(
             dir.join("src/bin/worker/codec/mod.rs"),
-            "pub const LIMIT: u32 = 8;
-",
+            "pub const LIMIT: u32 = 8;\n",
         )
         .unwrap();
-        fs::write(
-            dir.join("src/codec.rs"),
-            "pub fn file_codec() {}
-",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/codec/mod.rs"),
-            "pub fn dir_codec() {}
-",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/lib.rs"),
-            "pub fn ok() {}
-",
-        )
-        .unwrap();
+        fs::write(dir.join("src/codec.rs"), "pub fn file_codec() {}\n").unwrap();
+        fs::write(dir.join("src/codec/mod.rs"), "pub fn dir_codec() {}\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
 
         let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
         run_git(&dir, &["add", "."], None).unwrap();
@@ -4061,9 +3998,7 @@ fn main() {}
                 f_bin1.fencing_token,
                 &[FileArtifact {
                     path: "src/bin/admin/codec.rs".to_string(),
-                    content: "pub const LIMIT: u32 = 20;
-"
-                    .to_string(),
+                    content: "pub const LIMIT: u32 = 20;\n".to_string(),
                 }],
                 "overflow bin codec.rs",
             )
@@ -4093,9 +4028,7 @@ fn main() {}
                 f_bin2.fencing_token,
                 &[FileArtifact {
                     path: "src/bin/worker/codec/mod.rs".to_string(),
-                    content: "pub const LIMIT: u32 = 25;
-"
-                    .to_string(),
+                    content: "pub const LIMIT: u32 = 25;\n".to_string(),
                 }],
                 "overflow bin codec/mod.rs",
             )
@@ -4129,16 +4062,12 @@ fn main() {}
                 &[
                     FileArtifact {
                         path: "src/codec.rs".to_string(),
-                        content: "// @invariant: src/codec.rs::B - src/codec.rs::A <= -2
-pub fn file_codec() {}
-"
+                        content: "// @invariant: src/codec.rs::B - src/codec.rs::A <= -2\npub fn file_codec() {}\n"
                         .to_string(),
                     },
                     FileArtifact {
                         path: "src/codec/mod.rs".to_string(),
-                        content: "// @invariant: src/codec/mod.rs::A - src/codec/mod.rs::B <= 1
-pub fn dir_codec() {}
-"
+                        content: "// @invariant: src/codec/mod.rs::A - src/codec/mod.rs::B <= 1\npub fn dir_codec() {}\n"
                         .to_string(),
                     },
                 ],
@@ -4173,9 +4102,7 @@ pub fn dir_codec() {}
                 f_touch.fencing_token,
                 &[FileArtifact {
                     path: "src/lib.rs".to_string(),
-                    content: "pub fn ok() -> u32 { 7 }
-"
-                    .to_string(),
+                    content: "pub fn ok() -> u32 { 7 }\n".to_string(),
                 }],
                 "touch lib",
             )
@@ -4199,10 +4126,7 @@ pub fn dir_codec() {}
             .map(|i| {
                 (
                     format!("src/mod_{i}.rs"),
-                    format!(
-                        "pub fn f_{i}() -> usize {{ {i} }}
-"
-                    ),
+                    format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
                 )
             })
             .collect();
@@ -4231,31 +4155,14 @@ pub fn dir_codec() {}
         //    (`src/codec.rs` and `src/bin/admin/codec.rs`) linked against `src/limits.rs`:
         let dir = make_temp_dir("cross_sel_multi_codec");
         fs::create_dir_all(dir.join("src/bin/admin")).unwrap();
-        fs::write(
-            dir.join("src/codec.rs"),
-            "pub const A: i32 = 10;
-",
-        )
-        .unwrap();
+        fs::write(dir.join("src/codec.rs"), "pub const A: i32 = 10;\n").unwrap();
         fs::write(
             dir.join("src/bin/admin/codec.rs"),
-            "pub const A: i32 = 10;
-",
+            "pub const A: i32 = 10;\n",
         )
         .unwrap();
-        fs::write(
-            dir.join("src/limits.rs"),
-            "pub const B: i32 = 10;
-",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/lib.rs"),
-            "pub mod codec;
-pub mod limits;
-",
-        )
-        .unwrap();
+        fs::write(dir.join("src/limits.rs"), "pub const B: i32 = 10;\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub mod codec;\npub mod limits;\n").unwrap();
 
         let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
         run_git(&dir, &["add", "."], None).unwrap();
@@ -4281,9 +4188,7 @@ pub mod limits;
                 f1.fencing_token,
                 &[FileArtifact {
                     path: "src/limits.rs".to_string(),
-                    content: "// @invariant: src/limits.rs::B - src/codec.rs::A <= -2
-pub const B: i32 = 10;
-"
+                    content: "// @invariant: src/limits.rs::B - src/codec.rs::A <= -2\npub const B: i32 = 10;\n"
                     .to_string(),
                 }],
                 "contradict library codec vs limits",
@@ -4599,6 +4504,230 @@ pub const B: i32 = 10;
                 .unwrap()
                 .passed,
             "integrate must also reject `src/codec.rs::CAP >= 20` against `global::CAP <= 10`"
+        );
+        let _ = fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn test_exact_delta_order_isolated_mixed_modules_unique_const_pair_and_crystallized_const() {
+        use crate::blast::{HypotheticalChange, WhatIfConfig};
+
+        // 1. Exact lexicographic `(f64, i32)` order without epsilon inversion (#4986596396):
+        //    - `X == 0`, `X - Y <= 0`, `Y < 5e-10` is SAT (e.g. `X = 0, Y = 0`).
+        //    - `X == 0`, `X - Y <= 0`, `Y <= -5e-10` is UNSAT (`0 <= Y <= -5e-10`).
+        let dir1 = make_temp_dir("exact_delta_5e10");
+        fs::create_dir_all(dir1.join("src")).unwrap();
+        fs::write(dir1.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        run_git(&dir1, &["add", "."], None).unwrap();
+        run_git(&dir1, &["commit", "-m", "seed exact delta"], None).unwrap();
+        let space1 = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        space1.register_spec_constraint("global", "X == 0").unwrap();
+        space1
+            .register_spec_constraint("global", "X - Y <= 0")
+            .unwrap();
+
+        let wi_pos_tiny_sat = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "Y < 5e-10".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_pos_tiny_sat.violated_mucs.is_empty(),
+            "`X == 0 && X - Y <= 0 && Y < 5e-10` is satisfiable at Y = 0: {:?}",
+            wi_pos_tiny_sat.violated_mucs
+        );
+
+        let wi_neg_tiny_unsat = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "Y <= -5e-10".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_neg_tiny_unsat.violated_mucs.is_empty(),
+            "`X == 0 && X - Y <= 0 && Y <= -5e-10` must be UNSAT"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. Independent modules reusing the same unqualified partner name `B` in mixed difference
+        //    constraints (#4986596438):
+        //    `codec::A == 10`, `limits::C == 0`, `codec::A - B <= 0`, `B - limits::C <= 0`
+        //    must stay SAT (`codec::B = 10`, `limits::B = 0`) in BOTH `what-if` and `integrate`!
+        let dir2 = make_temp_dir("isolated_mixed_modules_b");
+        fs::create_dir_all(dir2.join("src")).unwrap();
+        fs::write(dir2.join("src/codec.rs"), "pub fn encode() {}\n").unwrap();
+        fs::write(dir2.join("src/limits.rs"), "pub fn check() {}\n").unwrap();
+        fs::write(dir2.join("src/lib.rs"), "pub mod codec;\npub mod limits;\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        run_git(&dir2, &["add", "."], None).unwrap();
+        run_git(&dir2, &["commit", "-m", "seed codec and limits"], None).unwrap();
+        let space2 = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        space2
+            .register_spec_constraint("global", "codec::A == 10")
+            .unwrap();
+        space2
+            .register_spec_constraint("global", "limits::C == 0")
+            .unwrap();
+        space2
+            .register_spec_constraint("global", "codec::A - B <= 0")
+            .unwrap();
+
+        let wi_indep = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "B - limits::C <= 0".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_indep.violated_mucs.is_empty(),
+            "independent modules `codec` and `limits` must not share global `B` in mixed diffs: {:?}",
+            wi_indep.violated_mucs
+        );
+        space2
+            .register_spec_constraint("global", "B - limits::C <= 0")
+            .unwrap();
+        let f_indep = space2
+            .claim_and_focus(
+                "w-indep",
+                "lib",
+                "touch lib",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space2
+            .submit_worker_changes(
+                "w-indep",
+                f_indep.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub mod codec;\npub mod limits;\npub fn ready() -> bool { true }\n"
+                        .to_string(),
+                }],
+                "clean touch",
+            )
+            .unwrap();
+        let rep_indep = space2
+            .integrate_wave_full(None, true, false, false)
+            .unwrap();
+        assert!(
+            rep_indep.passed,
+            "integrate must accept independent module-local `B` in mixed diffs: {}",
+            rep_indep.diagnostic
+        );
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 3. Unique `const_defs` pair across files must still be enforced under global `A - B <= 0`
+        //    even when a third file `src/extra.rs` references `src/extra.rs::A >= 0` (#4986596484)!
+        let dir3 = make_temp_dir("unique_const_pair_with_extra_annotation");
+        fs::create_dir_all(dir3.join("src")).unwrap();
+        fs::write(dir3.join("src/a.rs"), "pub const A: i32 = 10;\n").unwrap();
+        fs::write(dir3.join("src/b.rs"), "pub const B: i32 = 0;\n").unwrap();
+        fs::write(dir3.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        fs::write(
+            dir3.join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub mod extra;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        run_git(&dir3, &["add", "."], None).unwrap();
+        run_git(&dir3, &["commit", "-m", "seed unique const pair"], None).unwrap();
+        let space3 = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        space3
+            .register_spec_constraint("global", "A - B <= 0")
+            .unwrap();
+        space3
+            .register_spec_constraint("global", "src/extra.rs::A >= 0")
+            .unwrap();
+
+        let wi_const_pair = space3
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/extra.rs::B >= 10".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_const_pair.violated_mucs.is_empty(),
+            "what-if must still catch unique const pair `src/a.rs::A (10) - src/b.rs::B (0) <= 0` despite `src/extra.rs` annotations"
+        );
+        let f_cp = space3
+            .claim_and_focus(
+                "w-cp",
+                "extra",
+                "annotate extra",
+                vec!["src/extra.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space3
+            .submit_worker_changes(
+                "w-cp",
+                f_cp.fencing_token,
+                &[FileArtifact {
+                    path: "src/extra.rs".to_string(),
+                    content: "// @invariant: src/extra.rs::B >= 10\npub fn extra() {}\n"
+                        .to_string(),
+                }],
+                "stage extra annotation",
+            )
+            .unwrap();
+        assert!(
+            !space3
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "integrate must reject violated unique const pair `src/a.rs::A (10) - src/b.rs::B (0) <= 0`"
+        );
+        let _ = fs::remove_dir_all(&dir3);
+
+        // 4. Crystallized public constant contract (`space crystallize --module codec --sig 'pub const CAP: u32 = 20;'`)
+        //    with no real `.rs` definition yet must be enforced by `what-if --change 'CAP <= 10'` (#4986596525)!
+        let dir4 = make_temp_dir("crystallized_const_what_if");
+        fs::create_dir_all(dir4.join("src")).unwrap();
+        fs::write(dir4.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir4, "main").unwrap();
+        run_git(&dir4, &["add", "."], None).unwrap();
+        run_git(&dir4, &["commit", "-m", "seed empty lib"], None).unwrap();
+        let space4 = AgentGitSpace::open_or_init(&dir4, "main").unwrap();
+        space4
+            .crystallize_contract("codec", "pub const CAP: u32 = 20;")
+            .unwrap();
+
+        let wi_crystal_unsat = space4
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "CAP <= 10".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_crystal_unsat.violated_mucs.is_empty(),
+            "what-if must detect violation against crystallized `pub const CAP: u32 = 20;`"
+        );
+        let wi_crystal_sat = space4
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "CAP <= 30".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_crystal_sat.violated_mucs.is_empty(),
+            "compatible `CAP <= 30` against crystallized `CAP = 20` must stay SAT"
         );
         let _ = fs::remove_dir_all(&dir4);
     }
