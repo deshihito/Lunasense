@@ -13,6 +13,7 @@ use crate::json::JsonVal;
 use crate::oracle::EpochFilter;
 use crate::space::{AgentGitSpace, FileArtifact};
 use crate::tokenizer::{SubwordTokenizer, Tokenizer};
+use crate::verify::verify_multiplexed_rust_candidates;
 use crate::LunasenseEngine;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -389,10 +390,21 @@ impl McpServer {
             "space_integrate" => {
                 let verify_cmd = args.get_str("verify_cmd");
                 let sync_wt = args.get_bool("sync_worktree").unwrap_or(false);
-                let report = self.space.integrate_wave(verify_cmd, sync_wt)?;
+                let partial = args.get_bool("partial").unwrap_or(false);
+                let report = self
+                    .space
+                    .integrate_wave_with_options(verify_cmd, sync_wt, partial)?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(report.passed)),
                     ("passed".to_string(), JsonVal::Bool(report.passed)),
+                    (
+                        "partial_promotion".to_string(),
+                        JsonVal::Bool(report.partial_promotion),
+                    ),
+                    (
+                        "semantic_short_circuit".to_string(),
+                        JsonVal::Bool(report.semantic_short_circuit),
+                    ),
                     ("wave_id".to_string(), JsonVal::Num(report.wave_id as f64)),
                     ("target_ref".to_string(), JsonVal::Str(report.target_ref)),
                     ("base_commit".to_string(), JsonVal::Str(report.base_commit)),
@@ -485,6 +497,57 @@ impl McpServer {
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("aborted".to_string(), JsonVal::Bool(aborted)),
+                ]))
+            }
+            "lunasense_verify_mux" => {
+                let run_tests = !args.get_bool("metadata_only").unwrap_or(false);
+                let arr = args
+                    .get("candidates")
+                    .and_then(JsonVal::as_arr)
+                    .ok_or("missing `candidates` array")?;
+                let mut cands = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let id = item.get_str("id").ok_or("missing `id`")?.to_string();
+                    let code = if let Some(c) = item.get_str("content") {
+                        c.to_string()
+                    } else if let Some(sp) = item.get_str("src_path") {
+                        fs::read_to_string(sp).map_err(|e| format!("failed to read `{sp}`: {e}"))?
+                    } else {
+                        return Err("each candidate requires `content` or `src_path`".to_string());
+                    };
+                    cands.push((id, code));
+                }
+                let rep = verify_multiplexed_rust_candidates(&cands, run_tests)?;
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    (
+                        "rustc_invocations".to_string(),
+                        JsonVal::Num(rep.rustc_invocations as f64),
+                    ),
+                    ("elapsed_ms".to_string(), JsonVal::Num(rep.elapsed_ms)),
+                    (
+                        "passed_candidates".to_string(),
+                        JsonVal::Arr(
+                            rep.passed_candidates
+                                .into_iter()
+                                .map(JsonVal::Str)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "rejected_candidates".to_string(),
+                        JsonVal::Arr(
+                            rep.rejected_candidates
+                                .into_iter()
+                                .map(|(id, diag)| {
+                                    JsonVal::Obj(vec![
+                                        ("id".to_string(), JsonVal::Str(id)),
+                                        ("diagnostic".to_string(), JsonVal::Str(diag)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
                 ]))
             }
             "lunasense_draft" => {
@@ -845,6 +908,11 @@ fn build_tools_list() -> JsonVal {
                 "space_integrate",
                 "Synthesize all staged worker refs in-memory via git merge-tree --write-tree, run clean-room verification, and advance target branch fail-closed.",
                 &[],
+            ),
+            tool_descriptor(
+                "lunasense_verify_mux",
+                "Compile and test K independent Rust candidate modules in a single Namespace-Multiplexed Super-Crate pass (~7.5ms/candidate) and pinpoint all broken culprits simultaneously.",
+                &["candidates"],
             ),
             tool_descriptor(
                 "lunasense_draft",

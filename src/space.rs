@@ -12,6 +12,7 @@ use crate::dfa::{ContractDecodingDfa, DEFAULT_BAN_ANTI_ETA};
 use crate::json::JsonVal;
 use crate::swarm::{extract_primary_symbol, ContractCrystal, SwarmCoordinator, SwarmModuleSpec};
 use crate::tokenizer::Tokenizer;
+use crate::verify::{read_git_blobs_batch, save_cleanroom_manifest, sync_warm_delta_cleanroom};
 use crate::LunasenseEngine;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -20,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Git ref storing the serialized shared space snapshot (`refs/lunasense/space/state`).
@@ -233,6 +234,10 @@ pub struct WaveIntegrationReport {
     pub integrated_agents: Vec<String>,
     /// Exact culprit agent IDs identified on merge-tree conflict or compiler error attribution.
     pub culprit_agents: Vec<String>,
+    /// True when broken culprit agents were isolated and healthy sibling agents were promoted.
+    pub partial_promotion: bool,
+    /// True when 128-bit Rust semantic token-stream equivalence short-circuited compiler execution.
+    pub semantic_short_circuit: bool,
     /// Verification command output or conflict diagnostic.
     pub diagnostic: String,
     /// Total wall-clock time for N-way merge + verification in milliseconds.
@@ -277,6 +282,8 @@ pub struct SpaceBenchReport {
     pub promoted_commit: String,
 }
 
+type StagedWorkerEntry = (String, String, Vec<(String, String)>);
+
 #[derive(Default)]
 struct SpaceInner {
     wave_id: u64,
@@ -303,6 +310,7 @@ pub struct AgentGitSpace {
     has_hooks_cfg: bool,
     inner: RwLock<SpaceInner>,
     swarm: RwLock<Option<Arc<SwarmCoordinator>>>,
+    cleanroom_lock: Mutex<()>,
     temp_seq: AtomicU64,
 }
 
@@ -351,6 +359,7 @@ impl AgentGitSpace {
                 ..SpaceInner::default()
             }),
             swarm: RwLock::new(None),
+            cleanroom_lock: Mutex::new(()),
             temp_seq: AtomicU64::new(1),
         };
         let _ = space.reload_state_from_git_ref();
@@ -360,6 +369,11 @@ impl AgentGitSpace {
     /// Repository root path.
     pub fn repo_root(&self) -> &Path {
         &self.repo_root
+    }
+
+    /// Path to the persistent `mtime`-preserving warm delta cleanroom directory.
+    pub fn warm_cleanroom_dir(&self) -> PathBuf {
+        self.git_dir.join("lunasense").join("warm_cleanroom")
     }
 
     /// Explicitly flush in-memory shared space metadata (`contracts`, `leases`, `intents`, `wave_id`)
@@ -1326,12 +1340,29 @@ impl AgentGitSpace {
         verify_cmd: Option<&str>,
         sync_worktree_on_pass: bool,
     ) -> Result<WaveIntegrationReport, String> {
+        self.integrate_wave_with_options(verify_cmd, sync_worktree_on_pass, false)
+    }
+
+    /// **Hyper-Verified Wave Integration with Optional Partial Wave Promotion**:
+    ///
+    /// - Materializes strictly changed Git blobs into `.git/lunasense/warm_cleanroom` via a single
+    ///   `git cat-file --batch` pipe, preserving unchanged file `mtime`s and Cargo's incremental cache.
+    /// - Short-circuits compiler execution in `~1 ms` when modified `.rs` files have an identical
+    ///   128-bit semantic token-stream fingerprint to the last verified cleanroom tree.
+    /// - When `allow_partial_promotion == true` and verification fails on a multi-worker wave,
+    ///   isolates the culprit worker(s) from diagnostics (depositing ACO anti-pheromone while keeping
+    ///   their leases staged for retry) and immediately promotes the healthy subset if they pass!
+    pub fn integrate_wave_with_options(
+        &self,
+        verify_cmd: Option<&str>,
+        sync_worktree_on_pass: bool,
+        allow_partial_promotion: bool,
+    ) -> Result<WaveIntegrationReport, String> {
         let t0 = Instant::now();
         let live_head = self.refresh_head_commit()?;
 
         let (wave_id, target_branch, staged_workers, path_to_agent) = {
             let g = self.inner.read().expect("space read");
-            type StagedWorkerEntry = (String, String, Vec<(String, String)>);
             let mut workers: Vec<StagedWorkerEntry> = g
                 .leases_by_agent
                 .values()
@@ -1363,27 +1394,104 @@ impl AgentGitSpace {
             return Err("no staged worker commits available to integrate".to_string());
         }
 
-        let mut integrated_agents = Vec::with_capacity(staged_workers.len());
-        let mut seen_paths: HashMap<String, String> = HashMap::new();
-        let mut index_info_lines = String::new();
-        let mut common_base = staged_workers[0].1.clone();
-        if common_base.is_empty() {
-            common_base.clone_from(&live_head);
+        let attempt = self.try_synthesize_and_verify(
+            wave_id,
+            &target_ref,
+            &live_head,
+            &staged_workers,
+            &path_to_agent,
+            verify_cmd,
+            t0,
+        )?;
+
+        if attempt.passed {
+            return self.commit_verified_subset(
+                attempt,
+                &staged_workers,
+                Vec::new(),
+                false,
+                sync_worktree_on_pass,
+                t0,
+            );
         }
 
-        for (agent_id, _w_base, blobs) in &staged_workers {
+        // Partial Wave Promotion: if enabled, >= 2 workers participated, and strict culprits < N were isolated,
+        // penalize ONLY the culprits and try promoting the remaining healthy workers right away!
+        if allow_partial_promotion
+            && staged_workers.len() >= 2
+            && !attempt.culprit_agents.is_empty()
+            && attempt.culprit_agents.len() < staged_workers.len()
+        {
+            let culprit_set: HashSet<&str> =
+                attempt.culprit_agents.iter().map(String::as_str).collect();
+            let healthy_workers: Vec<StagedWorkerEntry> = staged_workers
+                .iter()
+                .filter(|(aid, _, _)| !culprit_set.contains(aid.as_str()))
+                .cloned()
+                .collect();
+
+            if !healthy_workers.is_empty() {
+                let partial_attempt = self.try_synthesize_and_verify(
+                    wave_id,
+                    &target_ref,
+                    &live_head,
+                    &healthy_workers,
+                    &path_to_agent,
+                    verify_cmd,
+                    t0,
+                )?;
+                if partial_attempt.passed {
+                    // Culprits already received ACO anti-pheromone + `verify_failed` mailbox feedback on Pass 1;
+                    // promote healthy peers now while leaving culprit leases staged for targeted fix!
+                    return self.commit_verified_subset(
+                        partial_attempt,
+                        &healthy_workers,
+                        attempt.culprit_agents,
+                        true,
+                        sync_worktree_on_pass,
+                        t0,
+                    );
+                }
+            }
+        }
+
+        Ok(attempt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_synthesize_and_verify(
+        &self,
+        wave_id: u64,
+        target_ref: &str,
+        live_head: &str,
+        workers: &[StagedWorkerEntry],
+        path_to_agent: &HashMap<String, String>,
+        verify_cmd: Option<&str>,
+        t0: Instant,
+    ) -> Result<WaveIntegrationReport, String> {
+        let mut integrated_agents = Vec::with_capacity(workers.len());
+        let mut seen_paths: HashMap<String, String> = HashMap::new();
+        let mut index_info_lines = String::new();
+        let mut common_base = workers[0].1.clone();
+        if common_base.is_empty() {
+            common_base = live_head.to_string();
+        }
+
+        for (agent_id, _w_base, blobs) in workers {
             for (rel_path, blob_oid) in blobs {
                 if let Some(_prev_holder) = seen_paths.insert(rel_path.clone(), agent_id.clone()) {
                     self.penalize_conflicts(std::slice::from_ref(agent_id), rel_path);
                     return Ok(WaveIntegrationReport {
                         wave_id,
                         passed: false,
-                        target_ref,
-                        base_commit: live_head,
+                        target_ref: target_ref.to_string(),
+                        base_commit: live_head.to_string(),
                         merged_tree_oid: None,
                         promoted_commit_oid: None,
                         integrated_agents,
                         culprit_agents: vec![agent_id.clone()],
+                        partial_promotion: false,
+                        semantic_short_circuit: false,
                         diagnostic: format!(
                             "overlapping wave write on `{rel_path}` by `{agent_id}`"
                         ),
@@ -1426,7 +1534,6 @@ impl AgentGitSpace {
         let _ = fs::remove_file(&synth_idx);
         let mut final_tree = wave_tree_res?;
 
-        // If `live_head` advanced after workers acquired leases, run 3-way in-memory `git merge-tree --write-tree`!
         if common_base != live_head {
             let wave_tmp_commit = run_git(
                 &self.repo_root,
@@ -1446,24 +1553,25 @@ impl AgentGitSpace {
             let mt = Command::new("git")
                 .arg("-C")
                 .arg(&self.repo_root)
-                .args(["merge-tree", "--write-tree", &live_head, &wave_tmp_commit])
+                .args(["merge-tree", "--write-tree", live_head, &wave_tmp_commit])
                 .output()
                 .map_err(|e| format!("git merge-tree failed: {e}"))?;
 
             let stdout = String::from_utf8_lossy(&mt.stdout).to_string();
             if !mt.status.success() {
-                let culprits =
-                    attribute_culprit_agents(&stdout, &path_to_agent, &integrated_agents);
+                let culprits = attribute_culprit_agents(&stdout, path_to_agent, &integrated_agents);
                 self.penalize_conflicts(&culprits, &stdout);
                 return Ok(WaveIntegrationReport {
                     wave_id,
                     passed: false,
-                    target_ref,
-                    base_commit: live_head,
+                    target_ref: target_ref.to_string(),
+                    base_commit: live_head.to_string(),
                     merged_tree_oid: None,
                     promoted_commit_oid: None,
                     integrated_agents,
                     culprit_agents: culprits,
+                    partial_promotion: false,
+                    semantic_short_circuit: false,
                     diagnostic: format!("git merge-tree conflict:\n{stdout}"),
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 });
@@ -1495,23 +1603,33 @@ impl AgentGitSpace {
                 wave_atoms.extend(a);
                 wave_diffs.extend(d);
             }
-            for (agent_id, _, blobs) in &staged_workers {
+            let mut batch_oids: Vec<String> = Vec::new();
+            for (_, _, blobs) in workers {
                 for (_, blob_oid) in blobs {
-                    if let Ok(src) = run_git(&self.repo_root, &["cat-file", "-p", blob_oid], None) {
-                        let start_id = next_aid;
-                        let (a, d, nxt) =
-                            extract_constraints_from_source(&src, next_aid, 0, i16::MAX);
-                        for id in start_id..nxt {
-                            atom_owner.insert(id, agent_id.clone());
+                    batch_oids.push(blob_oid.clone());
+                }
+            }
+            if let Ok(blob_map) = read_git_blobs_batch(&self.repo_root, &batch_oids) {
+                for (agent_id, _, blobs) in workers {
+                    for (_, blob_oid) in blobs {
+                        if let Some(raw_bytes) = blob_map.get(blob_oid) {
+                            if let Ok(src) = std::str::from_utf8(raw_bytes) {
+                                let start_id = next_aid;
+                                let (a, d, nxt) =
+                                    extract_constraints_from_source(src, next_aid, 0, i16::MAX);
+                                for id in start_id..nxt {
+                                    atom_owner.insert(id, agent_id.clone());
+                                }
+                                next_aid = nxt;
+                                wave_atoms.extend(a);
+                                wave_diffs.extend(d);
+                            }
                         }
-                        next_aid = nxt;
-                        wave_atoms.extend(a);
-                        wave_diffs.extend(d);
                     }
                 }
             }
             if (!wave_atoms.is_empty() || !wave_diffs.is_empty())
-                && (!pinned_specs.is_empty() || staged_workers.len() >= 2)
+                && (!pinned_specs.is_empty() || workers.len() >= 2)
             {
                 if let Some(muc) = extract_minimal_unsat_core(&wave_atoms, &wave_diffs) {
                     let mut culprits = Vec::new();
@@ -1532,12 +1650,14 @@ impl AgentGitSpace {
                     return Ok(WaveIntegrationReport {
                         wave_id,
                         passed: false,
-                        target_ref,
-                        base_commit: live_head,
+                        target_ref: target_ref.to_string(),
+                        base_commit: live_head.to_string(),
                         merged_tree_oid: Some(final_tree),
                         promoted_commit_oid: None,
                         integrated_agents,
                         culprit_agents: culprits,
+                        partial_promotion: false,
+                        semantic_short_circuit: false,
                         diagnostic: diag,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     });
@@ -1546,105 +1666,141 @@ impl AgentGitSpace {
         }
 
         let mut verify_output = String::from("verification skipped (no verify_cmd)");
+        let mut semantic_short_circuit = false;
+
         if let Some(cmd_str) = verify_cmd {
-            if !cmd_str.trim().is_empty() {
-                let cleanroom_dir = env::temp_dir().join(format!(
-                    "lunasense_cleanroom_w{}_{}_{}",
-                    wave_id,
-                    std::process::id(),
-                    seq
-                ));
-                let cleanroom_idx = self.git_dir.join("lunasense").join(format!(
-                    "cleanroom_idx_w{}_{}_{}",
-                    wave_id,
-                    std::process::id(),
-                    seq
-                ));
-                let _ = fs::remove_dir_all(&cleanroom_dir);
-                let _ = fs::remove_file(&cleanroom_idx);
-                fs::create_dir_all(&cleanroom_dir)
-                    .map_err(|e| format!("failed to create cleanroom dir: {e}"))?;
+            let trimmed_cmd = cmd_str.trim();
+            if !trimmed_cmd.is_empty() {
+                let _guard = self.cleanroom_lock.lock().expect("cleanroom lock");
+                let cleanroom_dir = self.warm_cleanroom_dir();
+                let manifest_path = self
+                    .git_dir
+                    .join("lunasense")
+                    .join("warm_cleanroom_manifest.json");
 
-                let checkout_res = (|| -> Result<(), String> {
-                    run_git_with_index(
-                        &self.repo_root,
-                        &cleanroom_idx,
-                        &["read-tree", &final_tree],
-                        None,
-                    )?;
-                    let status = Command::new("git")
-                        .arg("--git-dir")
-                        .arg(&self.git_dir)
-                        .arg("--work-tree")
-                        .arg(&cleanroom_dir)
-                        .env("GIT_INDEX_FILE", &cleanroom_idx)
-                        .args(["checkout-index", "-a", "-f"])
-                        .output()
-                        .map_err(|e| format!("checkout-index failed: {e}"))?;
-                    if !status.status.success() {
-                        return Err(String::from_utf8_lossy(&status.stderr).trim().to_string());
-                    }
-                    Ok(())
-                })();
+                let sync_state = sync_warm_delta_cleanroom(
+                    &self.repo_root,
+                    &cleanroom_dir,
+                    &manifest_path,
+                    &final_tree,
+                    trimmed_cmd,
+                )?;
 
-                let _ = fs::remove_file(&cleanroom_idx);
-                if let Err(e) = checkout_res {
-                    let _ = fs::remove_dir_all(&cleanroom_dir);
-                    return Err(format!("cleanroom materialization error: {e}"));
-                }
-
-                let verify_exec = run_shell_in_dir(&cleanroom_dir, cmd_str);
-                let _ = fs::remove_dir_all(&cleanroom_dir);
-
-                let (passed_cmd, combined_log) = verify_exec?;
-                verify_output = combined_log;
-
-                if !passed_cmd {
-                    let culprits = attribute_culprit_agents(
-                        &verify_output,
-                        &path_to_agent,
-                        &integrated_agents,
+                if sync_state.semantic_equivalent_to_last_pass {
+                    semantic_short_circuit = true;
+                    verify_output =
+                        String::from("semantic-token-fingerprint short-circuit (128-bit match)");
+                    let _ = save_cleanroom_manifest(&manifest_path, &sync_state, trimmed_cmd, true);
+                } else {
+                    let (passed_cmd, combined_log) = run_shell_in_dir(&cleanroom_dir, trimmed_cmd)?;
+                    let _ = save_cleanroom_manifest(
+                        &manifest_path,
+                        &sync_state,
+                        trimmed_cmd,
+                        passed_cmd,
                     );
-                    self.penalize_conflicts(&culprits, &verify_output);
-                    self.record_lineage_ref(wave_id, false, &final_tree, &verify_output)?;
-                    return Ok(WaveIntegrationReport {
-                        wave_id,
-                        passed: false,
-                        target_ref,
-                        base_commit: live_head,
-                        merged_tree_oid: Some(final_tree),
-                        promoted_commit_oid: None,
-                        integrated_agents,
-                        culprit_agents: culprits,
-                        diagnostic: verify_output,
-                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    });
+                    verify_output = combined_log;
+
+                    if !passed_cmd {
+                        let culprits = attribute_culprit_agents(
+                            &verify_output,
+                            path_to_agent,
+                            &integrated_agents,
+                        );
+                        self.penalize_conflicts(&culprits, &verify_output);
+                        self.record_lineage_ref(wave_id, false, &final_tree, &verify_output)?;
+                        return Ok(WaveIntegrationReport {
+                            wave_id,
+                            passed: false,
+                            target_ref: target_ref.to_string(),
+                            base_commit: live_head.to_string(),
+                            merged_tree_oid: Some(final_tree),
+                            promoted_commit_oid: None,
+                            integrated_agents,
+                            culprit_agents: culprits,
+                            partial_promotion: false,
+                            semantic_short_circuit: false,
+                            diagnostic: verify_output,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        });
+                    }
                 }
             }
         }
 
-        let msg = format!(
-            "lunasense-space: integrate wave #{wave_id} ({} parallel workers verified)",
-            integrated_agents.len()
-        );
+        Ok(WaveIntegrationReport {
+            wave_id,
+            passed: true,
+            target_ref: target_ref.to_string(),
+            base_commit: live_head.to_string(),
+            merged_tree_oid: Some(final_tree),
+            promoted_commit_oid: None,
+            integrated_agents,
+            culprit_agents: Vec::new(),
+            partial_promotion: false,
+            semantic_short_circuit,
+            diagnostic: verify_output,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn commit_verified_subset(
+        &self,
+        mut verified: WaveIntegrationReport,
+        promoted_workers: &[StagedWorkerEntry],
+        isolated_culprits: Vec<String>,
+        is_partial: bool,
+        sync_worktree_on_pass: bool,
+        t0: Instant,
+    ) -> Result<WaveIntegrationReport, String> {
+        let final_tree = verified
+            .merged_tree_oid
+            .clone()
+            .ok_or("missing merged_tree_oid on verified wave")?;
+        let wave_id = verified.wave_id;
+        let live_head = &verified.base_commit;
+        let target_ref = &verified.target_ref;
+
+        let msg = if is_partial {
+            format!(
+                "lunasense-space: partial-promote wave #{wave_id} ({} healthy workers verified; {} culprits isolated)",
+                verified.integrated_agents.len(),
+                isolated_culprits.len()
+            )
+        } else {
+            format!(
+                "lunasense-space: integrate wave #{wave_id} ({} parallel workers verified)",
+                verified.integrated_agents.len()
+            )
+        };
         let promoted_oid = run_git(
             &self.repo_root,
-            &["commit-tree", &final_tree, "-p", &live_head, "-m", &msg],
+            &["commit-tree", &final_tree, "-p", live_head, "-m", &msg],
             None,
         )?
         .trim()
         .to_string();
 
+        let promoted_agent_set: HashSet<&str> = promoted_workers
+            .iter()
+            .map(|(aid, _, _)| aid.as_str())
+            .collect();
+
         {
             let mut g = self.inner.write().expect("space write");
-            for (agent_id, _, _) in &staged_workers {
+            for (agent_id, _, _) in promoted_workers {
                 g.leases_by_agent.remove(agent_id);
                 if let Some(slot_id) = agent_id.strip_prefix("oracle:") {
                     g.oracle_slots.remove(slot_id);
                 }
             }
             for intent in &mut g.intents {
-                if intent.status == IntentStatus::Staged {
+                if intent.status == IntentStatus::Staged
+                    && intent
+                        .assignee
+                        .as_deref()
+                        .is_some_and(|a| promoted_agent_set.contains(a))
+                {
                     intent.status = IntentStatus::Integrated;
                 }
             }
@@ -1655,10 +1811,9 @@ impl AgentGitSpace {
 
         let state_blob = self.serialize_state_blob()?;
         let lineage_blob =
-            self.create_lineage_blob(wave_id, true, &promoted_oid, &verify_output)?;
+            self.create_lineage_blob(wave_id, true, &promoted_oid, &verified.diagnostic)?;
         let lineage_ref = format!("{VERIFY_LINEAGE_PREFIX}wave-{wave_id}");
 
-        // Atomic single-process Git ref transaction (`target_ref` CAS + state refs + lineage ref)!
         let mut tx = String::new();
         tx.push_str(&format!("update {target_ref} {promoted_oid} {live_head}\n"));
         tx.push_str(&format!("update {SPACE_STATE_REF} {state_blob}\n"));
@@ -1674,20 +1829,13 @@ impl AgentGitSpace {
             let _ = run_git(&self.repo_root, &["reset", "--hard", &promoted_oid], None);
         }
 
-        self.dispatch_hook("on_wave_integrated", &target_ref, &promoted_oid);
+        self.dispatch_hook("on_wave_integrated", target_ref, &promoted_oid);
 
-        Ok(WaveIntegrationReport {
-            wave_id,
-            passed: true,
-            target_ref,
-            base_commit: live_head,
-            merged_tree_oid: Some(final_tree),
-            promoted_commit_oid: Some(promoted_oid),
-            integrated_agents,
-            culprit_agents: Vec::new(),
-            diagnostic: verify_output,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        })
+        verified.promoted_commit_oid = Some(promoted_oid);
+        verified.culprit_agents = isolated_culprits;
+        verified.partial_promotion = is_partial;
+        verified.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(verified)
     }
 
     /// Snapshot current space status as a [`JsonVal`] object.
@@ -2474,9 +2622,10 @@ fn attribute_culprit_agents(
     path_to_agent: &HashMap<String, String>,
     fallback_agents: &[String],
 ) -> Vec<String> {
+    let norm_diag = diagnostic.replace('\\', "/");
     let mut culprits = Vec::new();
     for (rel_path, agent) in path_to_agent {
-        if diagnostic.contains(rel_path.as_str()) && !culprits.contains(agent) {
+        if norm_diag.contains(rel_path.as_str()) && !culprits.contains(agent) {
             culprits.push(agent.clone());
         }
     }
@@ -2639,18 +2788,22 @@ fn run_git_with_index(
 }
 
 fn run_shell_in_dir(dir: &Path, cmd_str: &str) -> Result<(bool, String), String> {
-    let out = if cfg!(windows) {
-        Command::new("cmd")
-            .current_dir(dir)
-            .args(["/C", cmd_str])
-            .output()
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd_str]);
+        c
     } else {
-        Command::new("sh")
-            .current_dir(dir)
-            .args(["-c", cmd_str])
-            .output()
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd_str]);
+        c
+    };
+    cmd.current_dir(dir);
+    if env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
+        cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
     }
-    .map_err(|e| format!("failed to run verify command `{cmd_str}`: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run verify command `{cmd_str}`: {e}"))?;
 
     let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
     let err_part = String::from_utf8_lossy(&out.stderr);

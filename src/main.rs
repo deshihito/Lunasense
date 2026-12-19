@@ -2,11 +2,11 @@
 
 use lunasense::{
     benchmark_space_vs_worktrees, escape_json, load_engine_from_file, send_daemon_request,
-    write_agent_mcp_configs, AgentGitSpace, BvocabTokenizer, ContractDfaState, DaemonServer,
-    EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree, HypotheticalChange,
-    LunasenseEngine, McpServer, MtpGraftConfig, MtpLookaheadBranch, SpanMeta, SubwordTokenizer,
-    SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k, WhatIfConfig,
-    DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
+    verify_multiplexed_rust_candidates, write_agent_mcp_configs, AgentGitSpace, BvocabTokenizer,
+    ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision,
+    GraftedDraftTree, HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig,
+    MtpLookaheadBranch, SpanMeta, SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer,
+    VerificationTier, VocabBitmask200k, WhatIfConfig, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -41,7 +41,8 @@ fn print_usage() {
            lunasense space abort [--agent <id> | --slot <id>] [--repo <git_dir>]\n  \
            lunasense space what-if --change <sig:sym=new_sig|expr> [--budget N] [--repo <git_dir>]\n  \
            lunasense space add-constraint --statement <expr> [--module <mod>] [--repo <git_dir>]\n  \
-           lunasense space integrate [--verify <cmd>] [--sync-worktree] [--repo <git_dir>]\n  \
+           lunasense space integrate [--verify <cmd>] [--sync-worktree] [--partial] [--repo <git_dir>]\n  \
+           lunasense verify-mux --candidate <id>=<file.rs> [--candidate <id2>=<file2.rs> ...] [--metadata-only]\n  \
            lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
            lunasense swarm-bench [--tokens N] [--queries Q] [--shards S] [--threads T]\n  \
@@ -450,6 +451,7 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
     let mut message = String::new();
     let mut verify_cmd: Option<String> = None;
     let mut sync_wt = false;
+    let mut partial_promote = false;
     let mut slot_id: Option<String> = None;
     let mut placeholder = String::from("DEFERRED_ORACLE_SLOT");
     let mut oracle_value: Option<String> = None;
@@ -558,6 +560,7 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 verify_cmd = Some(rest.get(i).ok_or("missing --verify")?.clone());
             }
             "--sync-worktree" => sync_wt = true,
+            "--partial" => partial_promote = true,
             other => return Err(format!("unknown `space {sub}` option `{other}`")),
         }
         i += 1;
@@ -734,11 +737,17 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
         }
         "integrate" => {
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let rep = space.integrate_wave(verify_cmd.as_deref(), sync_wt)?;
+            let rep = space.integrate_wave_with_options(
+                verify_cmd.as_deref(),
+                sync_wt,
+                partial_promote,
+            )?;
             println!(
-                "{{\"ok\":{},\"passed\":{},\"wave_id\":{},\"promoted_commit_oid\":{},\"elapsed_ms\":{:.2},\"diagnostic\":\"{}\"}}",
+                "{{\"ok\":{},\"passed\":{},\"partial_promotion\":{},\"semantic_short_circuit\":{},\"wave_id\":{},\"promoted_commit_oid\":{},\"elapsed_ms\":{:.2},\"diagnostic\":\"{}\"}}",
                 rep.passed,
                 rep.passed,
+                rep.partial_promotion,
+                rep.semantic_short_circuit,
                 rep.wave_id,
                 match &rep.promoted_commit_oid {
                     Some(oid) => format!("\"{}\"", escape_json(oid)),
@@ -1261,6 +1270,64 @@ fn cmd_dfa_mask(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_verify_mux(args: &[String]) -> Result<(), String> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut run_tests = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--candidate" | "-c" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or("missing `--candidate <id>=<file.rs>` value")?;
+                let (cid, fpath) = spec
+                    .split_once('=')
+                    .ok_or("invalid `--candidate` format (expected `<id>=<file.rs>`)")?;
+                if cid.trim().is_empty() || fpath.trim().is_empty() {
+                    return Err("empty candidate id or file path".to_string());
+                }
+                let src = fs::read_to_string(fpath.trim())
+                    .map_err(|e| format!("failed to read `{fpath}`: {e}"))?;
+                candidates.push((cid.trim().to_string(), src));
+            }
+            "--metadata-only" => run_tests = false,
+            other => return Err(format!("unknown `verify-mux` option `{other}`")),
+        }
+        i += 1;
+    }
+    if candidates.is_empty() {
+        return Err("provide at least one `--candidate <id>=<file.rs>`".to_string());
+    }
+    let rep = verify_multiplexed_rust_candidates(&candidates, run_tests)?;
+    let passed_json: Vec<String> = rep
+        .passed_candidates
+        .iter()
+        .map(|s| format!("\"{}\"", escape_json(s)))
+        .collect();
+    let rej_json: Vec<String> = rep
+        .rejected_candidates
+        .iter()
+        .map(|(id, diag)| {
+            format!(
+                "{{\"id\":\"{}\",\"diagnostic\":\"{}\"}}",
+                escape_json(id),
+                escape_json(diag)
+            )
+        })
+        .collect();
+    println!(
+        "{{\"ok\":true,\"passed_count\":{},\"rejected_count\":{},\"rustc_invocations\":{},\"elapsed_ms\":{:.2},\"passed_candidates\":[{}],\"rejected_candidates\":[{}]}}",
+        rep.passed_candidates.len(),
+        rep.rejected_candidates.len(),
+        rep.rustc_invocations,
+        rep.elapsed_ms,
+        passed_json.join(","),
+        rej_json.join(",")
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -1285,6 +1352,7 @@ fn main() {
         "bench" => cmd_bench(&args[1..]),
         "swarm-bench" => cmd_swarm_bench(&args[1..]),
         "space-bench" => cmd_space_bench(&args[1..]),
+        "verify-mux" => cmd_verify_mux(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`")),
     };
     if let Err(e) = res {

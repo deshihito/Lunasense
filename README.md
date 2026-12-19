@@ -62,7 +62,10 @@ lunasense space register-oracle --slot live_ver --module cfg --path src/config.r
 lunasense space claim --agent wave0-1 --module core --path src/lib.rs
 lunasense space submit --agent wave0-1 --token 1 --map src/lib.rs=/tmp/staged_lib.rs
 lunasense space bind-oracle --slot live_ver --value v1.0.230
-lunasense space integrate --verify "cargo test" --sync-worktree
+lunasense space integrate --verify "cargo test" --partial --sync-worktree
+
+# Verify 16 parallel Rust candidates in 1 multiplexed rustc pass (~7.5ms/candidate)
+lunasense verify-mux --candidate a=cand_a.rs --candidate b=cand_b.rs
 
 # Initialize AgentGit Shared Space & generate .mcp.json + .gemini/settings.json
 lunasense space setup --repo .
