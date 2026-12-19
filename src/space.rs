@@ -1192,7 +1192,9 @@ impl AgentGitSpace {
             0,
             i16::MAX,
         );
-        if check_scoped.atoms.is_empty() && check_scoped.diffs.is_empty() {
+        if !check_scoped.unparsed_specs.is_empty()
+            || (check_scoped.atoms.is_empty() && check_scoped.diffs.is_empty())
+        {
             return Err(format!(
                 "could not parse algebraic, const, or range constraint from `{clean}`"
             ));
@@ -4730,5 +4732,241 @@ mod tests {
             "compatible `CAP <= 30` against crystallized `CAP = 20` must stay SAT"
         );
         let _ = fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn test_mid_comment_annotations_string_literals_same_file_backed_consts_and_non_finite_diff_rejection(
+    ) {
+        use crate::blast::{HypotheticalChange, WhatIfConfig};
+
+        // 1. Mid-comment `@invariant:` / `@constraint:` after descriptive prose vs string literals (#4986645563):
+        //    - `// 上限: @invariant: CAP <= 10` and `/* note: @constraint: MIN_CAP >= 2 */` MUST be enforced!
+        //    - String/raw-string literals containing `"// @invariant: CAP <= 0"` MUST be ignored!
+        let dir1 = make_temp_dir("mid_comment_and_string_literals");
+        fs::create_dir_all(dir1.join("src")).unwrap();
+        fs::write(
+            dir1.join("src/lib.rs"),
+            "// 上限: @invariant: CAP <= 10\n/* 下限メモ: @constraint: CAP >= 2 */\npub const CAP: u32 = 5;\npub fn msg() -> &'static str { \"// @invariant: CAP <= 0\" }\npub fn raw_msg() -> &'static str { r#\"// @constraint: CAP >= 999\"# }\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        run_git(&dir1, &["add", "."], None).unwrap();
+        run_git(&dir1, &["commit", "-m", "seed mid-comment repo"], None).unwrap();
+        let space1 = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+
+        // String literals `CAP <= 0` and `CAP >= 999` must NOT trigger false UNSAT at baseline `CAP = 5`!
+        let wi_clean = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/lib.rs::OTHER <= 100".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_clean.violated_mucs.is_empty(),
+            "string literals containing `@invariant:` must not be parsed as constraints: {:?}",
+            wi_clean.violated_mucs
+        );
+
+        // Staging `pub const CAP: u32 = 20;` must fail against `// 上限: @invariant: CAP <= 10`!
+        let f1 = space1
+            .claim_and_focus(
+                "w-cap",
+                "lib",
+                "overflow CAP",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space1
+            .submit_worker_changes(
+                "w-cap",
+                f1.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "// 上限: @invariant: CAP <= 10\n/* 下限メモ: @constraint: CAP >= 2 */\npub const CAP: u32 = 20;\npub fn msg() -> &'static str { \"// @invariant: CAP <= 0\" }\n"
+                        .to_string(),
+                }],
+                "exceed mid-comment CAP <= 10",
+            )
+            .unwrap();
+        assert!(
+            !space1
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "mid-comment `// 上限: @invariant: CAP <= 10` must reject `CAP = 20`"
+        );
+        space1.abort_worker("w-cap").unwrap();
+
+        // Staging `pub const CAP: u32 = 1;` must fail against `/* 下限メモ: @constraint: CAP >= 2 */`!
+        let f1b = space1
+            .claim_and_focus(
+                "w-cap-low",
+                "lib",
+                "underflow CAP",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space1
+            .submit_worker_changes(
+                "w-cap-low",
+                f1b.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "// 上限: @invariant: CAP <= 10\n/* 下限メモ: @constraint: CAP >= 2 */\npub const CAP: u32 = 1;\n"
+                        .to_string(),
+                }],
+                "violate mid-block-comment CAP >= 2",
+            )
+            .unwrap();
+        assert!(
+            !space1
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "mid-block-comment `@constraint: CAP >= 2` must reject `CAP = 1`"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. Same-file pair backed by `const` + file-qualified spec must NOT cross-couple unrelated
+        //    files' `const` definitions (#4986645590):
+        //    `src/a.rs` (`const A = 10`, `src/a.rs::B == 10`) and `src/b.rs` (`const B = 0`, `src/b.rs::A == 0`)
+        //    under global `A - B <= 0` must be SAT in BOTH `what-if` and `integrate`!
+        let dir2 = make_temp_dir("same_file_backed_const_and_spec");
+        fs::create_dir_all(dir2.join("src")).unwrap();
+        fs::write(dir2.join("src/a.rs"), "pub const A: i32 = 10;\n").unwrap();
+        fs::write(dir2.join("src/b.rs"), "pub const B: i32 = 0;\n").unwrap();
+        fs::write(dir2.join("src/lib.rs"), "pub mod a;\npub mod b;\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        run_git(&dir2, &["add", "."], None).unwrap();
+        run_git(&dir2, &["commit", "-m", "seed a and b"], None).unwrap();
+        let space2 = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        space2
+            .register_spec_constraint("global", "A - B <= 0")
+            .unwrap();
+        space2
+            .register_spec_constraint("global", "src/a.rs::B == 10")
+            .unwrap();
+
+        let wi_same_backed = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/b.rs::A == 0".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_same_backed.violated_mucs.is_empty(),
+            "same-file backed `(a.rs::A=10, a.rs::B=10)` and `(b.rs::A=0, b.rs::B=0)` must not cross-couple: {:?}",
+            wi_same_backed.violated_mucs
+        );
+        space2
+            .register_spec_constraint("global", "src/b.rs::A == 0")
+            .unwrap();
+        let f2 = space2
+            .claim_and_focus(
+                "w-ab",
+                "lib",
+                "touch lib",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space2
+            .submit_worker_changes(
+                "w-ab",
+                f2.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub mod a;\npub mod b;\npub fn ok() {}\n".to_string(),
+                }],
+                "clean touch",
+            )
+            .unwrap();
+        let rep2 = space2
+            .integrate_wave_full(None, true, false, false)
+            .unwrap();
+        assert!(
+            rep2.passed,
+            "integrate must accept same-file backed `(A, B)` pairs without cross-file const coupling: {}",
+            rep2.diagnostic
+        );
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 3. Out-of-`f32`-range / non-finite difference bounds (`A - B <= -1e40`, `A - B <= 1e40`) (#4986645639):
+        //    - `register_spec_constraint` MUST return `Err(...)` instead of accepting `-inf`.
+        //    - Staged `@invariant: A - B <= -1e40` or `what-if` `A - B <= -1e40` MUST fail closed (never pass)!
+        let dir3 = make_temp_dir("non_finite_diff_rejection");
+        fs::create_dir_all(dir3.join("src")).unwrap();
+        fs::write(dir3.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        run_git(&dir3, &["add", "."], None).unwrap();
+        run_git(&dir3, &["commit", "-m", "seed non-finite check"], None).unwrap();
+        let space3 = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        space3
+            .register_spec_constraint("global", "B - A <= 0")
+            .unwrap();
+        assert!(
+            space3
+                .register_spec_constraint("global", "A - B <= -1e40")
+                .is_err(),
+            "`register_spec_constraint` must reject out-of-f32-range `-1e40` with an input error"
+        );
+        assert!(
+            space3
+                .register_spec_constraint("global", "A - B <= 1e40")
+                .is_err(),
+            "`register_spec_constraint` must reject out-of-f32-range `1e40` with an input error"
+        );
+
+        let wi_underflow = space3
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "A - B <= -1e40".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_underflow.violated_mucs.is_empty(),
+            "what-if must fail closed on out-of-range `A - B <= -1e40`"
+        );
+
+        let f3 = space3
+            .claim_and_focus(
+                "w-underflow",
+                "lib",
+                "stage out-of-range annotation",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space3
+            .submit_worker_changes(
+                "w-underflow",
+                f3.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "// @invariant: A - B <= -1e40\npub fn ok() {}\n".to_string(),
+                }],
+                "stage -1e40 invariant",
+            )
+            .unwrap();
+        assert!(
+            !space3
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "integrate must fail closed when a staged `@invariant:` contains an out-of-range `-1e40` bound"
+        );
+        let _ = fs::remove_dir_all(&dir3);
     }
 }

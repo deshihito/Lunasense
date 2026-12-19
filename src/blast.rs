@@ -280,6 +280,43 @@ pub fn check_neighborhood_satisfiability(
     atoms: &[TypedConstraintAtom],
     diff_edges: &[DifferenceConstraint],
 ) -> SatResult {
+    // 0. Fail-closed single-atom & non-finite difference-bound validation (e.g. `lo > hi`, `NaN`, `-inf`,
+    //    or unparseable/out-of-range saved constraint sentinels).
+    for a in atoms {
+        if a.valid_from_epoch < a.valid_to_epoch {
+            let empty_singleton = a.val_min == a.val_max
+                && (a.flags & (FLAG_MIN_EXCLUSIVE | FLAG_MAX_EXCLUSIVE)) != 0;
+            if a.val_min.is_nan()
+                || a.val_max.is_nan()
+                || (a.op != ConstraintOp::Ne && (a.val_min > a.val_max || empty_singleton))
+            {
+                return SatResult::Unsat(UnsatWitness {
+                    kind: UnsatKind::DisjointValueInterval {
+                        subj_hash32: a.subj_hash32,
+                        prop_id: a.prop_id,
+                        overlap_from_epoch: a.valid_from_epoch,
+                        overlap_to_epoch: a.valid_to_epoch,
+                    },
+                    witness_atom_ids: vec![a.atom_id],
+                });
+            }
+        }
+    }
+    for e in diff_edges {
+        if e.valid_from_epoch < e.valid_to_epoch
+            && (e.max_diff.is_nan() || e.max_diff == f32::NEG_INFINITY)
+        {
+            return SatResult::Unsat(UnsatWitness {
+                kind: UnsatKind::NegativeDifferenceCycle {
+                    cycle_weight: f64::NEG_INFINITY,
+                    overlap_from_epoch: e.valid_from_epoch,
+                    overlap_to_epoch: e.valid_to_epoch,
+                },
+                witness_atom_ids: vec![e.atom_id],
+            });
+        }
+    }
+
     // 1. Pairwise & multi-way Allen temporal + numeric value-interval intersection check,
     //    grouped by `(subj_hash32, prop_id)` when `atoms.len() > 32` to avoid quadratic cross-variable scans.
     if atoms.len() <= 32 {
@@ -647,9 +684,8 @@ pub fn extract_constraints_from_source(
         {
             if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
                 let ident = lhs.split(':').next().unwrap_or("").trim();
-                let val_clean = rhs.trim().replace('_', "");
                 if !ident.is_empty() {
-                    if let Ok(v) = val_clean.parse::<f32>() {
+                    if let Some(v) = parse_finite_f32(rhs) {
                         atoms.push(TypedConstraintAtom::with_epochs(
                             next_atom_id,
                             fnv1a_32(ident),
@@ -699,10 +735,7 @@ fn parse_single_constraint_expr(
     // Range syntax: `IDENT in A..=B`
     if let Some((lhs, rhs)) = clean.split_once(" in ") {
         if let Some((lo_s, hi_s)) = rhs.split_once("..=") {
-            if let (Ok(lo), Ok(hi)) = (
-                lo_s.trim().replace('_', "").parse::<f32>(),
-                hi_s.trim().replace('_', "").parse::<f32>(),
-            ) {
+            if let (Some(lo), Some(hi)) = (parse_finite_f32(lo_s), parse_finite_f32(hi_s)) {
                 let (subj, prop) = split_subj_prop(lhs.trim());
                 atoms.push(TypedConstraintAtom::with_epochs(
                     *next_atom_id,
@@ -733,8 +766,7 @@ fn parse_single_constraint_expr(
     for &(sym, op) in ops {
         if let Some((lhs_raw, rhs_raw)) = clean.split_once(sym) {
             let lhs = lhs_raw.trim();
-            let rhs_num = rhs_raw.trim().replace('_', "");
-            let Ok(val) = rhs_num.parse::<f32>() else {
+            let Some(val) = parse_finite_f32(rhs_raw) else {
                 continue;
             };
 
@@ -857,8 +889,19 @@ pub struct ScopedWorkspaceConstraints {
     pub explicit_modules: Vec<String>,
     /// Raw global unqualified spec expressions (for symmetric projection onto newly introduced modules in `what-if`).
     pub global_unqualified_exprs: Vec<String>,
+    /// Any explicit constraint or annotation expressions that failed finite syntax/range parsing.
+    pub unparsed_specs: Vec<String>,
     /// Next unused atom ID after extraction.
     pub next_atom_id: u32,
+}
+
+#[inline]
+fn parse_finite_f32(raw: &str) -> Option<f32> {
+    raw.trim()
+        .replace('_', "")
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (-*v).is_finite())
 }
 
 #[derive(Clone, Debug)]
@@ -1070,9 +1113,8 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
     {
         if let Some((lhs, rhs)) = rest.split_once('=') {
             let ident = lhs.split(':').next().unwrap_or("").trim();
-            let val_clean = rhs.trim().replace('_', "");
             if is_qualified_ident_like(ident) {
-                if let Ok(v) = val_clean.parse::<f32>() {
+                if let Some(v) = parse_finite_f32(rhs) {
                     return vec![ParsedSpecExpr::Unary {
                         var_name: ident.to_string(),
                         op: ConstraintOp::Eq,
@@ -1087,10 +1129,7 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
 
     if let Some((lhs, rhs)) = clean.split_once(" in ") {
         if let Some((lo_s, hi_s)) = rhs.split_once("..=") {
-            if let (Ok(lo), Ok(hi)) = (
-                lo_s.trim().replace('_', "").parse::<f32>(),
-                hi_s.trim().replace('_', "").parse::<f32>(),
-            ) {
+            if let (Some(lo), Some(hi)) = (parse_finite_f32(lo_s), parse_finite_f32(hi_s)) {
                 let lhs_trim = lhs.trim();
                 if is_qualified_ident_or_prop(lhs_trim) {
                     return vec![ParsedSpecExpr::Unary {
@@ -1117,8 +1156,7 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
     for &(sym, op) in ops {
         if let Some((lhs_raw, rhs_raw)) = clean.split_once(sym) {
             let lhs = lhs_raw.trim();
-            let rhs_num = rhs_raw.trim().replace('_', "");
-            let Ok(val) = rhs_num.parse::<f32>() else {
+            let Some(val) = parse_finite_f32(rhs_raw) else {
                 continue;
             };
 
@@ -1576,28 +1614,28 @@ fn emit_parsed_spec_expr(
                 }
             } else {
                 // Same-selector difference constraint (`u_sel_key == v_sel_key`, e.g. both global `A - B <= 0`
-                // or `--module codec` `A - B <= 1`): prefer shared files `uf == vf`, falling back to a unique
-                // cross-file pair only when no single file hosts both variables.
-                let mut emitted_same_target = false;
+                // or `--module codec` `A - B <= 1`): evaluate within every file hosting both variables first,
+                // and only link a unique cross-file pair when neither endpoint already pairs on its own file.
+                let mut same_target_files: HashSet<String> = HashSet::new();
                 for uf in &u_files {
-                    if v_files.iter().any(|vf| vf == uf)
-                        && emitted_file_pairs.insert((uf.clone(), uf.clone()))
-                    {
-                        emitted_same_target = true;
-                        let p_aid = *next_atom_id;
-                        *next_atom_id += 1;
-                        diffs_out.push(DifferenceConstraint {
-                            atom_id: p_aid,
-                            var_u: fnv1a_32(&format!("{uf}::{u_leaf}")),
-                            var_v: fnv1a_32(&format!("{uf}::{v_leaf}")),
-                            max_diff,
-                            valid_from_epoch,
-                            valid_to_epoch,
-                        });
-                        on_atom(p_aid);
+                    if v_files.iter().any(|vf| vf == uf) {
+                        same_target_files.insert(uf.clone());
+                        if emitted_file_pairs.insert((uf.clone(), uf.clone())) {
+                            let p_aid = *next_atom_id;
+                            *next_atom_id += 1;
+                            diffs_out.push(DifferenceConstraint {
+                                atom_id: p_aid,
+                                var_u: fnv1a_32(&format!("{uf}::{u_leaf}")),
+                                var_v: fnv1a_32(&format!("{uf}::{v_leaf}")),
+                                max_diff,
+                                valid_from_epoch,
+                                valid_to_epoch,
+                            });
+                            on_atom(p_aid);
+                        }
                     }
                 }
-                if !emitted_same_target
+                if same_target_files.is_empty()
                     && u_files.len() == 1
                     && v_files.len() == 1
                     && emitted_file_pairs.insert((u_files[0].clone(), v_files[0].clone()))
@@ -1645,50 +1683,273 @@ fn emit_parsed_spec_expr(
                         };
                     let u_consts = collect_const_candidates(u_sel, &u_sel_key, u_leaf);
                     let v_consts = collect_const_candidates(v_sel, &v_sel_key, v_leaf);
-                    let has_same_const_file = u_consts
-                        .iter()
-                        .any(|(up, _)| v_consts.iter().any(|(vp, _)| up == vp));
-                    let u_unique = if u_consts.len() == 1 {
-                        Some(u_consts[0].clone())
-                    } else if !emitted_same_target && u_files.len() == 1 {
-                        Some((
-                            u_files[0].clone(),
-                            fnv1a_32(&format!("{}::{u_leaf}", u_files[0])),
-                        ))
-                    } else {
-                        None
-                    };
-                    let v_unique = if v_consts.len() == 1 {
-                        Some(v_consts[0].clone())
-                    } else if !emitted_same_target && v_files.len() == 1 {
-                        Some((
-                            v_files[0].clone(),
-                            fnv1a_32(&format!("{}::{v_leaf}", v_files[0])),
-                        ))
-                    } else {
-                        None
-                    };
-                    if !has_same_const_file {
-                        if let (Some((up, uvid)), Some((vp, vvid))) = (u_unique, v_unique) {
-                            if up != vp && emitted_file_pairs.insert((up, vp)) {
-                                let p_aid = *next_atom_id;
-                                *next_atom_id += 1;
-                                diffs_out.push(DifferenceConstraint {
-                                    atom_id: p_aid,
-                                    var_u: uvid,
-                                    var_v: vvid,
-                                    max_diff,
-                                    valid_from_epoch,
-                                    valid_to_epoch,
-                                });
-                                on_atom(p_aid);
-                            }
+                    if u_consts.len() == 1 && v_consts.len() == 1 {
+                        let (up, uvid) = &u_consts[0];
+                        let (vp, vvid) = &v_consts[0];
+                        if up != vp
+                            && !same_target_files.contains(up)
+                            && !same_target_files.contains(vp)
+                            && emitted_file_pairs.insert((up.clone(), vp.clone()))
+                        {
+                            let p_aid = *next_atom_id;
+                            *next_atom_id += 1;
+                            diffs_out.push(DifferenceConstraint {
+                                atom_id: p_aid,
+                                var_u: *uvid,
+                                var_v: *vvid,
+                                max_diff,
+                                valid_from_epoch,
+                                valid_to_epoch,
+                            });
+                            on_atom(p_aid);
                         }
                     }
                 }
             }
         }
     }
+}
+
+fn strip_matched_backtick_spans(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            let mut ticks = 1usize;
+            while idx + ticks < bytes.len() && bytes[idx + ticks] == b'`' {
+                ticks += 1;
+            }
+            let delim = &line[idx..idx + ticks];
+            if let Some(rel_close) = line[idx + ticks..].find(delim) {
+                let span_end = idx + ticks + rel_close + ticks;
+                out.push(' ');
+                idx = span_end;
+                continue;
+            }
+        }
+        let ch = line[idx..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_annotations_from_comment_text(comment_line: &str) -> Vec<(&'static str, String)> {
+    let cleaned = strip_matched_backtick_spans(comment_line);
+    let mut markers: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < cleaned.len() {
+        let next_inv = cleaned[pos..]
+            .find("@invariant:")
+            .map(|o| (pos + o, 11usize, "@invariant"));
+        let next_con = cleaned[pos..]
+            .find("@constraint:")
+            .map(|o| (pos + o, 12usize, "@constraint"));
+        let chosen = match (next_inv, next_con) {
+            (Some(a), Some(b)) => {
+                if a.0 <= b.0 {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((m_start, m_len, kind)) = chosen else {
+            break;
+        };
+        markers.push((m_start, m_len, kind));
+        pos = m_start + m_len;
+    }
+
+    let mut out = Vec::with_capacity(markers.len());
+    for (idx, &(m_start, m_len, kind)) in markers.iter().enumerate() {
+        let seg_end = markers
+            .get(idx + 1)
+            .map(|nxt| nxt.0)
+            .unwrap_or(cleaned.len());
+        let raw_seg = cleaned[m_start + m_len..seg_end]
+            .trim_end_matches("*/")
+            .trim();
+        let expr = raw_seg.split(';').next().unwrap_or("").trim().to_string();
+        out.push((kind, expr));
+    }
+    out
+}
+
+fn split_rust_code_and_comments(source: &str) -> (String, Vec<String>) {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut code_out = String::with_capacity(n);
+    let mut comments: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    let is_ident_continue = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+
+    while i < n {
+        let b = bytes[i];
+
+        // Line comment `//...`
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let start = i + 2;
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            comments.push(source[start..i].to_string());
+            continue;
+        }
+
+        // Nested block comment `/* ... */`
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i + 2;
+            i += 2;
+            let mut depth = 1usize;
+            let mut block_end = n;
+            while i < n && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    if depth == 0 {
+                        block_end = i;
+                        i += 2;
+                        break;
+                    }
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        code_out.push('\n');
+                    }
+                    let ch = source[i..].chars().next().unwrap_or(' ');
+                    i += ch.len_utf8();
+                }
+            }
+            for cline in source[start..block_end].lines() {
+                comments.push(cline.to_string());
+            }
+            code_out.push(' ');
+            continue;
+        }
+
+        // Raw string literal `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'r'))
+            && (i == 0 || (!is_ident_continue(bytes[i - 1]) && bytes[i - 1] != b'\''))
+        {
+            let r_pos = if b == b'r' { i } else { i + 1 };
+            let mut hashes = 0usize;
+            let mut k = r_pos + 1;
+            while k < n && bytes[k] == b'#' {
+                hashes += 1;
+                k += 1;
+            }
+            if k < n && bytes[k] == b'"' {
+                i = k + 1;
+                while i < n {
+                    if bytes[i] == b'\n' {
+                        code_out.push('\n');
+                        i += 1;
+                        continue;
+                    }
+                    if bytes[i] == b'"'
+                        && i + 1 + hashes <= n
+                        && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    let ch = source[i..].chars().next().unwrap_or(' ');
+                    i += ch.len_utf8();
+                }
+                code_out.push_str("\"\"");
+                continue;
+            }
+        }
+
+        // Normal or byte string literal `"..."` / `b"..."`
+        if b == b'"'
+            || (b == b'b'
+                && i + 1 < n
+                && bytes[i + 1] == b'"'
+                && (i == 0 || !is_ident_continue(bytes[i - 1])))
+        {
+            i += if b == b'b' { 2 } else { 1 };
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < n {
+                        if bytes[i] == b'\n' {
+                            code_out.push('\n');
+                        }
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    code_out.push('\n');
+                    i += 1;
+                    continue;
+                }
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                i += ch.len_utf8();
+            }
+            code_out.push_str("\"\"");
+            continue;
+        }
+
+        // Character literal `'c'` or `'\...'` (distinguished from lifetime `'a`)
+        if b == b'\''
+            || (b == b'b'
+                && i + 1 < n
+                && bytes[i + 1] == b'\''
+                && (i == 0 || !is_ident_continue(bytes[i - 1])))
+        {
+            let q_pos = if b == b'b' { i + 1 } else { i };
+            if q_pos + 1 < n {
+                if bytes[q_pos + 1] == b'\\' && q_pos + 2 < n {
+                    let esc_ch = source[q_pos + 2..].chars().next().unwrap_or(' ');
+                    let mut k = q_pos + 2 + esc_ch.len_utf8();
+                    let mut found_close = None;
+                    while k < n && bytes[k] != b'\n' && k - q_pos <= 14 {
+                        if bytes[k] == b'\'' {
+                            found_close = Some(k + 1);
+                            break;
+                        }
+                        let ch = source[k..].chars().next().unwrap_or(' ');
+                        k += ch.len_utf8();
+                    }
+                    if let Some(nxt_i) = found_close {
+                        i = nxt_i;
+                        code_out.push_str("'x'");
+                        continue;
+                    }
+                } else {
+                    let ch = source[q_pos + 1..].chars().next().unwrap_or('\n');
+                    let after_ch = q_pos + 1 + ch.len_utf8();
+                    if ch != '\'' && ch != '\n' && after_ch < n && bytes[after_ch] == b'\'' {
+                        i = after_ch + 1;
+                        code_out.push_str("'x'");
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        code_out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (code_out, comments)
 }
 
 fn prescan_workspace_constraint_parts(
@@ -1707,96 +1968,65 @@ fn prescan_workspace_constraint_parts(
         if is_real_rs && !rs_paths.iter().any(|x| x == &norm_rel) {
             rs_paths.push(norm_rel.clone());
         }
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
 
-            let annot_target = if is_rs_source {
-                if trimmed.starts_with("//")
-                    || trimmed.starts_with("/*")
-                    || trimmed.starts_with('*')
+        if is_rs_source {
+            let (code_only, comment_lines) = split_rust_code_and_comments(content);
+            for cline in &comment_lines {
+                for (kind, expr) in extract_annotations_from_comment_text(cline) {
+                    pending_specs.push(PendingSpecExpr {
+                        module_id: "global".to_string(),
+                        source: rel_path.clone(),
+                        label: format!("{kind} in `{rel_path}`: {expr}"),
+                        expr,
+                        is_hypothetical: false,
+                    });
+                }
+            }
+            for raw_line in code_only.lines() {
+                let trimmed = raw_line.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("pub const ")
+                    .or_else(|| trimmed.strip_prefix("const "))
                 {
-                    Some(
-                        trimmed
-                            .trim_start_matches('/')
-                            .trim_start_matches('*')
-                            .trim_start_matches('!')
-                            .trim_end_matches("*/")
-                            .trim(),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                Some(trimmed)
-            };
-            if let Some(at) = annot_target {
-                let inv_expr = if is_rs_source {
-                    at.strip_prefix("@invariant:").map(str::trim)
-                } else {
-                    at.find("@invariant:").map(|pos| at[pos + 11..].trim())
-                };
-                if let Some(expr) = inv_expr {
-                    if !expr.is_empty() {
-                        pending_specs.push(PendingSpecExpr {
-                            module_id: "global".to_string(),
-                            source: rel_path.clone(),
-                            label: format!("@invariant in `{rel_path}`: {expr}"),
-                            expr: expr.to_string(),
-                            is_hypothetical: false,
-                        });
-                    }
-                    continue;
-                }
-                let con_expr = if is_rs_source {
-                    at.strip_prefix("@constraint:").map(str::trim)
-                } else {
-                    at.find("@constraint:").map(|pos| at[pos + 12..].trim())
-                };
-                if let Some(expr) = con_expr {
-                    if !expr.is_empty() {
-                        pending_specs.push(PendingSpecExpr {
-                            module_id: "global".to_string(),
-                            source: rel_path.clone(),
-                            label: format!("@constraint in `{rel_path}`: {expr}"),
-                            expr: expr.to_string(),
-                            is_hypothetical: false,
-                        });
-                    }
-                    continue;
-                }
-            }
-
-            if !is_rs_source {
-                continue;
-            }
-
-            if let Some(rest) = trimmed
-                .strip_prefix("pub const ")
-                .or_else(|| trimmed.strip_prefix("const "))
-            {
-                if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
-                    let ident = lhs.split(':').next().unwrap_or("").trim();
-                    let val_clean = rhs.trim().replace('_', "");
-                    if !ident.is_empty() {
-                        if let Ok(v) = val_clean.parse::<f32>() {
-                            let effective_norm = if is_synthetic_contracts {
-                                format!("__crystallized_contracts__/{}__.rs", const_records.len())
-                            } else {
-                                norm_rel.clone()
-                            };
-                            let scoped_var_id = fnv1a_32(&format!("{effective_norm}::{ident}"));
-                            const_records.push(PreScannedConst {
-                                raw_path: rel_path.clone(),
-                                norm_path: effective_norm,
-                                ident: ident.to_string(),
-                                value: v,
-                                scoped_var_id,
-                            });
+                    if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
+                        let ident = lhs.split(':').next().unwrap_or("").trim();
+                        if !ident.is_empty() {
+                            if let Some(v) = parse_finite_f32(rhs) {
+                                let effective_norm = if is_synthetic_contracts {
+                                    format!(
+                                        "__crystallized_contracts__/{}__.rs",
+                                        const_records.len()
+                                    )
+                                } else {
+                                    norm_rel.clone()
+                                };
+                                let scoped_var_id = fnv1a_32(&format!("{effective_norm}::{ident}"));
+                                const_records.push(PreScannedConst {
+                                    raw_path: rel_path.clone(),
+                                    norm_path: effective_norm,
+                                    ident: ident.to_string(),
+                                    value: v,
+                                    scoped_var_id,
+                                });
+                            }
                         }
                     }
+                }
+            }
+        } else {
+            for raw_line in content.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                for (kind, expr) in extract_annotations_from_comment_text(trimmed) {
+                    pending_specs.push(PendingSpecExpr {
+                        module_id: "global".to_string(),
+                        source: rel_path.clone(),
+                        label: format!("{kind} in `{rel_path}`: {expr}"),
+                        expr,
+                        is_hypothetical: false,
+                    });
                 }
             }
         }
@@ -1816,19 +2046,27 @@ fn append_pending_specs_from_statement(
     stmt: &str,
     is_hypothetical: bool,
 ) {
+    let mut emitted_any = false;
     for raw_line in stmt.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let expr = if let Some(pos) = trimmed.find("@invariant:") {
-            trimmed[pos + 11..].trim()
-        } else if let Some(pos) = trimmed.find("@constraint:") {
-            trimmed[pos + 12..].trim()
+        let annots = extract_annotations_from_comment_text(trimmed);
+        if !annots.is_empty() {
+            for (_, expr) in annots {
+                emitted_any = true;
+                pending_specs.push(PendingSpecExpr {
+                    module_id: module_id.to_string(),
+                    source: source.to_string(),
+                    label: stmt.to_string(),
+                    expr,
+                    is_hypothetical,
+                });
+            }
         } else {
-            trimmed.trim_end_matches(';').trim()
-        };
-        if !expr.is_empty() {
+            let expr = trimmed.trim_end_matches(';').trim();
+            emitted_any = true;
             pending_specs.push(PendingSpecExpr {
                 module_id: module_id.to_string(),
                 source: source.to_string(),
@@ -1837,6 +2075,15 @@ fn append_pending_specs_from_statement(
                 is_hypothetical,
             });
         }
+    }
+    if !emitted_any {
+        pending_specs.push(PendingSpecExpr {
+            module_id: module_id.to_string(),
+            source: source.to_string(),
+            label: stmt.to_string(),
+            expr: String::new(),
+            is_hypothetical,
+        });
     }
 }
 
@@ -1886,6 +2133,35 @@ fn compile_scoped_constraints_from_parts(
         Vec::with_capacity(pending_specs.len());
     for sp in pending_specs {
         let items = parse_single_spec_expr(&sp.expr);
+        if items.is_empty() {
+            out.unparsed_specs
+                .push(format!("{}: `{}`", sp.source, sp.expr));
+            let bad_aid = next_atom_id;
+            next_atom_id += 1;
+            out.atoms.push(TypedConstraintAtom {
+                atom_id: bad_aid,
+                subj_hash32: fnv1a_32("__invalid_or_out_of_range_constraint__"),
+                prop_id: u16::MAX,
+                op: ConstraintOp::InRange,
+                flags: 0,
+                valid_from_epoch,
+                valid_to_epoch,
+                val_min: 1.0,
+                val_max: -1.0,
+            });
+            if sp.is_hypothetical {
+                hypothetical_aids.insert(bad_aid);
+            } else {
+                out.atom_sources.insert(bad_aid, sp.source.clone());
+                out.atom_labels.insert(
+                    bad_aid,
+                    format!(
+                        "invalid or out-of-range constraint in `{}`: {}",
+                        sp.source, sp.label
+                    ),
+                );
+            }
+        }
         for item in &items {
             match item {
                 ParsedSpecExpr::Unary { var_name, .. } => {
@@ -2780,13 +3056,11 @@ pub fn analyze_counterfactual_what_if(
                 signature_breaking_change = true;
             }
             let mut sig_scoped_stmts: Vec<String> = added_constraints.clone();
-            let mut non_annotated_sig_lines = String::new();
-            for line in new_signature.lines() {
-                if line.contains("@invariant:") || line.contains("@constraint:") {
-                    sig_scoped_stmts.push(line.to_string());
-                } else {
-                    non_annotated_sig_lines.push_str(line);
-                    non_annotated_sig_lines.push('\n');
+            let (non_annotated_sig_lines, sig_comments) =
+                split_rust_code_and_comments(new_signature);
+            for cline in &sig_comments {
+                for (_, expr) in extract_annotations_from_comment_text(cline) {
+                    sig_scoped_stmts.push(expr);
                 }
             }
             let (mut atoms, mut diffs, mut hyp_id) = if sig_scoped_stmts.is_empty() {
