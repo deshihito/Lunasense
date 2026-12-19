@@ -207,6 +207,36 @@ fn daemon_addr_token_filename(addr: &str) -> String {
     format!("daemon_{sanitized}.token")
 }
 
+fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let out = process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let git_dir = PathBuf::from(raw);
+    if git_dir.is_absolute() {
+        Some(git_dir)
+    } else {
+        Some(repo_root.join(git_dir))
+    }
+}
+
+fn repo_daemon_token_file(repo_root: &Path, addr: &str) -> Option<PathBuf> {
+    resolve_git_dir(repo_root).map(|gd| {
+        gd.join("lunasense")
+            .join("tokens")
+            .join(daemon_addr_token_filename(addr))
+    })
+}
+
 fn default_daemon_token_file(addr: &str) -> Option<PathBuf> {
     env::var_os("HOME").map(|h| {
         PathBuf::from(h)
@@ -327,12 +357,12 @@ fn resolve_cli_daemon_token(
         }
         return Ok(Some(trimmed));
     }
-    let filename = daemon_addr_token_filename(addr);
-    let local_git_tok = Path::new(".git/lunasense/tokens").join(&filename);
-    if let Ok(raw) = fs::read_to_string(local_git_tok) {
-        let trimmed = raw.trim().to_string();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed));
+    if let Some(local_git_tok) = repo_daemon_token_file(Path::new("."), addr) {
+        if let Ok(raw) = fs::read_to_string(local_git_tok) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed));
+            }
         }
     }
     if let Some(p) = default_daemon_token_file(addr) {
@@ -416,18 +446,20 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         };
         server.state().try_set_auth_token(Some(tok.clone()))?;
         let bound_addr = server.local_addr().to_string();
-        let tok_filename = daemon_addr_token_filename(&bound_addr);
         if let Some(ref rp) = repo_dir {
-            write_daemon_token_file(&rp.join(".git/lunasense/tokens").join(&tok_filename), &tok)?;
+            if let Some(repo_tok) = repo_daemon_token_file(rp, &bound_addr) {
+                write_daemon_token_file(&repo_tok, &tok)?;
+            }
         }
         if let Some(home_tok) = default_daemon_token_file(&bound_addr) {
             write_daemon_token_file(&home_tok, &tok)?;
         }
     } else {
         let bound_addr = server.local_addr().to_string();
-        let tok_filename = daemon_addr_token_filename(&bound_addr);
         if let Some(ref rp) = repo_dir {
-            let _ = fs::remove_file(rp.join(".git/lunasense/tokens").join(&tok_filename));
+            if let Some(repo_tok) = repo_daemon_token_file(rp, &bound_addr) {
+                let _ = fs::remove_file(repo_tok);
+            }
         }
         if let Some(home_tok) = default_daemon_token_file(&bound_addr) {
             let _ = fs::remove_file(home_tok);

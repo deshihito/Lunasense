@@ -5,7 +5,7 @@
 //! gates) directly into `Lunasense`'s Stigmergic Epistemic Swarm Engine.
 
 use crate::blast::{
-    analyze_counterfactual_what_if, extract_constraints_from_source, extract_minimal_unsat_core,
+    analyze_counterfactual_what_if, extract_minimal_unsat_core,
     extract_scoped_workspace_constraints, BlastRadiusReport, CounterfactualWorkspace,
     HypotheticalChange, WhatIfConfig,
 };
@@ -1185,10 +1185,16 @@ impl AgentGitSpace {
         if clean.is_empty() {
             return Err("constraint statement cannot be empty".to_string());
         }
-        let (atoms, diffs, _) = extract_constraints_from_source(clean, 1, 0, i16::MAX);
-        if atoms.is_empty() && diffs.is_empty() {
+        let check_scoped = extract_scoped_workspace_constraints(
+            &[],
+            &[(module_id.trim().to_string(), clean.to_string())],
+            1,
+            0,
+            i16::MAX,
+        );
+        if check_scoped.atoms.is_empty() && check_scoped.diffs.is_empty() {
             return Err(format!(
-                "could not parse algebraic or range constraint from `{clean}`"
+                "could not parse algebraic, const, or range constraint from `{clean}`"
             ));
         }
         let count = {
@@ -3649,6 +3655,198 @@ mod tests {
             promoted.len(),
             64,
             "expected 64-char SHA-256 promoted commit"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dir_mod_rs_const_constraint_diff_module_scope_and_what_if_symmetry() {
+        let dir = make_temp_dir("dir_mod_sym");
+        fs::create_dir_all(dir.join("src/codec")).unwrap();
+        fs::create_dir_all(dir.join("src/other")).unwrap();
+        fs::write(
+            dir.join("src/codec/mod.rs"),
+            "pub const MAX_FRAME_BYTES: usize = 512;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/other/mod.rs"),
+            "pub const MAX_FRAME_BYTES: usize = 8192;
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub mod codec;
+pub mod other;
+",
+        )
+        .unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        run_git(&dir, &["add", "."], None).unwrap();
+        run_git(&dir, &["commit", "-m", "seed dir modules"], None).unwrap();
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+
+        // 1. Module constraint `--module codec` applies to `src/codec/mod.rs` (512 <= 1024)
+        //    and does NOT apply to unrelated `src/other/mod.rs` (8192).
+        space
+            .register_spec_constraint("codec", "MAX_FRAME_BYTES <= 1024")
+            .unwrap();
+
+        let f_ok = space
+            .claim_and_focus(
+                "w-other",
+                "other",
+                "touch other",
+                vec!["src/other/mod.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-other",
+                f_ok.fencing_token,
+                &[FileArtifact {
+                    path: "src/other/mod.rs".to_string(),
+                    content: "pub const MAX_FRAME_BYTES: usize = 16384;
+"
+                    .to_string(),
+                }],
+                "bump other",
+            )
+            .unwrap();
+        let rep_ok = space.integrate_wave_full(None, true, false, false).unwrap();
+        assert!(
+            rep_ok.passed,
+            "other/mod.rs must not trigger codec module constraint: {}",
+            rep_ok.diagnostic
+        );
+
+        // Staging 4096 in `src/codec/mod.rs` MUST fail `--module codec`!
+        let f_bad = space
+            .claim_and_focus(
+                "w-codec",
+                "codec",
+                "violate codec mod.rs",
+                vec!["src/codec/mod.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-codec",
+                f_bad.fencing_token,
+                &[FileArtifact {
+                    path: "src/codec/mod.rs".to_string(),
+                    content: "pub const MAX_FRAME_BYTES: usize = 4096;
+"
+                    .to_string(),
+                }],
+                "overflow codec",
+            )
+            .unwrap();
+        let rep_bad = space
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep_bad.passed,
+            "src/codec/mod.rs = 4096 must be blocked by codec MAX_FRAME_BYTES <= 1024"
+        );
+        space.abort_worker("w-codec").unwrap();
+
+        // 2. Registered `const LIMIT: u32 = 10;` must enforce `LIMIT == 10` on staged `pub const LIMIT: u32 = 20;`!
+        space
+            .register_spec_constraint("global", "const LIMIT: u32 = 10;")
+            .unwrap();
+        let f_lim = space
+            .claim_and_focus(
+                "w-lim",
+                "cfg",
+                "add limit",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-lim",
+                f_lim.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub mod codec;
+pub mod other;
+pub const LIMIT: u32 = 20;
+"
+                    .to_string(),
+                }],
+                "violate const LIMIT",
+            )
+            .unwrap();
+        let rep_lim = space
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep_lim.passed,
+            "registered `const LIMIT: u32 = 10;` must block `LIMIT = 20`"
+        );
+        space.abort_worker("w-lim").unwrap();
+
+        // 3. What-if unqualified `VIRTUAL_CAP >= 20` must detect conflict against `--module codec` `VIRTUAL_CAP <= 10` even with no Rust const!
+        space
+            .register_spec_constraint("codec", "VIRTUAL_CAP <= 10")
+            .unwrap();
+        let wi = space
+            .evaluate_what_if(
+                &HypotheticalChange::parse_cli_change("VIRTUAL_CAP >= 20"),
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi.has_violations(),
+            "what-if unqualified `VIRTUAL_CAP >= 20` must detect conflict against `codec` `VIRTUAL_CAP <= 10`"
+        );
+
+        // 4. Module-scoped diff `A - B <= 1` on `codec` vs staged `// @invariant: codec::B - codec::A <= -2`!
+        space
+            .register_spec_constraint("codec", "A - B <= 1")
+            .unwrap();
+        let f_diff = space
+            .claim_and_focus(
+                "w-diff",
+                "lib",
+                "stage contradictory codec diff",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w-diff",
+                f_diff.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "// @invariant: codec::B - codec::A <= -2
+pub mod codec;
+pub mod other;
+"
+                    .to_string(),
+                }],
+                "contradict diff",
+            )
+            .unwrap();
+        let rep_diff = space
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep_diff.passed,
+            "module diff `A - B <= 1` on codec must conflict with `codec::B - codec::A <= -2`"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -3190,3 +3190,148 @@ fn e2e_devin_pr5_followup_daemon_utf8_auth_binary_ipc_non_loopback_and_concurren
     let _ = JsonVal::Null;
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn e2e_linked_git_worktree_daemon_serve_and_cli_query_roundtrip() {
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::Duration;
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_linked_wt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    let main_repo = base_tmp.join("main_repo");
+    let linked_wt = base_tmp.join("linked_topic");
+    std::fs::create_dir_all(main_repo.join("src")).unwrap();
+
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&main_repo)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&main_repo)
+        .args(["config", "user.name", "E2E"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&main_repo)
+        .args(["config", "user.email", "e2e@lunasense.local"])
+        .status();
+    std::fs::write(
+        main_repo.join("src/lib.rs"),
+        "pub fn compute_linked_worktree_hash(seed: u64) -> u64 { seed.wrapping_mul(6364136223846793005) }
+",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&main_repo)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&main_repo)
+        .args(["commit", "-m", "seed"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&main_repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "topic",
+            linked_wt.to_str().unwrap(),
+            "main",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    // Confirm `.git` in linked_wt is a regular file, not a directory!
+    assert!(linked_wt.join(".git").is_file());
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let idx_path = base_tmp.join("wt.lsidx");
+    assert!(Command::new(bin)
+        .args([
+            "index",
+            linked_wt.join("src").to_str().unwrap(),
+            "-o",
+            idx_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let addr = format!("127.0.0.1:{port}");
+    let fake_home = base_tmp.join("isolated_home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--repo",
+            linked_wt.to_str().unwrap(),
+            "--branch",
+            "topic",
+            "--addr",
+            &addr,
+        ])
+        .env("HOME", &fake_home)
+        .env_remove("LUNASENSE_DAEMON_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if let Ok((200, _)) = lunasense::send_daemon_request(&addr, "GET", "/health", None) {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "daemon failed to start on linked worktree");
+
+    // Query from inside linked_wt WITHOUT HOME token file (removing isolated_home tokens) to verify `git rev-parse --git-dir` lookup!
+    let _ = std::fs::remove_dir_all(fake_home.join(".lunasense"));
+    let q_out = Command::new(bin)
+        .current_dir(&linked_wt)
+        .env("HOME", &fake_home)
+        .env_remove("LUNASENSE_DAEMON_TOKEN")
+        .args([
+            "query",
+            "--addr",
+            &addr,
+            "--prefix",
+            "pub fn compute_linked_worktree_hash(",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_out.status.success());
+    let q_stdout = String::from_utf8_lossy(&q_out.stdout);
+    assert!(
+        !q_stdout.contains("unauthorized"),
+        "expected authenticated response from linked worktree token, got: {q_stdout}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
