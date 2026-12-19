@@ -1664,6 +1664,80 @@ fn cmd_verify_mux(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse one `pack --target` spec: `<agent>=<file>::<symbol>[::<instruction>]`.
+///
+/// The documented `::<instruction>` form (README / AGENTS.md / `--help`) and the
+/// legacy `||<instruction>` form are both accepted. A qualified symbol such as
+/// `DaemonState::new` must keep working with no instruction, so a trailing
+/// `::` segment is only treated as an instruction when it is quoted or is not
+/// a plain Rust identifier (e.g. it contains spaces or non-ASCII text). A
+/// single-word instruction therefore needs quotes or the `||` form.
+fn parse_pack_target_spec(spec: &str) -> Result<PackTarget, String> {
+    let (aid, rest) = spec.split_once('=').ok_or(
+        "invalid `--target` format (expected `<agent>=<file>::<symbol>[::<instruction>]`)",
+    )?;
+    let (fp, sym_and_inst) = rest
+        .split_once("::")
+        .ok_or("invalid `--target` format (missing `::` between file and symbol)")?;
+    let sym_and_inst = sym_and_inst.trim();
+
+    fn strip_quotes(s: &str) -> &str {
+        let s = s.trim();
+        for q in ['"', '\''] {
+            if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+                return &s[1..s.len() - 1];
+            }
+        }
+        s
+    }
+    fn is_plain_ident(s: &str) -> bool {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    let (sym, inst): (&str, &str) = if let Some((s, ins)) = sym_and_inst.split_once("||") {
+        (s.trim(), strip_quotes(ins))
+    } else if let Some(idx) = sym_and_inst
+        .find("::\"")
+        .or_else(|| sym_and_inst.find("::'"))
+    {
+        // Quoted instruction: split at the quote so `::` inside it survives.
+        (
+            sym_and_inst[..idx].trim(),
+            strip_quotes(&sym_and_inst[idx + 2..]),
+        )
+    } else if let Some((s, ins)) = sym_and_inst.rsplit_once("::") {
+        if is_plain_ident(ins.trim()) {
+            // Qualified symbol with no instruction, e.g. `DaemonState::new`.
+            (
+                sym_and_inst,
+                "Update this function according to task requirements.",
+            )
+        } else {
+            (s.trim(), strip_quotes(ins))
+        }
+    } else {
+        (
+            sym_and_inst,
+            "Update this function according to task requirements.",
+        )
+    };
+
+    if sym.is_empty() {
+        return Err("invalid `--target` format (empty symbol)".to_string());
+    }
+    Ok(PackTarget {
+        agent_id: aid.trim().to_string(),
+        file_path: fp.trim().to_string(),
+        symbol: sym.to_string(),
+        instruction: inst.to_string(),
+    })
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut repo_dir = PathBuf::from(".");
     let mut out_path: Option<PathBuf> = None;
@@ -1682,25 +1756,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             "--target" | "-t" => {
                 i += 1;
                 let spec = args.get(i).ok_or("missing `--target` value")?;
-                let (aid, rest) = spec
-                    .split_once('=')
-                    .ok_or("invalid `--target` format (expected `<agent>=<file>::<symbol>[::<instruction>]`)")?;
-                let (fp, sym_and_inst) = rest
-                    .split_once("::")
-                    .ok_or("invalid `--target` format (missing `::` between file and symbol)")?;
-                let (sym, inst) = match sym_and_inst.split_once("||") {
-                    Some((s, ins)) => (s.trim(), ins.trim()),
-                    None => (
-                        sym_and_inst.trim(),
-                        "Update this function according to task requirements.",
-                    ),
-                };
-                targets.push(PackTarget {
-                    agent_id: aid.trim().to_string(),
-                    file_path: fp.trim().to_string(),
-                    symbol: sym.to_string(),
-                    instruction: inst.to_string(),
-                });
+                targets.push(parse_pack_target_spec(spec)?);
             }
             "--targets-json" => {
                 i += 1;
@@ -1872,5 +1928,63 @@ fn main() {
     if let Err(e) = res {
         eprintln!("error: {e}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod pack_target_spec_tests {
+    use super::parse_pack_target_spec;
+
+    #[test]
+    fn documented_double_colon_instruction() {
+        // Verbatim README example shape.
+        let t =
+            parse_pack_target_spec("w1=src/daemon.rs::escape_json::\"制御文字のエスケープを追加\"")
+                .unwrap();
+        assert_eq!(t.agent_id, "w1");
+        assert_eq!(t.file_path, "src/daemon.rs");
+        assert_eq!(t.symbol, "escape_json");
+        assert_eq!(t.instruction, "制御文字のエスケープを追加");
+    }
+
+    #[test]
+    fn unquoted_instruction_with_spaces_or_non_ascii() {
+        let t = parse_pack_target_spec("w2=src/mod_a.rs::fn_two::Update fn_two now").unwrap();
+        assert_eq!(t.symbol, "fn_two");
+        assert_eq!(t.instruction, "Update fn_two now");
+
+        let t =
+            parse_pack_target_spec("w2=src/daemon.rs::is_loopback_ip::IPv6判定を厳格化").unwrap();
+        assert_eq!(t.symbol, "is_loopback_ip");
+        assert_eq!(t.instruction, "IPv6判定を厳格化");
+    }
+
+    #[test]
+    fn legacy_pipe_instruction_still_works() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::escape_json||fix it").unwrap();
+        assert_eq!(t.symbol, "escape_json");
+        assert_eq!(t.instruction, "fix it");
+    }
+
+    #[test]
+    fn qualified_symbol_without_instruction_is_not_split() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::DaemonState::new").unwrap();
+        assert_eq!(t.symbol, "DaemonState::new");
+        assert!(t.instruction.starts_with("Update this function"));
+    }
+
+    #[test]
+    fn qualified_symbol_with_quoted_instruction() {
+        let t =
+            parse_pack_target_spec("w1=src/daemon.rs::DaemonState::new::\"use std::io\"").unwrap();
+        assert_eq!(t.symbol, "DaemonState::new");
+        assert_eq!(t.instruction, "use std::io");
+    }
+
+    #[test]
+    fn bare_symbol_gets_default_instruction() {
+        let t = parse_pack_target_spec("w1=src/daemon.rs::escape_json").unwrap();
+        assert_eq!(t.symbol, "escape_json");
+        assert!(t.instruction.starts_with("Update this function"));
     }
 }
