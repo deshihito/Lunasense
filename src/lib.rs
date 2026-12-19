@@ -61,8 +61,8 @@ pub use graft::{
 };
 pub use json::JsonVal;
 pub use mcp::{
-    render_zero_shot_agents_md, write_agent_mcp_configs, zero_shot_orchestration_instructions,
-    McpServer,
+    render_zero_shot_agents_md, render_zero_shot_claude_md, write_agent_mcp_configs,
+    zero_shot_orchestration_instructions, McpServer,
 };
 pub use oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
 pub use space::{

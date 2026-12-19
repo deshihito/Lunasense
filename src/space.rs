@@ -1353,6 +1353,82 @@ impl AgentGitSpace {
         self.integrate_wave_with_options(verify_cmd, sync_worktree_on_pass, false)
     }
 
+    /// **Mechanical Anti-Cheating Shared-Worktree Guard**:
+    ///
+    /// Fails closed if any active leased file path has uncommitted modifications or untracked
+    /// changes in the shared working tree (catching direct edits that bypassed `--map` /
+    /// `src_path` isolated scratch staging). When `strict_all_tracked` is `true`, also rejects
+    /// if *any* tracked repository file has uncommitted or staged modifications.
+    pub fn ensure_leased_worktree_clean(&self, strict_all_tracked: bool) -> Result<(), String> {
+        let leased_paths: HashSet<String> = {
+            let g = self.inner.read().expect("space read");
+            g.leases_by_agent
+                .values()
+                .flat_map(|l| l.file_paths.iter())
+                .map(|p| {
+                    p.trim_start_matches("./")
+                        .trim_start_matches('/')
+                        .to_string()
+                })
+                .collect()
+        };
+
+        let status_out = run_git(
+            &self.repo_root,
+            &["status", "--porcelain", "--untracked-files=normal"],
+            None,
+        )?;
+        for line in status_out.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let raw_path = &line[3..];
+            let candidates: Vec<&str> = if let Some((src, dst)) = raw_path.split_once(" -> ") {
+                vec![src, dst]
+            } else {
+                vec![raw_path]
+            };
+            for cand in candidates {
+                let norm = cand
+                    .trim()
+                    .trim_matches('"')
+                    .trim_start_matches("./")
+                    .trim_start_matches('/');
+                if leased_paths.contains(norm) {
+                    return Err(format!(
+                        "shared worktree violation on leased path `{norm}`: do not edit the shared working tree directly; write to an isolated scratch file and stage via `lunasense space submit --map` or MCP `space_submit` (`src_path`)"
+                    ));
+                }
+            }
+        }
+
+        if strict_all_tracked {
+            let tracked_out = run_git(
+                &self.repo_root,
+                &["status", "--porcelain", "--untracked-files=no"],
+                None,
+            )?;
+            let trimmed = tracked_out.trim();
+            if !trimmed.is_empty() {
+                let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                let dirty_path = if first_line.len() >= 4 {
+                    first_line[3..]
+                        .trim()
+                        .trim_matches('"')
+                        .trim_start_matches("./")
+                        .trim_start_matches('/')
+                } else {
+                    first_line.trim()
+                };
+                return Err(format!(
+                    "shared worktree violation on tracked path `{dirty_path}`: strict clean worktree required before integration; revert direct working-tree edits or stage via isolated scratch `--map` / `src_path`"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     /// **Hyper-Verified Wave Integration with Optional Partial Wave Promotion**:
     ///
     /// - Materializes strictly changed Git blobs into `.git/lunasense/warm_cleanroom` via a single
@@ -1369,6 +1445,9 @@ impl AgentGitSpace {
         allow_partial_promotion: bool,
     ) -> Result<WaveIntegrationReport, String> {
         let t0 = Instant::now();
+        if sync_worktree_on_pass {
+            self.ensure_leased_worktree_clean(false)?;
+        }
         let live_head = self.refresh_head_commit()?;
 
         let (wave_id, target_branch, staged_workers, path_to_agent) = {

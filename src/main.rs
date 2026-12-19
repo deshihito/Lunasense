@@ -2,12 +2,13 @@
 
 use lunasense::{
     benchmark_space_vs_worktrees, escape_json, load_engine_from_file, render_zero_shot_agents_md,
-    send_daemon_request, verify_multiplexed_rust_candidates, write_agent_mcp_configs,
-    zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer, ContractDfaState,
-    DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree,
-    HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig, MtpLookaheadBranch, SpanMeta,
-    SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k,
-    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
+    render_zero_shot_claude_md, send_daemon_request, verify_multiplexed_rust_candidates,
+    write_agent_mcp_configs, zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer,
+    ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision,
+    GraftedDraftTree, HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig,
+    MtpLookaheadBranch, SpanMeta, SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer,
+    VerificationTier, VocabBitmask200k, WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR,
+    VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -42,7 +43,7 @@ fn print_usage() {
            lunasense space abort [--agent <id> | --slot <id>] [--repo <git_dir>]\n  \
            lunasense space what-if --change <sig:sym=new_sig|expr> [--budget N] [--repo <git_dir>]\n  \
            lunasense space add-constraint --statement <expr> [--module <mod>] [--repo <git_dir>]\n  \
-           lunasense space integrate [--verify <cmd>] [--sync-worktree] [--partial] [--repo <git_dir>]\n  \
+           lunasense space integrate [--verify <cmd>] [--sync-worktree] [--partial] [--strict-clean-worktree] [--repo <git_dir>]\n  \
            lunasense verify-mux --candidate <id>=<file.rs> [--candidate <id2>=<file2.rs> ...] [--metadata-only]\n  \
            lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
@@ -456,6 +457,7 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
     let mut verify_cmd: Option<String> = None;
     let mut sync_wt = false;
     let mut partial_promote = false;
+    let mut strict_clean_worktree = false;
     let mut slot_id: Option<String> = None;
     let mut placeholder = String::from("DEFERRED_ORACLE_SLOT");
     let mut oracle_value: Option<String> = None;
@@ -568,6 +570,7 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
             "--force-agents-md" => force_agents_md = true,
             "--json" => as_json = true,
             "--partial" => partial_promote = true,
+            "--strict-clean-worktree" => strict_clean_worktree = true,
             other => return Err(format!("unknown `space {sub}` option `{other}`")),
         }
         i += 1;
@@ -602,24 +605,47 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 println!("configured: {}", p.display());
             }
             if zero_shot {
+                let abs_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+                let repo_name = abs_repo
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("repository");
                 let agents_md_path = repo_dir.join("AGENTS.md");
-                if !agents_md_path.exists() || force_agents_md {
-                    let abs_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
-                    let repo_name = abs_repo
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("repository");
+                let agents_md_written = if !agents_md_path.exists() || force_agents_md {
                     let content = render_zero_shot_agents_md(repo_name, &bin_name);
                     fs::write(&agents_md_path, content)
                         .map_err(|e| format!("failed to write AGENTS.md: {e}"))?;
                     println!("configured: {}", agents_md_path.display());
+                    true
                 } else {
                     println!(
                         "skipped existing: {} (pass --force-agents-md to overwrite)",
                         agents_md_path.display()
                     );
-                }
+                    false
+                };
+                let claude_md_path = repo_dir.join("CLAUDE.md");
+                let claude_md_written = if !claude_md_path.exists() || force_agents_md {
+                    let content = render_zero_shot_claude_md(repo_name, &bin_name);
+                    fs::write(&claude_md_path, content)
+                        .map_err(|e| format!("failed to write CLAUDE.md: {e}"))?;
+                    println!("configured: {}", claude_md_path.display());
+                    true
+                } else {
+                    println!(
+                        "skipped existing: {} (pass --force-agents-md to overwrite)",
+                        claude_md_path.display()
+                    );
+                    false
+                };
+                println!(
+                    "{{\"ok\":true,\"agents_md\":\"{}\",\"agents_md_written\":{},\"claude_md\":\"{}\",\"claude_md_written\":{}}}",
+                    escape_json(&agents_md_path.display().to_string()),
+                    agents_md_written,
+                    escape_json(&claude_md_path.display().to_string()),
+                    claude_md_written
+                );
             }
             Ok(())
         }
@@ -777,6 +803,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
         }
         "integrate" => {
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            if strict_clean_worktree {
+                space.ensure_leased_worktree_clean(true)?;
+            }
             let rep = space.integrate_wave_with_options(
                 verify_cmd.as_deref(),
                 sync_wt,

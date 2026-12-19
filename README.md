@@ -2,7 +2,7 @@
 
 **Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm, and Integrated AgentGit Native Shared Space (`AgentGithub` unified) engine (`v0.5.0`, `#![forbid(unsafe_code)]`).**
 
-Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Claude Code, Gemini CLI, OpenAI Codex CLI, Cursor). Built in `0`-dependency Pure Rust (`edition = "2021"`, `rust-version = "1.80"`), Lunasense unifies four deterministic acceleration layers in a single binary:
+**100% Runtime-Agnostic CLI Design (Zero Vendor / Cloud Lock-In):** Lunasense + [`deshihito/AgentGithub`](https://github.com/deshihito/AgentGithub) (`agh` `v0.2.1`) works identically across **Claude Code** (`CLAUDE.md` + `.mcp.json`), **OpenAI Codex CLI** (`AGENTS.md`), **Cursor** (`.mcp.json` + `AGENTS.md`), and **Gemini CLI** (`.gemini/settings.json` + `AGENTS.md`). Built in `0`-dependency Pure Rust (`edition = "2021"`, `rust-version = "1.80"`), Lunasense unifies four deterministic acceleration layers in a single binary:
 
 1. **Epistemic Push-MTP Engine (`src/oracle.rs`, `src/suffix.rs`, `src/gate.rs`)**:
    - Packed `u24` Reversed-Context Suffix Index (`~8.13 B/token`) + **1-Token BPE Subword Boundary Healing** (`21.9% → 92.1%` arbitrary-cursor hit rate = **`4.21×`**).
@@ -15,8 +15,8 @@ Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Clau
 3. **Integrated AgentGit Native Shared Space & MCP Server (`v0.4.0`, `src/space.rs`, `src/mcp.rs`, `src/daemon.rs`)**:
    - **Multi-Granularity Exclusive Leases (`< 1 µs` in RAM)**: Prevents overlapping edits across `module_id`, `file_paths`, and `owned_symbols` before a single LLM token is generated (`0%` text merge conflicts).
    - **1-Hop Receptive-Field Focus & Targeted Delta Events**: Delivers only owned contracts + 1-hop neighbor contracts (`~86.4%` prompt context reduction per agent) and routes mid-flight `propose_contract_delta` notifications strictly to 1-hop dependent workers.
-   - **Zero-Worktree Git Object Staging + Single-Pass Wave Synthesis**: Writes parallel agent artifacts directly to Git's content-addressable object store (`git hash-object -w`, `refs/lunasense/space/*` & `refs/agh/swarm/state` mirror), synthesizes all $N$ workers in memory via `git update-index --index-info` + `git merge-tree --write-tree` (**`9.43×–42.50×` faster** than `git worktree` + sequential PR merges), runs fail-closed clean-room verification, and pinpoints culprit agents on compile failure with automatic ACO anti-pheromone deposition.
-   - **Native MCP JSON-RPC 2.0 Server (`lunasense mcp serve`) & HTTP `/space/*` Daemon**: Connects multiple Claude Code, Gemini CLI, Cursor, and Codex sessions simultaneously (`lunasense space setup` writes `.mcp.json` and `.gemini/settings.json`).
+   - **Zero-Worktree Git Object Staging + Single-Pass Wave Synthesis**: Writes parallel agent artifacts directly to Git's content-addressable object store (`git hash-object -w`, `refs/lunasense/space/*` & `refs/agh/swarm/state` mirror), synthesizes all $N$ workers in memory via `git update-index --index-info` + `git merge-tree --write-tree` (**`9.43×–42.50×` faster** than `git worktree` + sequential PR merges), runs fail-closed clean-room verification with mechanical dirty-worktree rejection (`ensure_leased_worktree_clean` / `--strict-clean-worktree`), and pinpoints culprit agents on compile failure with automatic ACO anti-pheromone deposition.
+   - **Native MCP JSON-RPC 2.0 Server (`lunasense mcp serve`) & HTTP `/space/*` Daemon**: Connects multiple Claude Code, OpenAI Codex CLI, Cursor, and Gemini CLI sessions simultaneously (`lunasense space setup --zero-shot --repo .` scaffolds `.mcp.json`, `.gemini/settings.json`, `AGENTS.md`, and `CLAUDE.md`, preserving existing files unless `--force-agents-md` is passed).
 4. **Babelea-Fusion Decoder & Pre-Gate Layer (`v0.5.0`, `src/bvocab.rs`, `src/graft.rs`, `src/dfa.rs`, `src/blast.rs`, `crates/lunasense-ffi`)**:
    - **`.bvocab` Shared-BPE Codec & `VocabBridge`**: Format-compatible Babelea `.bvocab` v1 (`BVOC\x00\x01\x00\x00`) Byte-Level BPE reader/builder enabling `0 ns` shared-token-space indexing and dynamic cross-vocabulary bridging.
    - **`MTP × Lunasense` Healed Lookahead Tree Grafting (`< 20 µs`)**: Grafts short-horizon neural MTP branches (`1..=4` tokens) with BPE-healed `u24` suffix continuations into a `<= 128`-node `GraftedDraftTree` + `128`-bit causal tree-attention mask (`POST /graft-bin` binary IPC, `lunasense graft`, MCP `lunasense_graft`, & opt-in C-ABI `crates/lunasense-ffi`).
@@ -52,12 +52,12 @@ Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Clau
 
 ## Zero-Shot Multi-Agent & `AgentGithub` (`agh`) Quickstart
 
-> **Agent Entrypoint**: AI coding agents (**Claude Code**, **Gemini CLI**, **OpenAI Codex CLI**, **Cursor**) should read **[`AGENTS.md`](./AGENTS.md)** first. Full bilingual playbooks: **[`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md)** | **[`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md)**.
+> **Agent Entrypoints (100% Runtime-Agnostic)**: **Claude Code** auto-loads **[`CLAUDE.md`](./CLAUDE.md)** (`@AGENTS.md` + `.mcp.json`); **OpenAI Codex CLI** reads **[`AGENTS.md`](./AGENTS.md)**; **Cursor** uses `.mcp.json` + **[`AGENTS.md`](./AGENTS.md)**; **Gemini CLI** uses `.gemini/settings.json` + **[`AGENTS.md`](./AGENTS.md)**. Full bilingual playbooks: **[`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md)** | **[`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md)**.
 
-No solo roleplay: when a task touches **`>= 2` orthogonal modules**, spawn **real parallel workers** in Wave 0, write to isolated scratch directories, stage directly into `.git/objects` via `--map`, verify atomically in a clean room, and govern upstream PR promotion with [`deshihito/AgentGithub`](https://github.com/deshihito/AgentGithub) (`agh` v0.2.1):
+No solo roleplay: when a task touches **`>= 2` orthogonal modules**, spawn **real parallel workers** in Wave 0, write to isolated scratch directories, stage directly into `.git/objects` via `--map`, enforce clean-worktree isolation (`--strict-clean-worktree` / automatic leased-path dirty-worktree rejection on `--sync-worktree`), verify atomically in a clean room, and govern upstream PR promotion with [`deshihito/AgentGithub`](https://github.com/deshihito/AgentGithub) (`agh` v0.2.1):
 
 ```bash
-# 1. Print live orchestration guide & scaffold zero-shot MCP/agent configs
+# 1. Scaffold .mcp.json, .gemini/settings.json, AGENTS.md & CLAUDE.md (non-clobber unless --force-agents-md)
 lunasense space setup --zero-shot --repo .
 lunasense space guide
 
@@ -66,16 +66,25 @@ lunasense space init --repo . --branch feat/wave0
 lunasense space claim --agent wave0-a --module mod_a --path src/mod_a.rs
 lunasense space claim --agent wave0-b --module mod_b --path src/mod_b.rs
 # (Each spawned worker writes to its own scratch dir and stages into .git/objects:)
-lunasense space submit --agent wave0-a --token 1 --map src/mod_a.rs=/tmp/wave0-a/mod_a.rs
-lunasense space submit --agent wave0-b --token 2 --map src/mod_b.rs=/tmp/wave0-b/mod_b.rs
-lunasense space integrate --branch feat/wave0 --verify "cargo test --all-targets" --sync-worktree
+lunasense space submit --agent wave0-a --token 1 --map src/mod_a.rs=/tmp/ls_worker_wave0-a/mod_a.rs
+lunasense space submit --agent wave0-b --token 2 --map src/mod_b.rs=/tmp/ls_worker_wave0-b/mod_b.rs
+lunasense space integrate --branch feat/wave0 --verify "cargo test --all-targets" \
+  --strict-clean-worktree --sync-worktree
 
-# 3. Outer loop — Install & run AgentGithub (agh v0.2.1) for clean-room gate + PR promotion
+# 3. Outer loop — Install AgentGithub (agh v0.2.1) with automatic glibc/arch fallback (Ubuntu 22.04 glibc 2.35+)
 TAG="$(gh release view --repo deshihito/AgentGithub --json tagName -q .tagName)"
-gh release download "$TAG" --repo deshihito/AgentGithub \
-  --pattern "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz" --pattern "SHA256SUMS.txt"
-grep "x86_64-unknown-linux-gnu" SHA256SUMS.txt | sha256sum -c -
-tar -xzf "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz" && install -m 0755 agh ~/.local/bin/agh
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)  ARCH="x86_64-unknown-linux-gnu";  SUM="sha256sum -c -" ;;
+  Darwin-arm64)  ARCH="aarch64-apple-darwin";      SUM="shasum -a 256 -c -" ;;
+  *)             ARCH="" ;;
+esac
+if [ -n "$ARCH" ] && gh release download "$TAG" --repo deshihito/AgentGithub \
+    --pattern "agh-${TAG}-${ARCH}.tar.gz" --pattern "SHA256SUMS.txt"; then
+  grep "$ARCH" SHA256SUMS.txt | $SUM
+  tar -xzf "agh-${TAG}-${ARCH}.tar.gz" && install -m 0755 agh ~/.local/bin/agh
+fi
+~/.local/bin/agh --version >/dev/null 2>&1 || \
+  cargo install --git https://github.com/deshihito/AgentGithub agh-cli
 
 agh init && agh setup --client claude-code --role coding   # or cursor | codex | gemini
 agh issue create --title "Wave-0 feature" --body "Parallel swarm execution" --label "feat"
@@ -96,13 +105,13 @@ lunasense space register-oracle --slot live_ver --module cfg --path src/config.r
 lunasense space claim --agent wave0-1 --module core --path src/lib.rs
 lunasense space submit --agent wave0-1 --token 1 --map src/lib.rs=/tmp/staged_lib.rs
 lunasense space bind-oracle --slot live_ver --value v1.0.230
-lunasense space integrate --verify "cargo test" --partial --sync-worktree
+lunasense space integrate --verify "cargo test" --partial --strict-clean-worktree --sync-worktree
 
 # Verify 16 parallel Rust candidates in 1 multiplexed rustc pass (~7.5ms/candidate)
 lunasense verify-mux --candidate a=cand_a.rs --candidate b=cand_b.rs
 
-# Initialize AgentGit Shared Space & generate .mcp.json + .gemini/settings.json
-lunasense space setup --repo .
+# Initialize AgentGit Shared Space & generate .mcp.json + .gemini/settings.json + AGENTS.md + CLAUDE.md
+lunasense space setup --zero-shot --repo .
 
 # Start unified MCP server (stdio) or loopback HTTP daemon with attached Shared Space
 lunasense mcp serve --repo .
@@ -115,8 +124,9 @@ cargo run --release -- space-bench --agents 32
 
 ## Architecture & Roadmap Specifications
 
-- **[`AGENTS.md`](./AGENTS.md)**: Universal zero-shot multi-agent contract (Zero Solo Roleplay, `--map` object-store staging, 4-step Wave-0 protocol, and `AgentGithub` `agh` interop).
-- **[`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md) (English) / [`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md) (日本語)**: End-to-end zero-shot multi-agent Wave-0 & `AgentGithub` (`agh` v0.2.1) playbook.
+- **[`CLAUDE.md`](./CLAUDE.md)**: Claude Code Turn-0 entrypoint (`@AGENTS.md` auto-import + parallel `Task` Wave-0 recipe).
+- **[`AGENTS.md`](./AGENTS.md)**: Universal zero-shot multi-agent contract (Zero Solo Roleplay, `--map` object-store staging, `--strict-clean-worktree` guard, 4-step Wave-0 protocol, and `AgentGithub` `agh` interop).
+- **[`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md) (English) / [`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md) (日本語)**: End-to-end zero-shot multi-agent Wave-0, Runtime-Agnostic Client Matrix & `AgentGithub` (`agh` v0.2.1) playbook.
 - **[`docs/SPEC_V0_5_0.md`](./docs/SPEC_V0_5_0.md) (English) / [`docs/SPEC_V0_5_0.ja.md`](./docs/SPEC_V0_5_0.ja.md) (日本語)**: **Lunasense `v0.5.0` Babelea-Fusion Specification** — Two-Ring `#![forbid(unsafe_code)]` integration of `.bvocab` Shared-BPE `VocabBridge`, `< 20 µs` `MTP × Lunasense` Healed Lookahead Tree Grafting (`<= 128` nodes + `u128` causal mask), `< 15 µs` `25,000B` `ContractDecodingDfa` bitmask with ACO negative anti-pheromone quarantine, and `< 150 µs` `SymbolMaskBank` Counterfactual What-If + `< 10 µs` UNSAT pre-gate for `AgentGitSpace`.
 
 ## License
