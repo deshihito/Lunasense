@@ -1,4 +1,4 @@
-//! **Lunasense (`v0.5.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
+//! **Lunasense (`v0.6.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
 //! Integrated **AgentGit Native Shared Space**, **`MTP × Lunasense` Healed Lookahead Tree Grafting**,
 //! **`25,000B` Contract Bitmask DFA**, and **`< 150 µs` Counterfactual What-If + `< 10 µs` UNSAT** engine.
 //!
@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blast;
+pub mod blitz;
 pub mod bvocab;
 pub mod daemon;
 pub mod dfa;
@@ -34,6 +35,13 @@ pub use blast::{
     TypedConstraintAtom, UnsatKind, UnsatWitness, WhatIfConfig, WorkspaceSymbol,
     INLINE_BITSET_SYMBOLS, MAX_NEIGHBORHOOD_VARS, MAX_WHAT_IF_BUDGET_TOKENS,
     MIN_WHAT_IF_BUDGET_TOKENS, PROP_SIGNATURE_ARITY,
+};
+pub use blitz::{
+    blitz_report_to_json, extract_symbol_spans, find_symbol_span, format_blitz_error_json,
+    format_blitz_report_json_string, format_pack_report_json_string, pack_report_to_json,
+    parse_luna_patches, run_blitz, run_pack, validate_repo_rel_path, AgentPatch, BlitzConfig,
+    BlitzPatchOp, BlitzReport, BlitzResponseInput, LineAttribution, MicroRepairPacket, PackReport,
+    PackTarget, SymbolSpan, ZeroToolPacket,
 };
 pub use bvocab::{
     fnv1a_64_raw, BvocabTokenizer, PreTokenizerMode, VocabBridge, BVOCAB_MAGIC, BVOCAB_VERSION,

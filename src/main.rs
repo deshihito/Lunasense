@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
 use lunasense::{
-    benchmark_space_vs_worktrees, escape_json, load_engine_from_file, render_zero_shot_agents_md,
-    render_zero_shot_claude_md, send_daemon_request_with_token, try_generate_daemon_auth_token,
-    verify_multiplexed_rust_candidates, write_agent_mcp_configs,
-    zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer, ContractDfaState,
-    DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree,
-    HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig, MtpLookaheadBranch, SpanMeta,
-    SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k,
-    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
+    benchmark_space_vs_worktrees, escape_json, format_blitz_report_json_string,
+    format_pack_report_json_string, load_engine_from_file, render_zero_shot_agents_md,
+    render_zero_shot_claude_md, run_blitz, run_pack, send_daemon_request_with_token,
+    try_generate_daemon_auth_token, verify_multiplexed_rust_candidates, write_agent_mcp_configs,
+    zero_shot_orchestration_instructions, AgentGitSpace, BlitzConfig, BlitzResponseInput,
+    BvocabTokenizer, ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig,
+    GateDecision, GraftedDraftTree, HypotheticalChange, JsonVal, LunasenseEngine, McpServer,
+    MtpGraftConfig, MtpLookaheadBranch, PackTarget, SpanMeta, SubwordTokenizer, SwarmConfig,
+    SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k, WhatIfConfig,
+    AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -46,6 +48,8 @@ fn print_usage() {
            lunasense space what-if --change <sig:sym=new_sig|expr> [--budget N] [--repo <git_dir>]\n  \
            lunasense space add-constraint --statement <expr> [--module <mod>] [--repo <git_dir>]\n  \
            lunasense space integrate [--verify <cmd>] [--sync-worktree] [--partial] [--strict-clean-worktree] [--repo <git_dir>]\n  \
+           lunasense pack --target <agent>=<file>::<symbol>[::<instruction>] ... [--targets-json <file.json>] [--repo <git_dir>] [-o <out.json>]\n  \
+           lunasense blitz --responses <responses.json> [--repo <git_dir>] [--branch HEAD] [--partial] [--no-partial] [--fast-rmeta] [--no-fast-rmeta] [--verify <cmd>] [--sync-worktree] [--strict-clean-worktree] [--no-strict-clean-worktree] [-m <msg>]\n  \
            lunasense verify-mux --candidate <id>=<file.rs> [--candidate <id2>=<file2.rs> ...] [--metadata-only]\n  \
            lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
@@ -1660,6 +1664,178 @@ fn cmd_verify_mux(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_pack(args: &[String]) -> Result<(), String> {
+    let mut repo_dir = PathBuf::from(".");
+    let mut out_path: Option<PathBuf> = None;
+    let mut targets: Vec<PackTarget> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                i += 1;
+                repo_dir = PathBuf::from(args.get(i).ok_or("missing `--repo` value")?);
+            }
+            "-o" | "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("missing `--out` value")?));
+            }
+            "--target" | "-t" => {
+                i += 1;
+                let spec = args.get(i).ok_or("missing `--target` value")?;
+                let (aid, rest) = spec
+                    .split_once('=')
+                    .ok_or("invalid `--target` format (expected `<agent>=<file>::<symbol>[::<instruction>]`)")?;
+                let (fp, sym_and_inst) = rest
+                    .split_once("::")
+                    .ok_or("invalid `--target` format (missing `::` between file and symbol)")?;
+                let (sym, inst) = match sym_and_inst.split_once("||") {
+                    Some((s, ins)) => (s.trim(), ins.trim()),
+                    None => (
+                        sym_and_inst.trim(),
+                        "Update this function according to task requirements.",
+                    ),
+                };
+                targets.push(PackTarget {
+                    agent_id: aid.trim().to_string(),
+                    file_path: fp.trim().to_string(),
+                    symbol: sym.to_string(),
+                    instruction: inst.to_string(),
+                });
+            }
+            "--targets-json" => {
+                i += 1;
+                let jpath = args.get(i).ok_or("missing `--targets-json` file path")?;
+                let raw = fs::read_to_string(jpath)
+                    .map_err(|e| format!("failed to read `{jpath}`: {e}"))?;
+                let val = JsonVal::parse(&raw)?;
+                let arr = val
+                    .as_arr()
+                    .or_else(|| val.get("targets").and_then(JsonVal::as_arr))
+                    .ok_or(
+                        "`--targets-json` must be a JSON array or object with `targets` array",
+                    )?;
+                for item in arr {
+                    let agent_id = item
+                        .get_str("agent_id")
+                        .ok_or("missing `agent_id`")?
+                        .to_string();
+                    let file_path = item
+                        .get_str("file_path")
+                        .or_else(|| item.get_str("file"))
+                        .ok_or("missing `file_path`")?
+                        .to_string();
+                    let symbol = item
+                        .get_str("symbol")
+                        .ok_or("missing `symbol`")?
+                        .to_string();
+                    let instruction = item
+                        .get_str("instruction")
+                        .unwrap_or("Update this function according to task requirements.")
+                        .to_string();
+                    targets.push(PackTarget {
+                        agent_id,
+                        file_path,
+                        symbol,
+                        instruction,
+                    });
+                }
+            }
+            other => return Err(format!("unknown `pack` option `{other}`")),
+        }
+        i += 1;
+    }
+    let rep = run_pack(&repo_dir, &targets)?;
+    let json_str = format_pack_report_json_string(&rep);
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        fs::write(&p, &json_str).map_err(|e| format!("failed to write `{}`: {e}", p.display()))?;
+    }
+    println!("{json_str}");
+    Ok(())
+}
+
+fn cmd_blitz(args: &[String]) -> Result<(), String> {
+    let mut repo_dir = PathBuf::from(".");
+    let mut cfg = BlitzConfig::default();
+    let mut responses: Vec<BlitzResponseInput> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                i += 1;
+                repo_dir = PathBuf::from(args.get(i).ok_or("missing `--repo` value")?);
+            }
+            "--branch" => {
+                i += 1;
+                cfg.branch = args.get(i).ok_or("missing `--branch` value")?.to_string();
+            }
+            "--verify" | "--verify-cmd" => {
+                i += 1;
+                cfg.verify_cmd = Some(args.get(i).ok_or("missing `--verify` value")?.to_string());
+            }
+            "-m" | "--message" => {
+                i += 1;
+                cfg.commit_message =
+                    Some(args.get(i).ok_or("missing `--message` value")?.to_string());
+            }
+            "--partial" => cfg.partial = true,
+            "--no-partial" => cfg.partial = false,
+            "--fast-rmeta" => cfg.fast_rmeta = true,
+            "--no-fast-rmeta" => cfg.fast_rmeta = false,
+            "--sync-worktree" => cfg.sync_worktree = true,
+            "--strict-clean-worktree" => cfg.strict_clean_worktree = true,
+            "--no-strict-clean-worktree" => cfg.strict_clean_worktree = false,
+            "--response" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or("missing `--response <agent>=<file>` value")?;
+                let (aid, fpath) = spec
+                    .split_once('=')
+                    .ok_or("invalid `--response` format (expected `<agent>=<file>`)")?;
+                let raw_text = fs::read_to_string(fpath.trim())
+                    .map_err(|e| format!("failed to read `{fpath}`: {e}"))?;
+                responses.push(BlitzResponseInput {
+                    agent_id: aid.trim().to_string(),
+                    raw_text,
+                });
+            }
+            "--responses" => {
+                i += 1;
+                let jpath = args.get(i).ok_or("missing `--responses` JSON file path")?;
+                let raw = fs::read_to_string(jpath)
+                    .map_err(|e| format!("failed to read `{jpath}`: {e}"))?;
+                let val = JsonVal::parse(&raw)?;
+                let arr = val
+                    .as_arr()
+                    .or_else(|| val.get("responses").and_then(JsonVal::as_arr))
+                    .ok_or("`--responses` must be a JSON array or object with `responses` array")?;
+                for item in arr {
+                    let agent_id = item
+                        .get_str("agent_id")
+                        .ok_or("missing `agent_id`")?
+                        .to_string();
+                    let raw_text = item
+                        .get_str("raw_text")
+                        .or_else(|| item.get_str("patch"))
+                        .ok_or("missing `raw_text`")?
+                        .to_string();
+                    responses.push(BlitzResponseInput { agent_id, raw_text });
+                }
+            }
+            other => return Err(format!("unknown `blitz` option `{other}`")),
+        }
+        i += 1;
+    }
+    let rep = run_blitz(&repo_dir, &responses, &cfg)?;
+    println!("{}", format_blitz_report_json_string(&rep));
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -1684,6 +1860,8 @@ fn main() {
         "bench" => cmd_bench(&args[1..]),
         "swarm-bench" => cmd_swarm_bench(&args[1..]),
         "space-bench" => cmd_space_bench(&args[1..]),
+        "pack" => cmd_pack(&args[1..]),
+        "blitz" => cmd_blitz(&args[1..]),
         "verify-mux" => cmd_verify_mux(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`")),
     };
