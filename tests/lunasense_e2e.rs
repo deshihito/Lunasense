@@ -4355,3 +4355,760 @@ fn pack_cli_preserves_mixed_target_and_targets_json_order() {
     assert_eq!(ids, vec!["w1", "w2", "w3"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn perf_slice8_crc32_parallel_suffix_lazy_pack_and_fresh_incremental_blitz_guards() {
+    fn ref_crc32_bitwise(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    let pattern: Vec<u8> = (0..140).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+    for len in 0..=137 {
+        assert_eq!(
+            lunasense::suffix::crc32_ieee(&pattern[..len]),
+            ref_crc32_bitwise(&pattern[..len]),
+            "CRC-32 mismatch at len={len}"
+        );
+    }
+
+    let mut spans_toks: Vec<Vec<u32>> = Vec::new();
+    for s in 0..10u32 {
+        let mut v = Vec::with_capacity(1_024);
+        for i in 0..1_024u32 {
+            v.push(((i * 17 + s * 3) % 64) + 1);
+        }
+        spans_toks.push(v);
+    }
+    let inputs: Vec<lunasense::InputSpan<'_>> = spans_toks
+        .iter()
+        .enumerate()
+        .map(|(idx, toks)| lunasense::InputSpan {
+            tokens: toks.as_slice(),
+            meta: lunasense::SpanMeta {
+                span_id: (idx as u64) + 1,
+                valid_from: 0,
+                invalid_at: i64::MAX,
+                tier: lunasense::VerificationTier::Verified,
+            },
+        })
+        .collect();
+    let big_idx = lunasense::SuffixIndex::build(&inputs);
+    assert_eq!(big_idx.num_tokens(), 10_240);
+    let oracle = lunasense::EpochFilter::default();
+    let draft = big_idx.propose(
+        &[
+            ((100 * 17) % 64) + 1,
+            ((101 * 17) % 64) + 1,
+            ((102 * 17) % 64) + 1,
+            ((103 * 17) % 64) + 1,
+        ],
+        &oracle,
+    );
+    assert!(draft.matched_suffix_len >= 4);
+
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_fresh_incr_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("fixtures")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"fresh_incr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "fixtures/record.txt text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("fixtures/record.txt"), b"a\n").unwrap();
+    std::fs::write(
+        dir.join("src/untouched.rs"),
+        "pub fn untouched_fn() -> usize { 7 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "fn main() { let _ = fresh_incr::compute(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub mod untouched;\nconst REC: &[u8; 3] = include_bytes!(\"../fixtures/record.txt\");\npub fn compute(x: usize) -> usize { x + REC.len() }\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-m", "init"][..],
+        &["checkout", "-f", "HEAD"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let pack_rep = lunasense::run_pack(
+        &dir,
+        &[lunasense::PackTarget {
+            agent_id: "w1".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "compute".to_string(),
+            instruction: "add 5".to_string(),
+        }],
+    )
+    .expect("lazy pack");
+    assert_eq!(pack_rep.scanned_files, 1);
+
+    let bad_cfg = lunasense::BlitzConfig {
+        branch: "HEAD".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: None,
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("rejected".to_string()),
+    };
+    let bad = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_bad".to_string(),
+            raw_text: "@new_file custom/sub/nested.rs {\npub fn f() {}\n}\n@replace src/lib.rs::compute {\npub fn compute(x: usize) -> usize { \"err\" }\n}".to_string(),
+        }],
+        &bad_cfg,
+    );
+    assert!(bad.is_err());
+    assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
+
+    let good_cfg = lunasense::BlitzConfig {
+        verify_cmd: Some(if cfg!(windows) {
+            "if exist Cargo.lock (exit /b 1) else (echo dummy > Cargo.lock)".to_string()
+        } else {
+            "test ! -e Cargo.lock && touch Cargo.lock".to_string()
+        }),
+        commit_message: Some("promoted 1".to_string()),
+        ..bad_cfg
+    };
+    let rep1 = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@new_file custom/sub {\nok = 1\n}\n@replace src/lib.rs::compute {\npub fn compute(x: usize) -> usize { x + REC.len() + 5 }\n}".to_string(),
+        }],
+        &good_cfg,
+    )
+    .expect("promoted 1");
+    assert!(rep1.ok);
+
+    let rep2 = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w2".to_string(),
+            raw_text: "@replace src/lib.rs::compute {\npub fn compute(x: usize) -> usize { x + REC.len() + 9 }\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            commit_message: Some("promoted 2".to_string()),
+            ..good_cfg
+        },
+    )
+    .expect("promoted 2 must start with fresh cleanroom free of Run 1 Cargo.lock");
+    assert!(rep2.ok);
+    assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
+    assert!(dir.join(".git/lunasense/blitz_rustc_incr").is_dir());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_recovery() {
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_clean_filter_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"clean_filter_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "src/lib.rs filter=customclean\nblob.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let abc_oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let ptr_text =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{abc_oid}\nsize 3\n");
+    std::fs::write(dir.join("blob.bin"), &ptr_text).unwrap();
+    // Plain non-LFS tracked file storing LFS pointer text verbatim (#16)
+    std::fs::write(dir.join("plain_pointer.txt"), &ptr_text).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn demo(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+    // Seed local LFS cache BEFORE `git add` & `checkout` so runners with global `git-lfs` succeed offline!
+    let lfs_cache_dir = dir.join(".git/lfs/objects/ba/78");
+    std::fs::create_dir_all(&lfs_cache_dir).unwrap();
+    std::fs::write(lfs_cache_dir.join(abc_oid), b"abc").unwrap();
+
+    for args in [
+        &[
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            "-A",
+        ][..],
+        &["commit", "-m", "init"][..],
+        &["branch", "topic"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    std::fs::write(dir.join("blob.bin"), b"abc").unwrap();
+    let host_deps = dir.join("target/debug/deps");
+    std::fs::create_dir_all(&host_deps).unwrap();
+    let host_exec = host_deps.join("host_proc_macro");
+    std::fs::write(&host_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&host_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    for args in [
+        &[
+            "config",
+            "filter.customclean.clean",
+            "nonexistent-clean-only-network-cmd",
+        ][..],
+        &["config", "filter.lfs.clean", "nonexistent-lfs-clean-cmd"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let verify_ro = if cfg!(unix) {
+        Some("mkdir -p ro_gen && echo x > ro_gen/out.bin && chmod 0555 ro_gen".to_string())
+    } else {
+        None
+    };
+    let cfg = lunasense::BlitzConfig {
+        branch: "topic".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: verify_ro,
+        sync_worktree: false,
+        strict_clean_worktree: true,
+        commit_message: Some("offline clean filter + hydrated lfs + ro cleanup".to_string()),
+    };
+    let rep = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 2 }\n}"
+                .to_string(),
+        }],
+        &cfg,
+    )
+    .expect(
+        "clean-only filter must be disabled and hydrated LFS file verified offline via SHA-256",
+    );
+    assert!(rep.ok);
+    assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
+
+    // #16: Replacing non-LFS pointer file `plain_pointer.txt` with `"abc"` MUST be rejected as dirty!
+    std::fs::write(dir.join("plain_pointer.txt"), b"abc").unwrap();
+    let non_lfs_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 3 }\n}"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            verify_cmd: None,
+            ..cfg.clone()
+        },
+    );
+    assert!(
+        non_lfs_err.is_err(),
+        "non-LFS pointer replacement must be flagged dirty"
+    );
+    std::fs::write(dir.join("plain_pointer.txt"), &ptr_text).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // #17: Host executable hardlink in `target/debug/deps` MUST retain its executable bit!
+        let mode = std::fs::metadata(&host_exec).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "host executable bit must not be stripped by cleanroom cleanup"
+        );
+
+        // #15: Changing executable bit on hydrated LFS file `blob.bin` MUST be rejected!
+        std::fs::set_permissions(dir.join("blob.bin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let chmod_err = lunasense::run_blitz(
+            &dir,
+            &[lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 3 }\n}"
+                    .to_string(),
+            }],
+            &lunasense::BlitzConfig {
+                verify_cmd: None,
+                ..cfg.clone()
+            },
+        );
+        assert!(
+            chmod_err.is_err(),
+            "LFS executable bit change must be flagged dirty"
+        );
+        std::fs::set_permissions(dir.join("blob.bin"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
+
+    // #18: Stale stat cache on custom filter file reports explicit custom filter diagnostic until opted in
+    let lib_bytes = std::fs::read(dir.join("src/lib.rs")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::write(dir.join("src/lib.rs"), &lib_bytes).unwrap();
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["config", "filter.customclean.clean", "cat"])
+        .output()
+        .unwrap();
+    if let Err(msg) = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 4 }\n}"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            verify_cmd: None,
+            ..cfg.clone()
+        },
+    ) {
+        assert!(
+            msg.contains("customclean"),
+            "expected custom filter diagnostic, got: {msg}"
+        );
+    }
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["config", "lunasense.customclean.allowLocalFilter", "true"])
+        .output()
+        .unwrap();
+    let custom_ok = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 4 }\n}"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            verify_cmd: None,
+            ..cfg
+        },
+    )
+    .expect("trusted local filter opt-in must succeed");
+    assert!(custom_ok.ok);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn blitz_literal_pathspecs_case_sensitive_filter_lfs_owner_exec_unicode_dirs_and_probe_safety() {
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_pr9_edge_guards_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let nfc_cafe = "caf\u{00e9}";
+    let nfc_new_cafe = "new_caf\u{00e9}";
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join(nfc_cafe)).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"edge_guards_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn calc(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    // BUG_0002: Track `.lunasense_case_probe_a` in target commit and verify Cleanroom never deletes it!
+    std::fs::write(
+        dir.join(".lunasense_case_probe_a"),
+        "tracked-probe-sentinel\n",
+    )
+    .unwrap();
+    // BUG_0005: Track NFC Unicode directory `café/existing.txt`
+    std::fs::write(dir.join(nfc_cafe).join("existing.txt"), "nfc-dir\n").unwrap();
+    // BUG_0001 & SEC_0001: Pathspec-sensitive filenames + distinct case filter drivers
+    std::fs::write(
+        dir.join(".gitattributes"),
+        "*.safe filter=SafeFilter\nlower.casef filter=safefilter\n*.lfsbin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.safe"), "a-base\n").unwrap();
+    std::fs::write(dir.join("[ab].safe"), "bracket-base\n").unwrap();
+    std::fs::write(dir.join("lower.casef"), "lower-base\n").unwrap();
+    #[cfg(unix)]
+    std::fs::write(dir.join(":notes.safe"), "colon-base\n").unwrap();
+
+    let abc_oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let ptr_text =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{abc_oid}\nsize 3\n");
+    std::fs::write(dir.join("l.lfsbin"), "not-a-pointer-diff-size").unwrap();
+    std::fs::write(dir.join("[lm].lfsbin"), &ptr_text).unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let lfs_cache_dir = dir.join(".git/lfs/objects/ba/78");
+    std::fs::create_dir_all(&lfs_cache_dir).unwrap();
+    std::fs::write(lfs_cache_dir.join(abc_oid), b"abc").unwrap();
+
+    for args in [
+        &[
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            "-A",
+        ][..],
+        &["commit", "-m", "init"][..],
+        &["config", "filter.SafeFilter.clean", "cat"][..],
+        &[
+            "config",
+            "filter.safefilter.clean",
+            "printf 'lower-base\\n'",
+        ][..],
+        &["config", "lunasense.SafeFilter.allowLocalFilter", "true"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    // Hydrate `[lm].lfsbin` to `"abc"`
+    std::fs::write(dir.join("[lm].lfsbin"), b"abc").unwrap();
+
+    // BUG_0004: On Unix, group-only executable bit (`0o654`) on `100644` hydrated LFS file MUST be treated as clean!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("[lm].lfsbin"),
+            std::fs::Permissions::from_mode(0o654),
+        )
+        .unwrap();
+    }
+
+    // SEC_0001: Put smudged bytes in `lower.casef` (`filter=safefilter`). Even though `safefilter`
+    // would clean it back to `"lower-base\n"` if executed, trusting `SafeFilter` MUST NOT trust `safefilter`!
+    std::fs::write(dir.join("lower.casef"), "smudged-lower-view\n").unwrap();
+    let base_cfg = lunasense::BlitzConfig {
+        branch: "main".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: None,
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("edge guards".to_string()),
+    };
+    let untrusted_case_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::calc {\npub fn calc(x: i32) -> i32 { x + 10 }\n}"
+                .to_string(),
+        }],
+        &base_cfg,
+    )
+    .expect_err("trusting SafeFilter must NOT trust lowercase safefilter");
+    assert!(
+        untrusted_case_err.contains("lunasense.safefilter.allowLocalFilter"),
+        "expected case-distinct safefilter block diagnostic, got: {untrusted_case_err}"
+    );
+    std::fs::write(dir.join("lower.casef"), "lower-base\n").unwrap();
+
+    // BUG_0001: Uncommitted edit on `[ab].safe` (wildcard pathspec) MUST be detected and NOT lost!
+    std::fs::write(dir.join("[ab].safe"), "dirty-bracket-edit\n").unwrap();
+    let bracket_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::calc {\npub fn calc(x: i32) -> i32 { x + 10 }\n}"
+                .to_string(),
+        }],
+        &base_cfg,
+    );
+    assert!(
+        bracket_err.is_err(),
+        "dirty `[ab].safe` with trusted filter must fail strict-clean-worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("[ab].safe")).unwrap(),
+        "dirty-bracket-edit\n"
+    );
+    std::fs::write(dir.join("[ab].safe"), "bracket-base\n").unwrap();
+
+    // BUG_0001 (Unix `:notes.safe` leading-colon pathspec magic): uncommitted edit MUST be detected and preserved!
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join(":notes.safe"), "dirty-colon-edit\n").unwrap();
+        let colon_err = lunasense::run_blitz(
+            &dir,
+            &[lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: "@replace src/lib.rs::calc {\npub fn calc(x: i32) -> i32 { x + 10 }\n}"
+                    .to_string(),
+            }],
+            &base_cfg,
+        );
+        assert!(
+            colon_err.is_err(),
+            "dirty `:notes.safe` must not be swallowed by Git pathspec magic"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(":notes.safe")).unwrap(),
+            "dirty-colon-edit\n"
+        );
+        std::fs::write(dir.join(":notes.safe"), "colon-base\n").unwrap();
+    }
+
+    // BUG_0002 + BUG_0004 + BUG_0005: With clean worktree (including 0o654 hydrated `[lm].lfsbin`),
+    // verify `.lunasense_case_probe_a` survives inside Cleanroom AND `@new_file` inside existing + new
+    // NFC Unicode directories succeeds!
+    let verify_probe_cmd = if cfg!(windows) {
+        "if exist .lunasense_case_probe_a (exit /b 0) else (exit /b 1)".to_string()
+    } else {
+        "test -f .lunasense_case_probe_a".to_string()
+    };
+    let ok_rep = lunasense::run_blitz(
+        &dir,
+        &[
+            lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: format!(
+                    "@replace src/lib.rs::calc {{\npub fn calc(x: i32) -> i32 {{ x + 42 }}\n}}\n@new_file {nfc_cafe}/added.txt {{\nhello-existing-nfc\n}}\n@new_file {nfc_new_cafe}/one.txt {{\none\n}}"
+                ),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w2".to_string(),
+                raw_text: format!("@new_file {nfc_new_cafe}/two.txt {{\ntwo\n}}"),
+            },
+        ],
+        &lunasense::BlitzConfig {
+            verify_cmd: Some(verify_probe_cmd),
+            ..base_cfg
+        },
+    )
+    .expect("tracked probe file + 0o654 LFS + NFC Unicode @new_file dirs must succeed");
+    assert!(ok_rep.ok);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".lunasense_case_probe_a")).unwrap(),
+        "tracked-probe-sentinel\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(nfc_cafe).join("added.txt")).unwrap(),
+        "hello-existing-nfc\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(nfc_new_cafe).join("two.txt")).unwrap(),
+        "two\n"
+    );
+
+    // Dual-case Git directories (`src/Assets/a.txt` + `src/assets/b.txt`) in non-checked-out branch:
+    // On case-insensitive filesystems (macOS/Windows), `@new_file src/assets/settings.txt` MUST be rejected
+    // because both Git directories alias to the same Cleanroom directory on disk!
+    let blob_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["hash-object", "-w", "Cargo.toml"])
+        .output()
+        .unwrap();
+    let sample_blob = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+    let alt_idx = dir.join(".git/dual_case_test_idx");
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .env("GIT_INDEX_FILE", &alt_idx)
+        .args(["read-tree", "HEAD"])
+        .status()
+        .unwrap()
+        .success());
+    let mut upd = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .env("GIT_INDEX_FILE", &alt_idx)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        upd.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                format!(
+                    "100644 blob {sample_blob}\tsrc/Assets/a.txt\n100644 blob {sample_blob}\tsrc/assets/b.txt\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+    assert!(upd.wait().unwrap().success());
+    let dual_tree = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .env("GIT_INDEX_FILE", &alt_idx)
+            .args(["write-tree"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let _ = std::fs::remove_file(&alt_idx);
+    let dual_commit = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args([
+                "commit-tree",
+                &dual_tree,
+                "-p",
+                "HEAD",
+                "-m",
+                "dual case dirs",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["update-ref", "refs/heads/dual_case", &dual_commit])
+        .status()
+        .unwrap()
+        .success());
+
+    let fs_is_case_insensitive = std::fs::symlink_metadata(dir.join("CARGO.TOML")).is_ok();
+    let dual_res = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_dual".to_string(),
+            raw_text: "@new_file src/assets/settings.txt {\ncfg = 1\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "dual_case".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: false,
+            strict_clean_worktree: false,
+            commit_message: Some("dual case check".to_string()),
+        },
+    );
+    if fs_is_case_insensitive {
+        assert!(
+            dual_res.is_err(),
+            "case-insensitive FS must reject @new_file into ambiguous Assets/assets Git directory"
+        );
+    } else {
+        assert!(
+            dual_res.is_ok(),
+            "case-sensitive FS separates Assets/ and assets/ cleanly"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

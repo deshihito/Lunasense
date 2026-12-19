@@ -4,7 +4,7 @@
 //! Format-compatible with Babelea `.bvocab` v1 binary vocabulary tables while enforcing
 //! `#![forbid(unsafe_code)]`, zero external crates, and fail-closed bounds + FNV-1a verification.
 
-use crate::tokenizer::{SubwordTokenizer, TokenId, Tokenizer, U24_MAX};
+use crate::tokenizer::{FxBuildHasher, FxHashMap, SubwordTokenizer, TokenId, Tokenizer, U24_MAX};
 use std::collections::HashMap;
 
 /// 8-byte magic header identifying `.bvocab` v1 binary images.
@@ -91,7 +91,7 @@ pub struct BvocabTokenizer {
     piece_blob: Vec<u8>,
     dense_rank_to_sorted: Vec<u32>,
     sparse_rank_to_sorted: Vec<(TokenId, u32)>,
-    pair_merges: HashMap<u64, TokenId>,
+    pair_merges: FxHashMap<u64, TokenId>,
 }
 
 #[inline]
@@ -263,7 +263,8 @@ impl BvocabTokenizer {
             return Err(".bvocab trailing bytes or merge_rules size mismatch");
         }
 
-        let mut pair_merges = HashMap::with_capacity(num_merges.min(65_536));
+        let mut pair_merges =
+            FxHashMap::with_capacity_and_hasher(num_merges.min(65_536), FxBuildHasher::default());
         for _ in 0..num_merges {
             let left = read_u32_le(bytes, pos)?;
             let right = read_u32_le(bytes, pos + 4)?;
@@ -373,7 +374,7 @@ impl BvocabTokenizer {
             .collect();
         by_rank.sort_unstable_by_key(|&(r, _)| r);
 
-        let mut active_merges: HashMap<u64, TokenId> = HashMap::new();
+        let mut active_merges: FxHashMap<u64, TokenId> = FxHashMap::default();
         let mut merge_rules: Vec<(TokenId, TokenId, TokenId)> = Vec::new();
         for &(merged_rank, sidx) in &by_rank {
             let piece = &sorted[sidx].0;

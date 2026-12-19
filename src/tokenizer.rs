@@ -2,7 +2,51 @@
 //! BPE-like subword tokenizer (`SubwordTokenizer`).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::RwLock;
+
+/// Zero-dependency deterministic 64-bit multiplicative hasher (`FxHasher`-class) for internal tables.
+#[derive(Default)]
+pub(crate) struct FxHasher64(u64);
+
+impl Hasher for FxHasher64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher64>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 /// 24-bit token identifier (`0..=16,777,215`).
 pub type TokenId = u32;
@@ -34,7 +78,7 @@ pub struct SubwordTokenizer {
 
 #[derive(Debug, Default)]
 struct VocabTable {
-    str_to_id: HashMap<String, TokenId>,
+    str_to_id: FxHashMap<String, TokenId>,
     id_to_str: Vec<String>,
 }
 
@@ -144,7 +188,8 @@ impl SubwordTokenizer {
         }
         let mut pos = 4usize;
         let mut id_to_str = Vec::with_capacity(count.min(65_536));
-        let mut str_to_id = HashMap::with_capacity(count.min(65_536));
+        let mut str_to_id =
+            FxHashMap::with_capacity_and_hasher(count.min(65_536), FxBuildHasher::default());
         for id in 0..count {
             if pos + 2 > bytes.len() {
                 return Err("truncated vocab entry length");
