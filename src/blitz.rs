@@ -1516,31 +1516,6 @@ fn collect_tree_ancestor_dirs(tree_paths: &BTreeSet<Vec<u8>>) -> BTreeSet<Vec<u8
     dirs
 }
 
-fn prune_empty_parent_dirs(
-    cleanroom_root: &Path,
-    rel_path: &str,
-    tree_ancestor_dirs: &BTreeSet<Vec<u8>>,
-    active_dirs: &mut BTreeSet<Vec<u8>>,
-) {
-    let mut slash_positions: Vec<usize> = rel_path
-        .bytes()
-        .enumerate()
-        .filter_map(|(i, b)| (b == b'/' && i > 0).then_some(i))
-        .collect();
-    while let Some(idx) = slash_positions.pop() {
-        let dir_rel = &rel_path[..idx];
-        if tree_ancestor_dirs.contains(dir_rel.as_bytes()) {
-            break;
-        }
-        let p = cleanroom_root.join(dir_rel);
-        if fs::remove_dir(&p).is_ok() {
-            active_dirs.remove(dir_rel.as_bytes());
-        } else {
-            break;
-        }
-    }
-}
-
 fn ensure_cleanroom_ancestors_are_dirs(cleanroom_root: &Path, dest: &Path) -> Result<(), String> {
     if let Ok(rel) = dest.strip_prefix(cleanroom_root) {
         let mut cur = cleanroom_root.to_path_buf();
@@ -1597,64 +1572,172 @@ fn cleanroom_join_raw(cleanroom_root: &Path, rel_raw: &[u8]) -> Option<PathBuf> 
     }
 }
 
-fn is_same_physical_dir(path_a: &Path, meta_a: &fs::Metadata, path_b: &Path) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PhysicalDirId {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = path_a;
-        fs::symlink_metadata(path_b).is_ok_and(|meta_b| {
-            meta_b.is_dir() && meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
-        })
-    }
+    Unix(u64, u64),
     #[cfg(not(unix))]
-    {
-        let _ = meta_a;
-        match (fs::canonicalize(path_a), fs::canonicalize(path_b)) {
-            (Ok(ca), Ok(cb)) => ca == cb,
-            _ => false,
-        }
+    Canonical(PathBuf),
+}
+
+fn dir_parent_slice(dir_bytes: &[u8]) -> &[u8] {
+    match dir_bytes.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &dir_bytes[..pos],
+        None => b"",
     }
 }
 
-fn has_ambiguous_cleanroom_dir_alias(
-    cleanroom_root: &Path,
-    dir_rel: &str,
-    cur_path: &Path,
-    cur_meta: &fs::Metadata,
-    active_dirs: &BTreeSet<Vec<u8>>,
-    case_insensitive_fs: bool,
-) -> bool {
-    let dir_bytes = dir_rel.as_bytes();
-    let target_depth = dir_bytes.iter().filter(|&&b| b == b'/').count();
-    for other in active_dirs {
-        if other.as_slice() == dir_bytes {
-            continue;
+fn physical_dir_id(path: &Path, meta: &fs::Metadata) -> Option<PhysicalDirId> {
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some(PhysicalDirId::Unix(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(path).ok().map(PhysicalDirId::Canonical)
+    }
+}
+
+struct CleanroomDirIndex {
+    tree_ancestor_dirs: BTreeSet<Vec<u8>>,
+    active_dirs: BTreeSet<Vec<u8>>,
+    children_by_parent: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+    indexed_parents: BTreeMap<Vec<u8>, BTreeMap<PhysicalDirId, usize>>,
+    verified_unambiguous: BTreeSet<Vec<u8>>,
+}
+
+impl CleanroomDirIndex {
+    fn from_tree_paths(tree_paths: &BTreeSet<Vec<u8>>) -> Self {
+        let tree_ancestor_dirs = collect_tree_ancestor_dirs(tree_paths);
+        let mut children_by_parent: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for d in &tree_ancestor_dirs {
+            children_by_parent
+                .entry(dir_parent_slice(d).to_vec())
+                .or_default()
+                .insert(d.clone());
         }
-        if other.iter().filter(|&&b| b == b'/').count() != target_depth {
-            continue;
+        Self {
+            active_dirs: tree_ancestor_dirs.clone(),
+            tree_ancestor_dirs,
+            children_by_parent,
+            indexed_parents: BTreeMap::new(),
+            verified_unambiguous: BTreeSet::new(),
         }
-        if case_insensitive_fs && other.eq_ignore_ascii_case(dir_bytes) {
+    }
+
+    fn reset_verification_cache(&mut self) {
+        self.indexed_parents.clear();
+        self.verified_unambiguous.clear();
+    }
+
+    fn has_physical_alias(
+        &mut self,
+        cleanroom_root: &Path,
+        dir_rel: &str,
+        cur_path: &Path,
+        cur_meta: &fs::Metadata,
+        case_insensitive_fs: bool,
+    ) -> bool {
+        let dir_bytes = dir_rel.as_bytes();
+        let parent_bytes = dir_parent_slice(dir_bytes);
+        let Some(siblings) = self.children_by_parent.get(parent_bytes) else {
+            return false;
+        };
+        if siblings.len() <= 1 {
+            return false;
+        }
+        if case_insensitive_fs
+            && siblings
+                .iter()
+                .any(|s| s.as_slice() != dir_bytes && s.eq_ignore_ascii_case(dir_bytes))
+        {
             return true;
         }
-        if let Some(other_path) = cleanroom_join_raw(cleanroom_root, other) {
-            if is_same_physical_dir(cur_path, cur_meta, &other_path) {
-                return true;
+        let Some(cur_id) = physical_dir_id(cur_path, cur_meta) else {
+            return false;
+        };
+        if !self.indexed_parents.contains_key(parent_bytes) {
+            let mut counts: BTreeMap<PhysicalDirId, usize> = BTreeMap::new();
+            for sib in siblings {
+                if let Some(sib_path) = cleanroom_join_raw(cleanroom_root, sib) {
+                    if let Ok(sib_meta) = fs::symlink_metadata(&sib_path) {
+                        if let Some(id) = physical_dir_id(&sib_path, &sib_meta) {
+                            *counts.entry(id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            self.indexed_parents.insert(parent_bytes.to_vec(), counts);
+        }
+        self.indexed_parents
+            .get(parent_bytes)
+            .and_then(|m| m.get(&cur_id))
+            .copied()
+            .unwrap_or(0)
+            > 1
+    }
+
+    fn record_created_dir(&mut self, dir_bytes: &[u8], new_id: Option<PhysicalDirId>) {
+        let parent_bytes = dir_parent_slice(dir_bytes);
+        if self.active_dirs.insert(dir_bytes.to_vec()) {
+            self.children_by_parent
+                .entry(parent_bytes.to_vec())
+                .or_default()
+                .insert(dir_bytes.to_vec());
+            if let (Some(counts), Some(id)) = (self.indexed_parents.get_mut(parent_bytes), new_id) {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        self.verified_unambiguous.insert(dir_bytes.to_vec());
+    }
+
+    fn prune_empty_parents(&mut self, cleanroom_root: &Path, rel_path: &str) {
+        let mut slash_positions: Vec<usize> = rel_path
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'/' && i > 0).then_some(i))
+            .collect();
+        while let Some(idx) = slash_positions.pop() {
+            let dir_rel = &rel_path[..idx];
+            let dir_bytes = dir_rel.as_bytes();
+            if self.tree_ancestor_dirs.contains(dir_bytes) {
+                break;
+            }
+            let p = cleanroom_root.join(dir_rel);
+            if fs::remove_dir(&p).is_ok() {
+                let parent_bytes = dir_parent_slice(dir_bytes);
+                self.active_dirs.remove(dir_bytes);
+                self.verified_unambiguous.remove(dir_bytes);
+                if let Some(sibs) = self.children_by_parent.get_mut(parent_bytes) {
+                    sibs.remove(dir_bytes);
+                }
+                self.indexed_parents.remove(parent_bytes);
+                self.indexed_parents.remove(dir_bytes);
+            } else {
+                break;
             }
         }
     }
-    false
 }
 
 fn write_cleanroom_new_file_exclusive(
     cleanroom_root: &Path,
     rel_path: &str,
     content: &str,
-    active_dirs: &mut BTreeSet<Vec<u8>>,
+    dir_index: &mut CleanroomDirIndex,
     case_insensitive_fs: bool,
 ) -> Result<(), String> {
     for (idx, b) in rel_path.bytes().enumerate() {
         if b == b'/' && idx > 0 {
             let dir_rel = &rel_path[..idx];
+            if dir_index.verified_unambiguous.contains(dir_rel.as_bytes()) {
+                continue;
+            }
             let cur = cleanroom_root.join(dir_rel);
             if let Ok(meta) = fs::symlink_metadata(&cur) {
                 if !meta.is_dir() {
@@ -1663,13 +1746,12 @@ fn write_cleanroom_new_file_exclusive(
                         cur.display()
                     ));
                 }
-                if !active_dirs.contains(dir_rel.as_bytes())
-                    || has_ambiguous_cleanroom_dir_alias(
+                if !dir_index.active_dirs.contains(dir_rel.as_bytes())
+                    || dir_index.has_physical_alias(
                         cleanroom_root,
                         dir_rel,
                         &cur,
                         &meta,
-                        active_dirs,
                         case_insensitive_fs,
                     )
                 {
@@ -1678,9 +1760,15 @@ fn write_cleanroom_new_file_exclusive(
                         cur.display()
                     ));
                 }
+                dir_index
+                    .verified_unambiguous
+                    .insert(dir_rel.as_bytes().to_vec());
             } else {
                 fs::create_dir(&cur).map_err(|e| format!("create_dir `{}`: {e}", cur.display()))?;
-                active_dirs.insert(dir_rel.as_bytes().to_vec());
+                let new_id = fs::symlink_metadata(&cur)
+                    .ok()
+                    .and_then(|m| physical_dir_id(&cur, &m));
+                dir_index.record_created_dir(dir_rel.as_bytes(), new_id);
             }
         }
     }
@@ -3042,8 +3130,7 @@ pub fn run_blitz(
 
     let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
     let case_insensitive_fs = is_case_insensitive_dir(cleanroom.path());
-    let tree_ancestor_dirs = collect_tree_ancestor_dirs(&tree_paths);
-    let mut active_dirs = tree_ancestor_dirs.clone();
+    let mut dir_index = CleanroomDirIndex::from_tree_paths(&tree_paths);
     let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
     let (pass1_files, pass1_attrs) =
         synthesize_patches(&base_files, &tree_paths, &all_refs, case_insensitive_fs)?;
@@ -3057,7 +3144,7 @@ pub fn run_blitz(
                 cleanroom.path(),
                 rel,
                 content,
-                &mut active_dirs,
+                &mut dir_index,
                 case_insensitive_fs,
             )?;
         }
@@ -3147,14 +3234,10 @@ pub fn run_blitz(
                 write_cleanroom_file_unlinked(cleanroom.path(), &dest, orig)?;
             } else {
                 let _ = fs::remove_file(&dest);
-                prune_empty_parent_dirs(
-                    cleanroom.path(),
-                    rel,
-                    &tree_ancestor_dirs,
-                    &mut active_dirs,
-                );
+                dir_index.prune_empty_parents(cleanroom.path(), rel);
             }
         }
+        dir_index.reset_verification_cache();
 
         let (pass2_files, _) =
             synthesize_patches(&base_files, &tree_paths, &healthy_refs, case_insensitive_fs)?;
@@ -3167,7 +3250,7 @@ pub fn run_blitz(
                     cleanroom.path(),
                     rel,
                     content,
-                    &mut active_dirs,
+                    &mut dir_index,
                     case_insensitive_fs,
                 )?;
             }
