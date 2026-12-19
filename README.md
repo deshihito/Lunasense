@@ -52,6 +52,13 @@ Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Clau
 cargo tree --prefix none
 cargo test --all-targets
 
+# Overlap slow Computer Use / confirmation waits with zero-worktree speculative staging
+lunasense space register-oracle --slot live_ver --module cfg --path src/config.rs --placeholder DEFERRED_ORACLE_SLOT
+lunasense space claim --agent wave0-1 --module core --path src/lib.rs
+lunasense space submit --agent wave0-1 --token 1 --map src/lib.rs=/tmp/staged_lib.rs
+lunasense space bind-oracle --slot live_ver --value v1.0.230
+lunasense space integrate --verify "cargo test" --sync-worktree
+
 # Initialize AgentGit Shared Space & generate .mcp.json + .gemini/settings.json
 lunasense space setup --repo .
 
