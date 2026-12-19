@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use lunasense::{
-    benchmark_space_vs_worktrees, escape_json, load_engine_from_file, send_daemon_request,
-    verify_multiplexed_rust_candidates, write_agent_mcp_configs, AgentGitSpace, BvocabTokenizer,
-    ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision,
-    GraftedDraftTree, HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig,
-    MtpLookaheadBranch, SpanMeta, SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer,
-    VerificationTier, VocabBitmask200k, WhatIfConfig, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
+    benchmark_space_vs_worktrees, escape_json, load_engine_from_file, render_zero_shot_agents_md,
+    send_daemon_request, verify_multiplexed_rust_candidates, write_agent_mcp_configs,
+    zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer, ContractDfaState,
+    DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree,
+    HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig, MtpLookaheadBranch, SpanMeta,
+    SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k,
+    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -32,7 +33,7 @@ fn print_usage() {
            lunasense query --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--addr 127.0.0.1:18765]\n  \
            lunasense augment --prompt <user_prompt> --prefix <p1> [--prefix <p2> ...] [--epoch N] [--addr 127.0.0.1:18765]\n  \
            lunasense reload [--index <in.lsidx>] [--addr 127.0.0.1:18765]\n  \
-           lunasense space init|status|setup [--repo <git_dir>] [--branch main]\n  \
+           lunasense space init|status|setup|guide [--repo <git_dir>] [--branch main] [--zero-shot] [--force-agents-md] [--json]\n  \
            lunasense space crystallize --module <mod> --sig <signature> [--repo <git_dir>]\n  \
            lunasense space claim --agent <id> --module <mod> [--path <file> ...] [--import <sym> ...] [--goal <txt>] [--repo <git_dir>]\n  \
            lunasense space submit --agent <id> --token <N> [--file <rel_path> ...] [--map <rel_path>=<src_file> ...] [-m <msg>] [--repo <git_dir>]\n  \
@@ -431,7 +432,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
 fn cmd_space(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "missing `space` action (init|status|setup|crystallize|claim|submit|register-oracle|bind-oracle|abort|what-if|add-constraint|integrate)"
+            "missing `space` action (init|status|setup|guide|crystallize|claim|submit|register-oracle|bind-oracle|abort|what-if|add-constraint|integrate)"
                 .to_string(),
         );
     };
@@ -440,6 +441,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
     let mut repo_dir = PathBuf::from(".");
     let mut branch = String::from("main");
     let mut bin_name = String::from("lunasense");
+    let mut zero_shot = false;
+    let mut force_agents_md = false;
+    let mut as_json = false;
     let mut module_id: Option<String> = None;
     let mut agent_id: Option<String> = None;
     let mut sigs: Vec<String> = Vec::new();
@@ -560,6 +564,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 verify_cmd = Some(rest.get(i).ok_or("missing --verify")?.clone());
             }
             "--sync-worktree" => sync_wt = true,
+            "--zero-shot" => zero_shot = true,
+            "--force-agents-md" => force_agents_md = true,
+            "--json" => as_json = true,
             "--partial" => partial_promote = true,
             other => return Err(format!("unknown `space {sub}` option `{other}`")),
         }
@@ -575,11 +582,44 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
             println!("{}", space.status_json().to_json_string());
             Ok(())
         }
+        "guide" => {
+            let instr = zero_shot_orchestration_instructions();
+            if as_json {
+                println!(
+                    "{{\"ok\":true,\"instructions\":\"{}\",\"agh_compat_state_ref\":\"{}\"}}",
+                    escape_json(instr),
+                    escape_json(AGH_COMPAT_STATE_REF)
+                );
+            } else {
+                println!("{instr}");
+            }
+            Ok(())
+        }
         "setup" => {
             let _ = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
             let written = write_agent_mcp_configs(&repo_dir, &bin_name)?;
             for p in written {
                 println!("configured: {}", p.display());
+            }
+            if zero_shot {
+                let agents_md_path = repo_dir.join("AGENTS.md");
+                if !agents_md_path.exists() || force_agents_md {
+                    let abs_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+                    let repo_name = abs_repo
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("repository");
+                    let content = render_zero_shot_agents_md(repo_name, &bin_name);
+                    fs::write(&agents_md_path, content)
+                        .map_err(|e| format!("failed to write AGENTS.md: {e}"))?;
+                    println!("configured: {}", agents_md_path.display());
+                } else {
+                    println!(
+                        "skipped existing: {} (pass --force-agents-md to overwrite)",
+                        agents_md_path.display()
+                    );
+                }
             }
             Ok(())
         }

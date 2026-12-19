@@ -60,7 +60,10 @@ pub use graft::{
     MAX_MTP_LOOKAHEAD_TOKENS, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, MTP_ONLY_SPAN_ORD,
 };
 pub use json::JsonVal;
-pub use mcp::{write_agent_mcp_configs, McpServer};
+pub use mcp::{
+    render_zero_shot_agents_md, write_agent_mcp_configs, zero_shot_orchestration_instructions,
+    McpServer,
+};
 pub use oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
 pub use space::{
     benchmark_space_vs_worktrees, AgentFocusPacket, AgentGitSpace, DeferredOracleSlot,

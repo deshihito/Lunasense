@@ -1627,7 +1627,7 @@ fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
     );
     let pfx_tokens = engine.tokenizer().encode("pub fn sync_ledger_epoch(");
 
-    // 1. Verify MCP Server lists all 15 tools and executes `lunasense_graft`, `lunasense_dfa_mask`, and `space_what_if`
+    // 1. Verify MCP Server lists all 16 tools and executes `lunasense_graft`, `lunasense_dfa_mask`, and `space_what_if`
     let mcp = McpServer::new(
         Arc::clone(&space),
         Some(Arc::new(RwLock::new(LunasenseEngine::from_texts(
@@ -1649,7 +1649,7 @@ fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
         .unwrap()
         .as_arr()
         .unwrap();
-    assert_eq!(tools_arr.len(), 16);
+    assert_eq!(tools_arr.len(), 17);
 
     let graft_rpc = mcp
         .handle_jsonrpc_str(
@@ -1717,6 +1717,150 @@ fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
 
     let _ = send_daemon_request(&addr, "POST", "/shutdown", Some("{}")).unwrap();
     srv_handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn zero_shot_mcp_initialize_instructions_space_guide_and_setup_agents_md() {
+    use lunasense::{
+        render_zero_shot_agents_md, zero_shot_orchestration_instructions, AgentGitSpace, JsonVal,
+        McpServer, AGH_COMPAT_STATE_REF,
+    };
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("lunasense_zero_shot_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Direct contract check
+    let instr = zero_shot_orchestration_instructions();
+    assert!(!instr.is_empty());
+    assert!(instr.contains("--map"));
+    assert!(instr.contains("src_path"));
+    assert!(instr.contains(AGH_COMPAT_STATE_REF));
+    assert!(instr.contains("space_crystallize"));
+    assert!(instr.contains("space_claim"));
+    assert!(instr.contains("space_submit"));
+    assert!(instr.contains("space_what_if"));
+    assert!(instr.contains("space_integrate"));
+
+    let rendered = render_zero_shot_agents_md("demo-repo", "lunasense");
+    assert!(rendered.contains("demo-repo"));
+    assert!(rendered.contains("refs/agh/swarm/state"));
+    assert!(rendered.contains("lunasense space submit"));
+
+    // 2. MCP `initialize` auto-delivers `result.instructions` and `space_guide` succeeds
+    let space = Arc::new(AgentGitSpace::open_or_init(&tmp, "main").unwrap());
+    let mcp = McpServer::new(space, None);
+
+    let init_resp = mcp
+        .handle_jsonrpc_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .unwrap();
+    let init_val = JsonVal::parse(&init_resp).unwrap();
+    let init_instr = init_val
+        .get("result")
+        .unwrap()
+        .get_str("instructions")
+        .expect("initialize result.instructions must be present");
+    assert!(!init_instr.is_empty());
+    assert!(init_instr.contains("--map"));
+    assert!(init_instr.contains("src_path"));
+    assert!(init_instr.contains("refs/agh/swarm/state"));
+
+    let guide_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"space_guide","arguments":{}}}"#,
+        )
+        .unwrap();
+    let guide_val = JsonVal::parse(&guide_resp).unwrap();
+    let guide_text = guide_val
+        .get("result")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_arr()
+        .unwrap()[0]
+        .get_str("text")
+        .unwrap();
+    let guide_payload = JsonVal::parse(guide_text).unwrap();
+    assert_eq!(guide_payload.get_bool("ok"), Some(true));
+    assert_eq!(
+        guide_payload.get_str("agh_compat_state_ref"),
+        Some("refs/agh/swarm/state")
+    );
+    assert!(guide_payload
+        .get_str("instructions")
+        .unwrap()
+        .contains("space_integrate"));
+
+    // 3. CLI `space guide` and `space setup --zero-shot` (preserving existing AGENTS.md unless `--force-agents-md`)
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let guide_out = Command::new(bin)
+        .args(["space", "guide"])
+        .output()
+        .expect("run lunasense space guide");
+    assert!(guide_out.status.success());
+    let guide_stdout = String::from_utf8_lossy(&guide_out.stdout);
+    assert!(guide_stdout.contains("--map"));
+    assert!(guide_stdout.contains("refs/agh/swarm/state"));
+
+    let setup_out = Command::new(bin)
+        .args([
+            "space",
+            "setup",
+            "--zero-shot",
+            "--repo",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lunasense space setup --zero-shot");
+    assert!(
+        setup_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    assert!(tmp.join(".mcp.json").is_file());
+    assert!(tmp.join(".gemini/settings.json").is_file());
+    let agents_md_path = tmp.join("AGENTS.md");
+    assert!(agents_md_path.is_file());
+    let initial_agents = std::fs::read_to_string(&agents_md_path).unwrap();
+    assert!(initial_agents.contains("refs/agh/swarm/state"));
+
+    // Custom existing AGENTS.md must NOT be clobbered without `--force-agents-md`
+    let sentinel = "# Custom Repo AGENTS.md\nDo not overwrite!\n";
+    std::fs::write(&agents_md_path, sentinel).unwrap();
+    let setup_skip = Command::new(bin)
+        .args([
+            "space",
+            "setup",
+            "--zero-shot",
+            "--repo",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run setup without force");
+    assert!(setup_skip.status.success());
+    assert_eq!(std::fs::read_to_string(&agents_md_path).unwrap(), sentinel);
+
+    // With `--force-agents-md`, AGENTS.md is overwritten with generated playbook
+    let setup_force = Command::new(bin)
+        .args([
+            "space",
+            "setup",
+            "--zero-shot",
+            "--force-agents-md",
+            "--repo",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run setup with --force-agents-md");
+    assert!(setup_force.status.success());
+    let overwritten = std::fs::read_to_string(&agents_md_path).unwrap();
+    assert_ne!(overwritten, sentinel);
+    assert!(overwritten.contains("space submit --agent"));
+    assert!(overwritten.contains("--map <rel_path>=<scratch_file>"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

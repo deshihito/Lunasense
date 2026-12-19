@@ -50,6 +50,40 @@ Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Clau
 - **Single-Module High-Conflict Deliberation**: **`194.0 s → 13.0 s` (`14.92×` speedup, `22 → 1` Thinking blocks, `100%` accuracy)**; **`1.00×` (`0` leaks)** on intentional breaking redesigns.
 - **8-Module Coupled Crate Wave-0 Parallel Swarm (`pulse_mesh`, `52` mixed RAG chunks)**: `17/17` active contracts crystallized & `35/35` stale/quarantined chunks pruned in **`1.28 ms`**; per-worker context reduced **`86.4%`** (`13,274 B → mean 1,801 B`); all 8 parallel cloud agents completed in one wave (`12.0–25.0 s`, mean **`18.88 s`**) and passed **`rustc --edition 2021 --test` (`1/1`) on first compile with `0` edits** (scaling past **`100×`** at $M \ge 10$ coupled modules).
 
+## Zero-Shot Multi-Agent & `AgentGithub` (`agh`) Quickstart
+
+> **Agent Entrypoint**: AI coding agents (**Claude Code**, **Gemini CLI**, **OpenAI Codex CLI**, **Cursor**) should read **[`AGENTS.md`](./AGENTS.md)** first. Full bilingual playbooks: **[`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md)** | **[`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md)**.
+
+No solo roleplay: when a task touches **`>= 2` orthogonal modules**, spawn **real parallel workers** in Wave 0, write to isolated scratch directories, stage directly into `.git/objects` via `--map`, verify atomically in a clean room, and govern upstream PR promotion with [`deshihito/AgentGithub`](https://github.com/deshihito/AgentGithub) (`agh` v0.2.1):
+
+```bash
+# 1. Print live orchestration guide & scaffold zero-shot MCP/agent configs
+lunasense space setup --zero-shot --repo .
+lunasense space guide
+
+# 2. Inner loop — Claim exclusive leases & run parallel Wave-0 workers via --map
+lunasense space init --repo . --branch feat/wave0
+lunasense space claim --agent wave0-a --module mod_a --path src/mod_a.rs
+lunasense space claim --agent wave0-b --module mod_b --path src/mod_b.rs
+# (Each spawned worker writes to its own scratch dir and stages into .git/objects:)
+lunasense space submit --agent wave0-a --token 1 --map src/mod_a.rs=/tmp/wave0-a/mod_a.rs
+lunasense space submit --agent wave0-b --token 2 --map src/mod_b.rs=/tmp/wave0-b/mod_b.rs
+lunasense space integrate --branch feat/wave0 --verify "cargo test --all-targets" --sync-worktree
+
+# 3. Outer loop — Install & run AgentGithub (agh v0.2.1) for clean-room gate + PR promotion
+TAG="$(gh release view --repo deshihito/AgentGithub --json tagName -q .tagName)"
+gh release download "$TAG" --repo deshihito/AgentGithub \
+  --pattern "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz" --pattern "SHA256SUMS.txt"
+grep "x86_64-unknown-linux-gnu" SHA256SUMS.txt | sha256sum -c -
+tar -xzf "agh-${TAG}-x86_64-unknown-linux-gnu.tar.gz" && install -m 0755 agh ~/.local/bin/agh
+
+agh init && agh setup --client claude-code --role coding   # or cursor | codex | gemini
+agh issue create --title "Wave-0 feature" --body "Parallel swarm execution" --label "feat"
+agh pr create --title "feat: wave-0 integration" --head feat/wave0 --base main --issue 1
+agh verify gate feat/wave0 --base main
+agh promote 1 --dry-run   # Remove --dry-run to squash & open one upstream GitHub PR via gh
+```
+
 ## Quick Start
 
 ```bash
@@ -81,6 +115,8 @@ cargo run --release -- space-bench --agents 32
 
 ## Architecture & Roadmap Specifications
 
+- **[`AGENTS.md`](./AGENTS.md)**: Universal zero-shot multi-agent contract (Zero Solo Roleplay, `--map` object-store staging, 4-step Wave-0 protocol, and `AgentGithub` `agh` interop).
+- **[`docs/ZERO_SHOT_MULTI_AGENT.md`](./docs/ZERO_SHOT_MULTI_AGENT.md) (English) / [`docs/ZERO_SHOT_MULTI_AGENT.ja.md`](./docs/ZERO_SHOT_MULTI_AGENT.ja.md) (日本語)**: End-to-end zero-shot multi-agent Wave-0 & `AgentGithub` (`agh` v0.2.1) playbook.
 - **[`docs/SPEC_V0_5_0.md`](./docs/SPEC_V0_5_0.md) (English) / [`docs/SPEC_V0_5_0.ja.md`](./docs/SPEC_V0_5_0.ja.md) (日本語)**: **Lunasense `v0.5.0` Babelea-Fusion Specification** — Two-Ring `#![forbid(unsafe_code)]` integration of `.bvocab` Shared-BPE `VocabBridge`, `< 20 µs` `MTP × Lunasense` Healed Lookahead Tree Grafting (`<= 128` nodes + `u128` causal mask), `< 15 µs` `25,000B` `ContractDecodingDfa` bitmask with ACO negative anti-pheromone quarantine, and `< 150 µs` `SymbolMaskBank` Counterfactual What-If + `< 10 µs` UNSAT pre-gate for `AgentGitSpace`.
 
 ## License

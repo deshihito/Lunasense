@@ -149,6 +149,10 @@ impl McpServer {
                             ),
                         ]),
                     ),
+                    (
+                        "instructions".to_string(),
+                        JsonVal::Str(zero_shot_orchestration_instructions().to_string()),
+                    ),
                 ]);
                 Some(jsonrpc_ok(id, result))
             }
@@ -187,6 +191,17 @@ impl McpServer {
     fn dispatch_tool_call(&self, name: &str, args: &JsonVal) -> Result<JsonVal, String> {
         match name {
             "space_status" => Ok(self.space.status_json()),
+            "space_guide" => Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                (
+                    "instructions".to_string(),
+                    JsonVal::Str(zero_shot_orchestration_instructions().to_string()),
+                ),
+                (
+                    "agh_compat_state_ref".to_string(),
+                    JsonVal::Str(crate::space::AGH_COMPAT_STATE_REF.to_string()),
+                ),
+            ])),
             "space_intent_create" => {
                 let title = args.get_str("title").ok_or("missing `title`")?;
                 let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
@@ -934,6 +949,67 @@ fn build_tools_list() -> JsonVal {
                 "Run a non-destructive < 150us counterfactual What-If caller blast-radius & < 10us Minimal Unsatisfiable Core (MUC) analysis.",
                 &["change"],
             ),
+            tool_descriptor(
+                "space_guide",
+                "Return the zero-shot multi-agent Wave-0 orchestration protocol and AgentGithub (agh) outer-loop interop guide.",
+                &[],
+            ),
         ]),
     )])
+}
+
+/// Concise, dense zero-shot multi-agent orchestration contract auto-delivered during
+/// MCP `initialize` (`result.instructions`), `space_guide`, and `lunasense space guide`.
+pub fn zero_shot_orchestration_instructions() -> &'static str {
+    concat!(
+        "LUNASENSE ZERO-SHOT MULTI-AGENT PROTOCOL (Wave-0 + AgentGithub interop):\n",
+        "1. NO FAKE PARALLELISM: When a task spans >= 2 orthogonal modules, DO NOT roleplay workers sequentially in 1 process. Spawn real parallel subagents/sessions (one per exclusive module lease).\n",
+        "2. WAVE-0 LOOP: (a) space_crystallize public signatures onto the Stigmergic Blackboard before codegen; ",
+        "(b) space_claim an exclusive module/file/symbol lease (returns fencing_token + 1-hop receptive-field prompt); ",
+        "(c) write code only in isolated scratch storage and stage via space_submit using src_path or CLI --map <rel_path>=<src_file> (zero direct edits to the shared working tree); ",
+        "(d) run space_what_if for counterfactual blast-radius & UNSAT MUC checks before breaking signatures; ",
+        "(e) call space_integrate to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
+        "3. AGENTGITHUB (agh) OUTER-LOOP INTEROP: Lunasense mirrors swarm state to refs/agh/swarm/state. ",
+        "Use .git/agh/hooks.toml for local lifecycle hooks with circuit breaking, ",
+        "`agh verify gate` for Admin-isolated clean-room verification, and ",
+        "`agh promote` to squash a verified local PR into a single upstream commit."
+    )
+}
+
+/// Render a ready-to-commit `AGENTS.md` zero-shot multi-agent playbook for `repo_name`.
+pub fn render_zero_shot_agents_md(repo_name: &str, lunasense_bin: &str) -> String {
+    let instructions = zero_shot_orchestration_instructions();
+    format!(
+        "# AGENTS.md — Zero-Shot Multi-Agent Playbook ({repo_name})\n\n\
+         This repository uses **Lunasense AgentGit Shared Space** for conflict-free Wave-0 parallel\n\
+         execution and **AgentGithub (`agh`)** for local Git-native outer-loop verification and promotion.\n\n\
+         ## Orchestration Contract\n\n\
+         {instructions}\n\n\
+         ## CLI Quick Reference\n\n\
+         ```bash\n\
+         # Print this orchestration contract\n\
+         {lunasense_bin} space guide\n\n\
+         # Initialize shared space (mirrors state to refs/agh/swarm/state)\n\
+         {lunasense_bin} space init --repo . --branch main\n\n\
+         # Crystallize interface contracts before spawning parallel subagents\n\
+         {lunasense_bin} space crystallize --module <mod> --sig \"<public signature>\" --repo .\n\n\
+         # Claim an exclusive lease (one real subagent/session per orthogonal module)\n\
+         {lunasense_bin} space claim --agent <agent_id> --module <mod> --path <rel_path> --repo .\n\n\
+         # Stage files from isolated scratch storage (never edit shared working tree directly)\n\
+         {lunasense_bin} space submit --agent <agent_id> --token <N> --map <rel_path>=<scratch_file> -m \"<msg>\" --repo .\n\n\
+         # Check counterfactual blast radius & UNSAT constraints before changing signatures\n\
+         {lunasense_bin} space what-if --change \"sig:<sym>=<new_sig>\" --repo .\n\n\
+         # Synthesize all staged worker refs in-memory and advance target branch fail-closed\n\
+         {lunasense_bin} space integrate --verify \"<test_cmd>\" --repo .\n\
+         ```\n\n\
+         ## AgentGithub (`agh`) Outer-Loop Interop\n\n\
+         ```bash\n\
+         # Initialize Git-native forge metadata and optional lifecycle hooks\n\
+         agh init\n\
+         agh setup --hooks-example > .git/agh/hooks.toml\n\n\
+         # Run clean-room verification gate & promote verified single-commit PR upstream\n\
+         agh verify gate <branch> --base main\n\
+         agh promote <pr_number> --dry-run\n\
+         ```\n"
+    )
 }

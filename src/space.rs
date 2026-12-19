@@ -319,6 +319,16 @@ impl AgentGitSpace {
     pub fn open_or_init(repo_root: &Path, target_branch: &str) -> Result<Self, String> {
         fs::create_dir_all(repo_root)
             .map_err(|e| format!("failed to create {}: {e}", repo_root.display()))?;
+        let mut canon_root =
+            fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        if let Some(s) = canon_root.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                canon_root = PathBuf::from(format!(r"\\{unc}"));
+            } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                canon_root = PathBuf::from(stripped);
+            }
+        }
+        let repo_root = canon_root.as_path();
         let git_check = Command::new("git")
             .arg("-C")
             .arg(repo_root)
