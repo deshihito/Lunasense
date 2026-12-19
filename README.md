@@ -64,6 +64,10 @@ cargo run --release -- swarm-bench --tokens 2000000 --queries 100000 --shards 8 
 cargo run --release -- space-bench --agents 32
 ```
 
+## Architecture & Roadmap Specifications
+
+- **[`docs/SPEC_V0_5_0.md`](./docs/SPEC_V0_5_0.md) (English) / [`docs/SPEC_V0_5_0.ja.md`](./docs/SPEC_V0_5_0.ja.md) (日本語)**: **Lunasense `v0.5.0` Babelea-Fusion Specification** — Two-Ring `#![forbid(unsafe_code)]` integration of `.bvocab` Shared-BPE `VocabBridge`, `< 20 µs` `MTP × Lunasense` Healed Lookahead Tree Grafting (`<= 128` nodes + `u128` causal mask), `< 15 µs` `25,000B` `ContractDecodingDfa` bitmask with ACO negative anti-pheromone quarantine, and `< 150 µs` `SymbolMaskBank` Counterfactual What-If + `< 10 µs` UNSAT pre-gate for `AgentGitSpace`.
+
 ## License
 
 MIT
