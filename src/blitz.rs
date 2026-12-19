@@ -1260,47 +1260,83 @@ fn write_cleanroom_file_unlinked(dest: &Path, content: &str) -> Result<(), Strin
     fs::write(dest, content).map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
 }
 
+/// Extract a basic TOML quoted string (`"..."` or `'...'`), ignoring trailing `#` comments.
+fn parse_toml_string_value(raw_val: &str) -> Option<String> {
+    let trimmed = raw_val.trim();
+    let quote = trimmed.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        if quote == b'"' && c == '\\' {
+            let esc = chars.next()?;
+            out.push(esc);
+            continue;
+        }
+        if c as u32 == quote as u32 {
+            closed = true;
+            break;
+        }
+        out.push(c);
+    }
+    if !closed {
+        return None;
+    }
+    let trailing = chars.as_str().trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    Some(out)
+}
+
 /// Parse `(package_name, package_version, edition)` from `cleanroom_dir/Cargo.toml`.
-fn read_cargo_pkg_meta(cleanroom_dir: &Path) -> (String, String, String) {
-    let mut name = "crate_root".to_string();
+/// Returns `None` if an unparseable or ambiguous value is encountered so callers fall back to Cargo.
+fn read_cargo_pkg_meta(cleanroom_dir: &Path) -> Option<(String, String, String)> {
+    let mut name: Option<String> = None;
     let mut version = "0.0.0".to_string();
-    let mut edition = "2021".to_string();
-    if let Ok(toml) = fs::read_to_string(cleanroom_dir.join("Cargo.toml")) {
-        let mut in_pkg = false;
-        for line in toml.lines() {
-            let t = line.trim();
-            if t.starts_with('[') {
-                in_pkg = t == "[package]";
-                continue;
-            }
-            if !in_pkg {
-                continue;
-            }
-            if let Some(rest) = t.strip_prefix("name") {
-                if let Some((_, val)) = rest.split_once('=') {
-                    let v = val.trim().trim_matches('"');
-                    if !v.is_empty() {
-                        name = v.replace('-', "_");
+    let mut edition = "2015".to_string();
+    let toml = fs::read_to_string(cleanroom_dir.join("Cargo.toml")).ok()?;
+    let mut in_pkg = false;
+    for line in toml.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') {
+            in_pkg = t == "[package]";
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some((k, val)) = t.split_once('=') {
+            match k.trim() {
+                "name" => {
+                    let v = parse_toml_string_value(val)?;
+                    if v.is_empty() {
+                        return None;
                     }
+                    name = Some(v.replace('-', "_"));
                 }
-            } else if let Some(rest) = t.strip_prefix("version") {
-                if let Some((_, val)) = rest.split_once('=') {
-                    let v = val.trim().trim_matches('"');
-                    if !v.is_empty() {
-                        version = v.to_string();
-                    }
+                "version" => {
+                    version = parse_toml_string_value(val)?;
                 }
-            } else if let Some(rest) = t.strip_prefix("edition") {
-                if let Some((_, val)) = rest.split_once('=') {
-                    let v = val.trim().trim_matches('"');
-                    if !v.is_empty() {
-                        edition = v.to_string();
-                    }
+                "edition" => {
+                    edition = parse_toml_string_value(val)?;
                 }
+                _ => {}
             }
         }
     }
-    (name, version, edition)
+    let pkg_name = name?;
+    if !matches!(edition.as_str(), "2015" | "2018" | "2021" | "2024") {
+        return None;
+    }
+    Some((pkg_name, version, edition))
 }
 
 /// Strictly check whether `cleanroom_dir` is eligible for direct `rustc --emit=metadata` fast
@@ -1361,10 +1397,11 @@ fn verify_cleanroom(
     verify_cmd: Option<&str>,
 ) -> Result<(bool, Vec<String>, String), String> {
     let mut diag_lines = Vec::new();
-    let (pkg_name, pkg_ver, pkg_edition) = read_cargo_pkg_meta(cleanroom_dir);
-    let can_fast_rmeta = fast_rmeta && is_safe_for_direct_rustc(cleanroom_dir);
+    let pkg_meta = read_cargo_pkg_meta(cleanroom_dir);
+    let can_fast_rmeta =
+        fast_rmeta && pkg_meta.is_some() && is_safe_for_direct_rustc(cleanroom_dir);
 
-    let mode = if can_fast_rmeta {
+    let mode = if let (true, Some((pkg_name, pkg_ver, pkg_edition))) = (can_fast_rmeta, pkg_meta) {
         let nonce = next_unique_nonce();
         let scratch = fast_scratch_dir();
         let lib_rmeta = scratch.join(format!("lib{pkg_name}_blitz_{nonce}.rmeta"));
@@ -1431,7 +1468,13 @@ fn verify_cleanroom(
         // Strictly offline per SECURITY.md (never triggers network fetches)
         let out = Command::new("cargo")
             .current_dir(cleanroom_dir)
-            .args(["check", "--offline", "--message-format=json", "--quiet"])
+            .args([
+                "check",
+                "--workspace",
+                "--offline",
+                "--message-format=json",
+                "--quiet",
+            ])
             .output()
             .map_err(|e| format!("failed to run `cargo check --offline`: {e}"))?;
         for l in String::from_utf8_lossy(&out.stdout).lines() {
@@ -1573,6 +1616,76 @@ fn resolve_absolute_git_dir(repo_root: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(raw))
 }
 
+/// Determine the default `sync_worktree` value when the caller omits it: `true` if `branch`
+/// resolves to the repository's currently checked-out `HEAD` ref (whether passed as `"HEAD"`,
+/// `"main"`, or `"refs/heads/main"`), and `false` for non-checked-out branches.
+pub fn resolve_default_sync_worktree(repo_root: &Path, branch: &str) -> bool {
+    let head_sym = git_stdout(repo_root, &["symbolic-ref", "-q", "HEAD"]).ok();
+    let target_ref = if branch == "HEAD" {
+        head_sym.clone().unwrap_or_else(|| "HEAD".to_string())
+    } else if branch.starts_with("refs/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    match &head_sym {
+        Some(h) => target_ref == *h || target_ref == "HEAD",
+        None => target_ref == "HEAD",
+    }
+}
+
+/// Check `git worktree list --porcelain -z` to ensure `target_ref` is not checked out in another
+/// linked/main worktree whose index and working tree would become desynchronized.
+fn check_branch_not_checked_out_in_other_worktree(
+    repo_root: &Path,
+    target_ref: &str,
+) -> Result<(), String> {
+    if target_ref == "HEAD" {
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .map_err(|e| format!("failed to run `git worktree list`: {e}"))?;
+    if !out.status.success() {
+        return Ok(());
+    }
+    let current_top = git_stdout(repo_root, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .or_else(|| fs::canonicalize(repo_root).ok());
+
+    let mut cur_wt: Option<PathBuf> = None;
+    for chunk in out.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            cur_wt = None;
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(chunk) else {
+            continue;
+        };
+        if let Some(wt_path) = line.strip_prefix("worktree ") {
+            cur_wt = Some(PathBuf::from(wt_path));
+        } else if let Some(br) = line.strip_prefix("branch ") {
+            if br == target_ref {
+                if let Some(ref wt) = cur_wt {
+                    let wt_canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.clone());
+                    let is_self = current_top.as_ref().is_some_and(|c| *c == wt_canon);
+                    if !is_self {
+                        return Err(format!(
+                            "worktree guard blocked blitz: target `{target_ref}` is checked out in another worktree `{}`",
+                            wt.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the canonical target Git ref and enforce branch/worktree consistency guards BEFORE
 /// synthesizing or committing anything.
 fn resolve_and_guard_target_ref(
@@ -1605,6 +1718,8 @@ fn resolve_and_guard_target_ref(
             "worktree consistency guard: advancing checked-out branch `{target_ref}` without `--sync-worktree` would desync index/worktree; pass `--sync-worktree` or target a non-checked-out `--branch`"
         ));
     }
+
+    check_branch_not_checked_out_in_other_worktree(repo_root, &target_ref)?;
 
     let parent_oid = git_stdout(repo_root, &["rev-parse", "--verify", &target_ref])?;
     Ok((target_ref, parent_oid))
@@ -1707,6 +1822,99 @@ fn prepare_isolated_cleanroom(
             "cleanroom checkout-index failed: {}",
             String::from_utf8_lossy(&co_res.stderr).trim()
         ));
+    }
+
+    // Detect any gitlink (`160000 commit`) submodules in `parent_oid` and populate them from local
+    // submodule Git objects without ever performing network fetches.
+    let ls_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", "-r", "-z", parent_oid])
+        .output()
+        .map_err(|e| format!("failed to inspect submodules via `git ls-tree`: {e}"))?;
+    if ls_out.status.success() {
+        for entry in ls_out.stdout.split(|&b| b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(entry) else {
+                continue;
+            };
+            let Some((meta, sub_path)) = text.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next().unwrap_or("");
+            let kind = parts.next().unwrap_or("");
+            let sub_oid = parts.next().unwrap_or("");
+            if mode != "160000" || kind != "commit" || sub_oid.is_empty() {
+                continue;
+            }
+            let local_sub_wt = repo_root.join(sub_path);
+            let local_sub_mod = abs_git_dir.join("modules").join(sub_path);
+            let sub_git_source = if local_sub_wt.join(".git").exists() {
+                local_sub_wt
+            } else if local_sub_mod.is_dir() {
+                local_sub_mod
+            } else {
+                return Err(format!(
+                    "cleanroom blocked: submodule `{sub_path}` (commit `{sub_oid}`) is not initialized locally"
+                ));
+            };
+            let verify_obj = Command::new("git")
+                .arg("-C")
+                .arg(&sub_git_source)
+                .args(["cat-file", "-e", &format!("{sub_oid}^{{tree}}")])
+                .output()
+                .map_err(|e| format!("failed to inspect submodule `{sub_path}`: {e}"))?;
+            if !verify_obj.status.success() {
+                return Err(format!(
+                    "cleanroom blocked: submodule `{sub_path}` is missing local commit `{sub_oid}`"
+                ));
+            }
+            let sub_dest = guard.path().join(sub_path);
+            fs::create_dir_all(&sub_dest)
+                .map_err(|e| format!("create_dir_all submodule `{sub_path}`: {e}"))?;
+            let sub_idx =
+                abs_git_dir.join(format!("lunasense_blitz_sub_idx_{}", next_unique_nonce()));
+            let sub_rt = Command::new("git")
+                .arg("-C")
+                .arg(&sub_git_source)
+                .env("GIT_INDEX_FILE", &sub_idx)
+                .args(["read-tree", sub_oid])
+                .output()
+                .map_err(|e| format!("submodule `{sub_path}` read-tree failed: {e}"))?;
+            if !sub_rt.status.success() {
+                let _ = fs::remove_file(&sub_idx);
+                return Err(format!(
+                    "submodule `{sub_path}` read-tree failed: {}",
+                    String::from_utf8_lossy(&sub_rt.stderr).trim()
+                ));
+            }
+            let mut sub_prefix = sub_dest.to_string_lossy().replace('\\', "/");
+            if !sub_prefix.ends_with('/') {
+                sub_prefix.push('/');
+            }
+            let sub_co = Command::new("git")
+                .arg("-C")
+                .arg(&sub_git_source)
+                .env("GIT_INDEX_FILE", &sub_idx)
+                .args([
+                    "checkout-index",
+                    "-a",
+                    "-f",
+                    &format!("--prefix={sub_prefix}"),
+                ])
+                .output()
+                .map_err(|e| format!("submodule `{sub_path}` checkout-index failed: {e}"))?;
+            let _ = fs::remove_file(&sub_idx);
+            if !sub_co.status.success() {
+                return Err(format!(
+                    "submodule `{sub_path}` checkout-index failed: {}",
+                    String::from_utf8_lossy(&sub_co.stderr).trim()
+                ));
+            }
+        }
     }
 
     // Same-FS hardlink seed of host `target/debug/deps` when available; patch writes always
@@ -1875,7 +2083,7 @@ pub fn run_blitz(
     if responses.is_empty() {
         return Err("`blitz` requires at least one subagent response".to_string());
     }
-    if cfg.strict_clean_worktree && cfg.sync_worktree {
+    if cfg.strict_clean_worktree {
         check_clean_worktree(repo_root)?;
     }
 

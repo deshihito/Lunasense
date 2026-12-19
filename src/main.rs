@@ -1833,7 +1833,8 @@ fn cmd_blitz(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    cfg.sync_worktree = explicit_sync.unwrap_or_else(|| cfg.branch == "HEAD");
+    cfg.sync_worktree = explicit_sync
+        .unwrap_or_else(|| lunasense::resolve_default_sync_worktree(&repo_dir, &cfg.branch));
     let rep = run_blitz(&repo_dir, &responses, &cfg)?;
     println!("{}", format_blitz_report_json_string(&rep));
     Ok(())

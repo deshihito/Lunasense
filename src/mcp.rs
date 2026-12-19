@@ -7,8 +7,8 @@
 
 use crate::blast::{HypotheticalChange, WhatIfConfig};
 use crate::blitz::{
-    blitz_report_to_json, pack_report_to_json, parse_luna_patches, run_blitz, run_pack,
-    BlitzConfig, BlitzResponseInput, PackTarget,
+    blitz_report_to_json, pack_report_to_json, parse_luna_patches, resolve_default_sync_worktree,
+    run_blitz, run_pack, BlitzConfig, BlitzResponseInput, PackTarget,
 };
 use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::GateDecision;
@@ -622,7 +622,7 @@ impl McpServer {
                     responses.push(BlitzResponseInput { agent_id, raw_text });
                 }
                 let branch = args.get_str("branch").unwrap_or("HEAD").to_string();
-                let default_sync = branch == "HEAD";
+                let default_sync = resolve_default_sync_worktree(self.space.repo_root(), &branch);
                 let cfg = BlitzConfig {
                     branch,
                     partial: args.get_bool("partial").unwrap_or(true),
