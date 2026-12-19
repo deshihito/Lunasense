@@ -4512,3 +4512,159 @@ fn perf_slice8_crc32_parallel_suffix_sort_lazy_pack_and_warm_blitz_equivalence()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blitz_warm_cleanroom_gitattributes_untracked_lockfile_and_empty_dir_guards() {
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_devin_pr9_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // Scenario A & B: Untracked `Cargo.lock` purge + leftover empty parent directory removal
+    // (`fixtures/settings/default.rs` -> single file `fixtures/settings` on next wave)
+    let repo1 = base.join("repo_warm");
+    std::fs::create_dir_all(repo1.join("src")).unwrap();
+    std::fs::write(
+        repo1.join("Cargo.toml"),
+        "[package]\nname = \"warm_guards\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(repo1.join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["config", "core.autocrlf", "false"][..],
+        &["add", "-A"][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo1)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    // Wave 1: failed wave creates nested `@new_file fixtures/settings/nested.rs`
+    let bad_cfg = lunasense::BlitzConfig {
+        branch: "HEAD".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: None,
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("bad nested".to_string()),
+    };
+    let bad_nested = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_nested".to_string(),
+            raw_text: "@new_file fixtures/settings/nested.rs {\npub fn ok() -> i32 { 1 }\n}\n@replace src/lib.rs::val {\npub fn val() -> i32 { \"type_err\" }\n}".to_string(),
+        }],
+        &bad_cfg,
+    );
+    assert!(bad_nested.is_err());
+
+    // Simulate an untracked `Cargo.lock` and a stale directory left behind in `blitz_warm_cr`
+    let warm_cr = repo1.join(".git/lunasense/blitz_warm_cr");
+    if warm_cr.is_dir() {
+        std::fs::write(warm_cr.join("Cargo.lock"), "# stale untracked lockfile\n").unwrap();
+        std::fs::create_dir_all(warm_cr.join("fixtures/settings")).unwrap();
+    }
+
+    // Wave 2: adds `fixtures/settings` as a REGULAR FILE (where `fixtures/settings` was a directory!)
+    // and asserts in `verify_cmd` that untracked `Cargo.lock` was purged before verification!
+    let verify_no_lock = if cfg!(windows) {
+        "if exist Cargo.lock exit /b 1"
+    } else {
+        "test ! -e Cargo.lock"
+    };
+    let wave2_cfg = lunasense::BlitzConfig {
+        branch: "HEAD".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: Some(verify_no_lock.to_string()),
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("file replaces empty dir and purges lock".to_string()),
+    };
+    let wave2_rep = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_ok".to_string(),
+            raw_text: "@new_file fixtures/settings {\nsetting = 1\n}\n@replace src/lib.rs::val {\npub fn val() -> i32 { 2 }\n}".to_string(),
+        }],
+        &wave2_cfg,
+    )
+    .expect("wave 2 should purge untracked Cargo.lock and replace empty dir with file");
+    assert!(wave2_rep.ok);
+
+    // Scenario C: `.gitattributes` `text eol=crlf` conversion honored for `include_bytes!`
+    let repo2 = base.join("repo_crlf");
+    std::fs::create_dir_all(repo2.join("src")).unwrap();
+    std::fs::create_dir_all(repo2.join("fixtures")).unwrap();
+    std::fs::write(
+        repo2.join("Cargo.toml"),
+        "[package]\nname = \"crlf_check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo2.join(".gitattributes"),
+        "fixtures/record.txt text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(repo2.join("fixtures/record.txt"), b"a\n").unwrap();
+    std::fs::write(
+        repo2.join("src/lib.rs"),
+        "const REC: &[u8; 3] = include_bytes!(\"../fixtures/record.txt\");\npub fn check_len() -> usize { REC.len() }\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-m", "init crlf"][..],
+        &["checkout", "-f", "HEAD"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo2)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+
+    let crlf_cfg = lunasense::BlitzConfig {
+        branch: "HEAD".to_string(),
+        partial: false,
+        fast_rmeta: true,
+        verify_cmd: None,
+        sync_worktree: true,
+        strict_clean_worktree: true,
+        commit_message: Some("crlf respected".to_string()),
+    };
+    let crlf_rep = lunasense::run_blitz(
+        &repo2,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_crlf".to_string(),
+            raw_text:
+                "@replace src/lib.rs::check_len {\npub fn check_len() -> usize { REC.len() + 0 }\n}"
+                    .to_string(),
+        }],
+        &crlf_cfg,
+    )
+    .expect("blitz must honor .gitattributes eol=crlf checkout conversion");
+    assert!(crlf_rep.ok);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

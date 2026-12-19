@@ -86,12 +86,20 @@ impl Drop for CleanroomGuard {
                 let _ = fs::remove_dir_all(p);
             }
             Self::Warm {
+                dir,
                 lock_path,
                 transient_new_files,
                 ..
             } => {
                 for nf in transient_new_files {
-                    let _ = fs::remove_file(nf);
+                    if let Ok(meta) = fs::symlink_metadata(&nf) {
+                        if meta.is_dir() {
+                            let _ = fs::remove_dir_all(&nf);
+                        } else {
+                            let _ = fs::remove_file(&nf);
+                        }
+                    }
+                    prune_empty_parent_dirs(nf, dir);
                 }
                 let _ = fs::remove_file(lock_path);
             }
@@ -1435,13 +1443,30 @@ fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Write a file into the Cleanroom, always unlinking any existing file first so a hardlinked
 /// host artifact can never be mutated in place.
+fn prune_empty_parent_dirs(child_path: &Path, stop_root: &Path) {
+    let mut cur = child_path.parent();
+    while let Some(p) = cur {
+        if p == stop_root || !p.starts_with(stop_root) {
+            break;
+        }
+        if fs::remove_dir(p).is_err() {
+            break;
+        }
+        cur = p.parent();
+    }
+}
+
 fn write_cleanroom_file_unlinked(dest: &Path, content: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(dest);
+        } else {
+            let _ = fs::remove_file(dest);
+        }
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
-    }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
     }
     fs::write(dest, content).map_err(|e| format!("failed to write `{}`: {e}", dest.display()))
 }
@@ -1990,14 +2015,187 @@ fn read_commit_blob_utf8(
 /// Acquire the persistent Warm Delta Cleanroom (`<git_dir>/lunasense/blitz_warm_cr` + shared
 /// `rustc -C incremental` cache) when no gitlink submodules are present and the non-blocking lock
 /// is free; seamlessly fall back to [`prepare_isolated_cleanroom`] under concurrency or submodules.
+/// Detect whether Git checkout conversions (`.gitattributes` in `tree_paths`, `.git/info/attributes`,
+/// global/system attributes, or `core.autocrlf=true`) could make `git checkout-index` produce bytes
+/// different from raw `git cat-file` blobs. Falls back fail-closed to `true` on any query error.
+fn repo_requires_checkout_conversion(
+    repo_root: &Path,
+    abs_git_dir: &Path,
+    tree_paths: &BTreeSet<String>,
+) -> bool {
+    if tree_paths
+        .iter()
+        .any(|p| p == ".gitattributes" || p.ends_with("/.gitattributes"))
+    {
+        return true;
+    }
+    if abs_git_dir.join("info/attributes").is_file() {
+        return true;
+    }
+    if let Ok(common_raw) = git_stdout(repo_root, &["rev-parse", "--git-common-dir"]) {
+        let common_dir = if Path::new(&common_raw).is_absolute() {
+            PathBuf::from(common_raw)
+        } else {
+            repo_root.join(common_raw)
+        };
+        if common_dir.join("info/attributes").is_file() {
+            return true;
+        }
+    }
+    if let Ok(autocrlf) = git_stdout(repo_root, &["config", "--get", "core.autocrlf"]) {
+        if matches!(
+            autocrlf.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ) {
+            return true;
+        }
+    }
+    if tree_paths.is_empty() {
+        return false;
+    }
+    let mut stdin_buf = Vec::new();
+    for p in tree_paths {
+        stdin_buf.extend_from_slice(p.as_bytes());
+        stdin_buf.push(0);
+    }
+    let mut child = match Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "check-attr",
+            "-z",
+            "--stdin",
+            "text",
+            "eol",
+            "crlf",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return true,
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        if sin.write_all(&stdin_buf).is_err() {
+            return true;
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    // `git check-attr -z` emits triplets: `<path> <attr> <value> `
+    let fields: Vec<&[u8]> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if fields.len() % 3 != 0 {
+        return true;
+    }
+    for tri in fields.chunks_exact(3) {
+        if tri[2] != b"unspecified" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove every untracked file (e.g. Cargo-generated `Cargo.lock` or verify artifacts) and every
+/// directory not anchoring a tracked path in `tree_paths` (preserving only top-level `target/`).
+fn sanitize_warm_cleanroom_workspace(
+    warm_dir: &Path,
+    tree_paths: &BTreeSet<String>,
+) -> Result<(), String> {
+    if !warm_dir.exists() {
+        return Ok(());
+    }
+    let mut expected_dirs: BTreeSet<String> = BTreeSet::new();
+    for rel in tree_paths {
+        let mut cur = rel.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !parent.is_empty() {
+                if !expected_dirs.insert(parent.to_string()) {
+                    break;
+                }
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn walk_clean(
+        cur_dir: &Path,
+        rel_prefix: &str,
+        tree_paths: &BTreeSet<String>,
+        expected_dirs: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let rd = fs::read_dir(cur_dir)
+            .map_err(|e| format!("failed to read warm cleanroom `{}`: {e}", cur_dir.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("warm cleanroom dir entry error: {e}"))?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+                continue;
+            };
+            let rel = if rel_prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{rel_prefix}/{name_str}")
+            };
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
+
+            if rel == "target"
+                && meta.is_dir()
+                && !tree_paths.contains("target")
+                && !expected_dirs.contains("target")
+            {
+                continue;
+            }
+
+            if meta.is_dir() {
+                if !expected_dirs.contains(&rel) {
+                    fs::remove_dir_all(&path).map_err(|e| {
+                        format!("failed to remove stale warm dir `{}`: {e}", path.display())
+                    })?;
+                } else {
+                    walk_clean(&path, &rel, tree_paths, expected_dirs)?;
+                }
+            } else if !tree_paths.contains(&rel) {
+                fs::remove_file(&path).map_err(|e| {
+                    format!(
+                        "failed to remove untracked warm file `{}`: {e}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    walk_clean(warm_dir, "", tree_paths, &expected_dirs)
+}
+
 fn prepare_blitz_cleanroom(
     repo_root: &Path,
     abs_git_dir: &Path,
     parent_oid: &str,
+    tree_paths: &BTreeSet<String>,
     has_submodules: bool,
     touched_existing: &[String],
 ) -> Result<CleanroomGuard, String> {
-    if !has_submodules {
+    if !has_submodules && !repo_requires_checkout_conversion(repo_root, abs_git_dir, tree_paths) {
         let base_dir = abs_git_dir.join("lunasense");
         let _ = fs::create_dir_all(&base_dir);
         let lock_path = base_dir.join("blitz_warm.lock");
@@ -2016,26 +2214,28 @@ fn prepare_blitz_cleanroom(
                 incr_dir,
                 transient_new_files: Vec::new(),
             };
-            if let Ok(mut sync_state) = crate::verify::sync_warm_delta_cleanroom(
-                repo_root,
-                &warm_dir,
-                &manifest_path,
-                parent_oid,
-                "blitz",
-            ) {
-                let host_deps = repo_root.join("target/debug/deps");
-                let clean_deps = warm_dir.join("target/debug/deps");
-                if host_deps.is_dir() && !clean_deps.is_dir() {
-                    let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
-                }
-                sync_state.mark_dirty_paths(touched_existing);
-                let _ = crate::verify::save_cleanroom_manifest(
+            if sanitize_warm_cleanroom_workspace(&warm_dir, tree_paths).is_ok() {
+                if let Ok(mut sync_state) = crate::verify::sync_warm_delta_cleanroom(
+                    repo_root,
+                    &warm_dir,
                     &manifest_path,
-                    &sync_state,
+                    parent_oid,
                     "blitz",
-                    true,
-                );
-                return Ok(guard);
+                ) {
+                    let host_deps = repo_root.join("target/debug/deps");
+                    let clean_deps = warm_dir.join("target/debug/deps");
+                    if host_deps.is_dir() && !clean_deps.is_dir() {
+                        let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+                    }
+                    sync_state.mark_dirty_paths(touched_existing);
+                    let _ = crate::verify::save_cleanroom_manifest(
+                        &manifest_path,
+                        &sync_state,
+                        "blitz",
+                        true,
+                    );
+                    return Ok(guard);
+                }
             }
             drop(guard);
         }
@@ -2422,6 +2622,7 @@ pub fn run_blitz(
         repo_root,
         &abs_git_dir,
         &parent_oid,
+        &tree_paths,
         has_submodules,
         &touched_vec,
     )?;
@@ -2521,7 +2722,11 @@ pub fn run_blitz(
                 write_cleanroom_file_unlinked(&dest, orig)?;
             } else {
                 let _ = fs::remove_file(&dest);
+                prune_empty_parent_dirs(&dest, cleanroom.path());
             }
+        }
+        if matches!(cleanroom, CleanroomGuard::Warm { .. }) {
+            let _ = sanitize_warm_cleanroom_workspace(cleanroom.path(), &tree_paths);
         }
 
         let (pass2_files, _) = synthesize_patches(&base_files, &tree_paths, &healthy_refs)?;
