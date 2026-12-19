@@ -5,7 +5,9 @@
 use crate::bvocab::fnv1a_64_raw;
 use crate::json::JsonVal;
 use crate::swarm::extract_primary_symbol;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
 /// Maximum distinct variables per neighborhood Bellman-Ford difference-logic solve (`0` heap allocs).
@@ -26,6 +28,281 @@ pub const PROP_SIGNATURE_ARITY: u16 = 0xFF01;
 const FLAG_MIN_EXCLUSIVE: u8 = 1 << 0;
 const FLAG_MAX_EXCLUSIVE: u8 = 1 << 1;
 const FLAG_EXACT_F64: u8 = 0x04;
+const FLAG_EXACT_I64: u8 = 0x08;
+const FLAG_EXACT_U64: u8 = 0x10;
+const FLAG_INTERNED_128: u8 = 0x20;
+const FLAG_INVALID_SENTINEL: u8 = 0x40;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ExactScalar {
+    F64(f64),
+    I128(i128),
+    U128(u128),
+}
+
+impl ExactScalar {
+    #[inline]
+    fn to_f64_lossy(self) -> f64 {
+        match self {
+            Self::F64(v) => v,
+            Self::I128(v) => v as f64,
+            Self::U128(v) => v as f64,
+        }
+    }
+
+    #[inline]
+    fn is_nan(self) -> bool {
+        matches!(self, Self::F64(v) if v.is_nan())
+    }
+
+    #[inline]
+    fn negated(self) -> Option<Self> {
+        match self {
+            Self::F64(v) => Some(Self::F64(-v)),
+            Self::I128(v) => v.checked_neg().map(Self::I128),
+            Self::U128(0) => Some(Self::I128(0)),
+            Self::U128(u) => {
+                if u <= (i128::MAX as u128) {
+                    Some(Self::I128(-(u as i128)))
+                } else if u == (i128::MAX as u128) + 1 {
+                    Some(Self::I128(i128::MIN))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn to_ext_exact(self) -> Option<ExtExact> {
+        match self {
+            Self::F64(v) => {
+                if v.is_nan() {
+                    None
+                } else if v == f64::INFINITY {
+                    Some(ExtExact::PosInf)
+                } else if v == f64::NEG_INFINITY {
+                    Some(ExtExact::NegInf)
+                } else {
+                    Some(ExtExact::Finite(ExactDyadic::from_f64(v)))
+                }
+            }
+            Self::I128(i) => Some(ExtExact::Finite(ExactDyadic::from_i128(i))),
+            Self::U128(u) => Some(ExtExact::Finite(ExactDyadic::from_u128(u))),
+        }
+    }
+}
+
+fn intern_128_table() -> &'static RwLock<Vec<ExactScalar>> {
+    static TABLE: OnceLock<RwLock<Vec<ExactScalar>>> = OnceLock::new();
+    TABLE.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn intern_wide_scalar(val: ExactScalar) -> u32 {
+    {
+        let r = intern_128_table().read().unwrap_or_else(|e| e.into_inner());
+        for (idx, item) in r.iter().enumerate() {
+            if *item == val {
+                return idx as u32;
+            }
+        }
+    }
+    let mut w = intern_128_table()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    for (idx, item) in w.iter().enumerate() {
+        if *item == val {
+            return idx as u32;
+        }
+    }
+    let id = w.len() as u32;
+    w.push(val);
+    id
+}
+
+fn lookup_wide_scalar(id: u32) -> ExactScalar {
+    let r = intern_128_table().read().unwrap_or_else(|e| e.into_inner());
+    r.get(id as usize)
+        .copied()
+        .unwrap_or(ExactScalar::F64(f64::NAN))
+}
+
+const DYADIC_LIMBS: usize = 35;
+const DYADIC_INT_SHIFT: usize = 1074;
+
+/// Exact 2240-bit two's-complement dyadic rational (`value = integer * 2^-1074`).
+/// Represents EVERY finite IEEE-754 `f64`, `i128`, and `u128` bit-for-bit losslessly with
+/// 142 bits of summation headroom above `f64::MAX` (`0` heap allocations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExactDyadic([u64; DYADIC_LIMBS]);
+
+impl ExactDyadic {
+    pub(crate) const ZERO: Self = Self([0u64; DYADIC_LIMBS]);
+
+    fn negated(mut w: [u64; DYADIC_LIMBS]) -> [u64; DYADIC_LIMBS] {
+        let mut carry = 1u128;
+        for limb in &mut w {
+            let s = (!*limb as u128) + carry;
+            *limb = s as u64;
+            carry = s >> 64;
+        }
+        w
+    }
+
+    fn from_u128_shifted(mag: u128, bit_shift: usize, negative: bool) -> Self {
+        if mag == 0 {
+            return Self::ZERO;
+        }
+        let mut w = [0u64; DYADIC_LIMBS];
+        let word_idx = bit_shift / 64;
+        let bit_off = bit_shift % 64;
+        let lo = mag as u64;
+        let hi = (mag >> 64) as u64;
+        if word_idx < DYADIC_LIMBS {
+            w[word_idx] = lo << bit_off;
+        }
+        if bit_off == 0 {
+            if word_idx + 1 < DYADIC_LIMBS {
+                w[word_idx + 1] = hi;
+            }
+        } else {
+            if word_idx + 1 < DYADIC_LIMBS {
+                w[word_idx + 1] = (lo >> (64 - bit_off)) | (hi << bit_off);
+            }
+            if word_idx + 2 < DYADIC_LIMBS {
+                w[word_idx + 2] = hi >> (64 - bit_off);
+            }
+        }
+        if negative {
+            w = Self::negated(w);
+        }
+        Self(w)
+    }
+
+    #[inline]
+    pub(crate) fn from_f64(v: f64) -> Self {
+        if v == 0.0 || !v.is_finite() {
+            return Self::ZERO;
+        }
+        let bits = v.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp = ((bits >> 52) & 0x7ff) as usize;
+        let frac = bits & ((1u64 << 52) - 1);
+        if exp == 0 {
+            Self::from_u128_shifted(frac as u128, 0, neg)
+        } else {
+            let mant = (1u64 << 52) | frac;
+            Self::from_u128_shifted(mant as u128, exp - 1, neg)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_u128(u: u128) -> Self {
+        Self::from_u128_shifted(u, DYADIC_INT_SHIFT, false)
+    }
+
+    #[inline]
+    pub(crate) fn from_i128(i: i128) -> Self {
+        Self::from_u128_shifted(i.unsigned_abs(), DYADIC_INT_SHIFT, i < 0)
+    }
+
+    #[inline]
+    pub(crate) fn is_negative(&self) -> bool {
+        (self.0[DYADIC_LIMBS - 1] as i64) < 0
+    }
+
+    #[inline]
+    pub(crate) fn neg(&self) -> Self {
+        Self(Self::negated(self.0))
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, rhs: &Self) -> Self {
+        let mut out = [0u64; DYADIC_LIMBS];
+        let mut carry = 0u128;
+        for i in 0..DYADIC_LIMBS {
+            let s = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
+            out[i] = s as u64;
+            carry = s >> 64;
+        }
+        Self(out)
+    }
+
+    pub(crate) fn negative_f64_witness(&self) -> f64 {
+        let mag = if self.is_negative() {
+            self.neg().0
+        } else {
+            return 0.0;
+        };
+        let mut top_word = None;
+        for idx in (0..DYADIC_LIMBS).rev() {
+            if mag[idx] != 0 {
+                top_word = Some(idx);
+                break;
+            }
+        }
+        let Some(tw) = top_word else {
+            return 0.0;
+        };
+        let lead = mag[tw].leading_zeros() as usize;
+        let msb_bit = tw * 64 + (63 - lead);
+        let exp_pow2 = (msb_bit as isize) - (DYADIC_INT_SHIFT as isize);
+        if exp_pow2 > 1023 {
+            f64::NEG_INFINITY
+        } else if exp_pow2 < -1074 {
+            -f64::MIN_POSITIVE
+        } else {
+            // Extract up to 53 top bits for witness diagnostics
+            let hi = mag[tw] as u128;
+            let lo = if tw > 0 { mag[tw - 1] as u128 } else { 0 };
+            let combined = (hi << 64) | lo;
+            let top64 = (combined >> (64 - lead)) as u64;
+            let approx = (top64 as f64) * 2.0_f64.powi((exp_pow2 as i32) - 63);
+            if approx < 0.0 {
+                approx
+            } else if approx > 0.0 {
+                -approx
+            } else {
+                -f64::MIN_POSITIVE
+            }
+        }
+    }
+}
+
+impl Ord for ExactDyadic {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        let top_a = self.0[DYADIC_LIMBS - 1] as i64;
+        let top_b = other.0[DYADIC_LIMBS - 1] as i64;
+        match top_a.cmp(&top_b) {
+            Ordering::Equal => {
+                for idx in (0..(DYADIC_LIMBS - 1)).rev() {
+                    match self.0[idx].cmp(&other.0[idx]) {
+                        Ordering::Equal => continue,
+                        non_eq => return non_eq,
+                    }
+                }
+                Ordering::Equal
+            }
+            non_eq => non_eq,
+        }
+    }
+}
+
+impl PartialOrd for ExactDyadic {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ExtExact {
+    NegInf,
+    Finite(ExactDyadic),
+    PosInf,
+}
 
 #[inline]
 fn fnv1a_32(s: &str) -> u32 {
@@ -117,21 +394,68 @@ impl TypedConstraintAtom {
     }
 
     #[inline]
-    pub(crate) fn eq_f64_with_epochs(
+    pub(crate) fn invalid_sentinel(
         atom_id: u32,
         subj_hash32: u32,
-        prop_id: u16,
-        exact_val: f64,
         valid_from_epoch: i16,
         valid_to_epoch: i16,
     ) -> Self {
-        let bits = exact_val.to_bits();
+        Self {
+            atom_id,
+            subj_hash32,
+            prop_id: u16::MAX,
+            op: ConstraintOp::InRange,
+            flags: FLAG_INVALID_SENTINEL,
+            valid_from_epoch,
+            valid_to_epoch,
+            val_min: 1.0,
+            val_max: -1.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn single_exact_with_epochs(
+        atom_id: u32,
+        subj_hash32: u32,
+        prop_id: u16,
+        op: ConstraintOp,
+        exact_val: ExactScalar,
+        valid_from_epoch: i16,
+        valid_to_epoch: i16,
+    ) -> Self {
+        if exact_val.is_nan() {
+            return Self::invalid_sentinel(atom_id, subj_hash32, valid_from_epoch, valid_to_epoch);
+        }
+        let excl = match op {
+            ConstraintOp::Lt => FLAG_MAX_EXCLUSIVE,
+            ConstraintOp::Gt => FLAG_MIN_EXCLUSIVE,
+            _ => 0,
+        };
+        let (enc_flag, bits): (u8, u64) = match exact_val {
+            ExactScalar::F64(v) => (FLAG_EXACT_F64, v.to_bits()),
+            ExactScalar::I128(i) => {
+                if let Ok(i64_v) = i64::try_from(i) {
+                    (FLAG_EXACT_I64, i64_v as u64)
+                } else if let Ok(u64_v) = u64::try_from(i) {
+                    (FLAG_EXACT_U64, u64_v)
+                } else {
+                    (FLAG_INTERNED_128, intern_wide_scalar(exact_val) as u64)
+                }
+            }
+            ExactScalar::U128(u) => {
+                if let Ok(u64_v) = u64::try_from(u) {
+                    (FLAG_EXACT_U64, u64_v)
+                } else {
+                    (FLAG_INTERNED_128, intern_wide_scalar(exact_val) as u64)
+                }
+            }
+        };
         Self {
             atom_id,
             subj_hash32,
             prop_id,
-            op: ConstraintOp::Eq,
-            flags: FLAG_EXACT_F64,
+            op,
+            flags: excl | enc_flag,
             valid_from_epoch,
             valid_to_epoch,
             val_min: f32::from_bits(bits as u32),
@@ -140,19 +464,51 @@ impl TypedConstraintAtom {
     }
 
     #[inline]
-    pub(crate) fn bounds_f64(&self) -> (f64, f64) {
-        if (self.flags & FLAG_EXACT_F64) != 0 {
-            let bits = (self.val_min.to_bits() as u64) | ((self.val_max.to_bits() as u64) << 32);
-            let v = f64::from_bits(bits);
-            (v, v)
-        } else {
-            (self.val_min as f64, self.val_max as f64)
+    pub(crate) fn bounds_exact(&self) -> Option<(ExtExact, ExtExact)> {
+        if (self.flags & FLAG_INVALID_SENTINEL) != 0 {
+            return None;
         }
+        let raw64 = (self.val_min.to_bits() as u64) | ((self.val_max.to_bits() as u64) << 32);
+        let single_opt: Option<ExtExact> = if (self.flags & FLAG_EXACT_F64) != 0 {
+            ExactScalar::F64(f64::from_bits(raw64)).to_ext_exact()
+        } else if (self.flags & FLAG_EXACT_I64) != 0 {
+            Some(ExtExact::Finite(ExactDyadic::from_i128(
+                (raw64 as i64) as i128,
+            )))
+        } else if (self.flags & FLAG_EXACT_U64) != 0 {
+            Some(ExtExact::Finite(ExactDyadic::from_u128(raw64 as u128)))
+        } else if (self.flags & FLAG_INTERNED_128) != 0 {
+            lookup_wide_scalar(raw64 as u32).to_ext_exact()
+        } else {
+            if self.val_min.is_nan() || self.val_max.is_nan() {
+                return None;
+            }
+            let lo = if self.val_min == f32::NEG_INFINITY {
+                ExtExact::NegInf
+            } else if self.val_min == f32::INFINITY {
+                ExtExact::PosInf
+            } else {
+                ExtExact::Finite(ExactDyadic::from_f64(self.val_min as f64))
+            };
+            let hi = if self.val_max == f32::NEG_INFINITY {
+                ExtExact::NegInf
+            } else if self.val_max == f32::INFINITY {
+                ExtExact::PosInf
+            } else {
+                ExtExact::Finite(ExactDyadic::from_f64(self.val_max as f64))
+            };
+            return Some((lo, hi));
+        };
+        let v = single_opt?;
+        Some(match self.op {
+            ConstraintOp::Eq | ConstraintOp::Ne | ConstraintOp::InRange => (v, v),
+            ConstraintOp::Le | ConstraintOp::Lt => (ExtExact::NegInf, v),
+            ConstraintOp::Ge | ConstraintOp::Gt => (v, ExtExact::PosInf),
+        })
     }
 }
 
 /// Difference-logic edge `x_u - x_v <= max_diff` active on `[valid_from_epoch, valid_to_epoch)`.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DifferenceConstraint {
     /// Monotonic atom / clause identifier (`#c<atom_id>`).
@@ -163,6 +519,8 @@ pub struct DifferenceConstraint {
     pub var_v: u32,
     /// Maximum permitted difference `c`.
     pub max_diff: f32,
+    /// Exact representation of `max_diff` when parsed from an exact integer or `f64` spec literal.
+    pub(crate) exact_max_diff: Option<ExactScalar>,
     /// Inclusive start epoch.
     pub valid_from_epoch: i16,
     /// Exclusive end epoch.
@@ -177,8 +535,23 @@ impl DifferenceConstraint {
             var_u: fnv1a_32(var_u_name),
             var_v: fnv1a_32(var_v_name),
             max_diff,
+            exact_max_diff: None,
             valid_from_epoch: i16::MIN,
             valid_to_epoch: i16::MAX,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn exact_weight_dyadic(&self) -> Option<ExactDyadic> {
+        if let Some(sc) = self.exact_max_diff {
+            match sc.to_ext_exact()? {
+                ExtExact::Finite(d) => Some(d),
+                _ => None,
+            }
+        } else if self.max_diff.is_finite() {
+            Some(ExactDyadic::from_f64(self.max_diff as f64))
+        } else {
+            None
         }
     }
 }
@@ -262,8 +635,12 @@ fn intervals_conflict(a: &TypedConstraintAtom, b: &TypedConstraintAtom) -> Optio
         return None;
     }
 
-    let (a_min, a_max) = a.bounds_f64();
-    let (b_min, b_max) = b.bounds_f64();
+    let Some((a_min, a_max)) = a.bounds_exact() else {
+        return Some((ov_from, ov_to));
+    };
+    let Some((b_min, b_max)) = b.bounds_exact() else {
+        return Some((ov_from, ov_to));
+    };
 
     match (a.op, b.op) {
         (ConstraintOp::Ne, ConstraintOp::Ne) => None,
@@ -313,22 +690,23 @@ fn intervals_conflict(a: &TypedConstraintAtom, b: &TypedConstraintAtom) -> Optio
     }
 }
 
-/// Sub-10 µs stack-friendly Allen-Interval & Difference-Logic satisfiability checker.
+/// Sub-10 µs stack-friendly Allen-Interval & Exact-Dyadic Difference-Logic satisfiability checker.
 pub fn check_neighborhood_satisfiability(
     atoms: &[TypedConstraintAtom],
     diff_edges: &[DifferenceConstraint],
 ) -> SatResult {
-    // 0. Fail-closed single-atom & non-finite difference-bound validation (e.g. `lo > hi`, `NaN`, `-inf`,
-    //    or unparseable/out-of-range saved constraint sentinels).
+    // 0. Fail-closed single-atom & non-finite difference-bound validation.
     for a in atoms {
         if a.valid_from_epoch < a.valid_to_epoch {
-            let (a_min, a_max) = a.bounds_f64();
-            let empty_singleton =
-                a_min == a_max && (a.flags & (FLAG_MIN_EXCLUSIVE | FLAG_MAX_EXCLUSIVE)) != 0;
-            if a_min.is_nan()
-                || a_max.is_nan()
-                || (a.op != ConstraintOp::Ne && (a_min > a_max || empty_singleton))
-            {
+            let invalid = match a.bounds_exact() {
+                None => true,
+                Some((a_min, a_max)) => {
+                    let empty_singleton = a_min == a_max
+                        && (a.flags & (FLAG_MIN_EXCLUSIVE | FLAG_MAX_EXCLUSIVE)) != 0;
+                    a.op != ConstraintOp::Ne && (a_min > a_max || empty_singleton)
+                }
+            };
+            if invalid {
                 return SatResult::Unsat(UnsatWitness {
                     kind: UnsatKind::DisjointValueInterval {
                         subj_hash32: a.subj_hash32,
@@ -343,7 +721,9 @@ pub fn check_neighborhood_satisfiability(
     }
     for e in diff_edges {
         if e.valid_from_epoch < e.valid_to_epoch
-            && (e.max_diff.is_nan() || e.max_diff == f32::NEG_INFINITY)
+            && (e.max_diff.is_nan()
+                || e.max_diff == f32::NEG_INFINITY
+                || matches!(e.exact_max_diff, Some(sc) if sc.is_nan()))
         {
             return SatResult::Unsat(UnsatWitness {
                 kind: UnsatKind::NegativeDifferenceCycle {
@@ -356,8 +736,7 @@ pub fn check_neighborhood_satisfiability(
         }
     }
 
-    // 1. Pairwise & multi-way Allen temporal + numeric value-interval intersection check,
-    //    grouped by `(subj_hash32, prop_id)` when `atoms.len() > 32` to avoid quadratic cross-variable scans.
+    // 1. Pairwise & multi-way Allen temporal + exact numeric value-interval intersection check.
     if atoms.len() <= 32 {
         for i in 0..atoms.len() {
             for j in (i + 1)..atoms.len() {
@@ -420,7 +799,9 @@ pub fn check_neighborhood_satisfiability(
                 continue;
             }
             for &ne_atom in group.iter().filter(|a| a.op == ConstraintOp::Ne) {
-                let target = ne_atom.bounds_f64().0;
+                let Some((target, _)) = ne_atom.bounds_exact() else {
+                    continue;
+                };
                 let mut lb_witness: Option<(&TypedConstraintAtom, i16, i16)> = None;
                 let mut ub_witness: Option<(&TypedConstraintAtom, i16, i16)> = None;
                 for &other in group {
@@ -432,7 +813,9 @@ pub fn check_neighborhood_satisfiability(
                     if f >= t {
                         continue;
                     }
-                    let (o_min, o_max) = other.bounds_f64();
+                    let Some((o_min, o_max)) = other.bounds_exact() else {
+                        continue;
+                    };
                     if o_min == target && (other.flags & FLAG_MIN_EXCLUSIVE) == 0 {
                         lb_witness = Some((other, f, t));
                     }
@@ -465,9 +848,9 @@ pub fn check_neighborhood_satisfiability(
         return SatResult::Sat;
     }
 
-    // 2. Exact delta-rational `(f64, i32)` QF_RDL Bellman-Ford negative-cycle check across all
-    //    active epoch cutpoints, bridging unary bounds (`const`, `<=`, `>=`, `==`, `<`, `>`, `in`)
-    //    on variables participating in `diff_edges` against a dedicated zero anchor (`u64::MAX`).
+    // 2. Exact 2240-bit `(ExactDyadic, i32)` QF_RDL Bellman-Ford negative-cycle check across all
+    //    active epoch cutpoints, rejecting any variable forced to `+inf` / `-inf` when referenced
+    //    by an overlapping difference constraint (`x_u - x_v <= c` is defined over finite reals).
     const ZERO_VAR_NODE: u64 = u64::MAX;
 
     #[derive(Clone, Copy)]
@@ -475,32 +858,38 @@ pub fn check_neighborhood_satisfiability(
         atom_id: u32,
         u: u64,
         v: u64,
-        weight: f64,
+        weight: ExactDyadic,
         delta: i32,
         valid_from_epoch: i16,
         valid_to_epoch: i16,
     }
 
     #[inline]
-    fn delta_lt(lhs: (f64, i32), rhs: (f64, i32)) -> bool {
-        lhs.0 < rhs.0 || (lhs.0 == rhs.0 && lhs.1 < rhs.1)
+    fn delta_lt(lhs: &(ExactDyadic, i32), rhs: &(ExactDyadic, i32)) -> bool {
+        match lhs.0.cmp(&rhs.0) {
+            Ordering::Less => true,
+            Ordering::Equal => lhs.1 < rhs.1,
+            Ordering::Greater => false,
+        }
     }
 
     let mut diff_vars: HashSet<u32> = HashSet::with_capacity(diff_edges.len() * 2);
     let mut bf_edges: Vec<BfEdge> = Vec::with_capacity(diff_edges.len() + atoms.len().min(64));
     for e in diff_edges {
-        if e.valid_from_epoch < e.valid_to_epoch && e.max_diff.is_finite() {
-            diff_vars.insert(e.var_u);
-            diff_vars.insert(e.var_v);
-            bf_edges.push(BfEdge {
-                atom_id: e.atom_id,
-                u: e.var_u as u64,
-                v: e.var_v as u64,
-                weight: e.max_diff as f64,
-                delta: 0,
-                valid_from_epoch: e.valid_from_epoch,
-                valid_to_epoch: e.valid_to_epoch,
-            });
+        if e.valid_from_epoch < e.valid_to_epoch {
+            if let Some(w_dyadic) = e.exact_weight_dyadic() {
+                diff_vars.insert(e.var_u);
+                diff_vars.insert(e.var_v);
+                bf_edges.push(BfEdge {
+                    atom_id: e.atom_id,
+                    u: e.var_u as u64,
+                    v: e.var_v as u64,
+                    weight: w_dyadic,
+                    delta: 0,
+                    valid_from_epoch: e.valid_from_epoch,
+                    valid_to_epoch: e.valid_to_epoch,
+                });
+            }
         }
     }
 
@@ -510,8 +899,36 @@ pub fn check_neighborhood_satisfiability(
             && a.valid_from_epoch < a.valid_to_epoch
             && diff_vars.contains(&a.subj_hash32)
         {
-            let (a_min, a_max) = a.bounds_f64();
-            if a_max.is_finite() {
+            let Some((a_min, a_max)) = a.bounds_exact() else {
+                continue;
+            };
+            // A variable forced to `+inf` (`a_min == PosInf`) or `-inf` (`a_max == NegInf`) has
+            // no finite real assignment and cannot satisfy any overlapping finite difference edge!
+            if a_min == ExtExact::PosInf || a_max == ExtExact::NegInf {
+                for e in diff_edges {
+                    if e.valid_from_epoch < e.valid_to_epoch
+                        && (e.var_u == a.subj_hash32 || e.var_v == a.subj_hash32)
+                        && e.exact_weight_dyadic().is_some()
+                    {
+                        let ov_from = a.valid_from_epoch.max(e.valid_from_epoch);
+                        let ov_to = a.valid_to_epoch.min(e.valid_to_epoch);
+                        if ov_from < ov_to {
+                            let mut w = vec![a.atom_id, e.atom_id];
+                            w.sort_unstable();
+                            w.dedup();
+                            return SatResult::Unsat(UnsatWitness {
+                                kind: UnsatKind::NegativeDifferenceCycle {
+                                    cycle_weight: f64::NEG_INFINITY,
+                                    overlap_from_epoch: ov_from,
+                                    overlap_to_epoch: ov_to,
+                                },
+                                witness_atom_ids: w,
+                            });
+                        }
+                    }
+                }
+            }
+            if let ExtExact::Finite(hi_d) = a_max {
                 let strict_delta = if (a.flags & FLAG_MAX_EXCLUSIVE) != 0 {
                     -1
                 } else {
@@ -521,13 +938,13 @@ pub fn check_neighborhood_satisfiability(
                     atom_id: a.atom_id,
                     u: a.subj_hash32 as u64,
                     v: ZERO_VAR_NODE,
-                    weight: a_max,
+                    weight: hi_d,
                     delta: strict_delta,
                     valid_from_epoch: a.valid_from_epoch,
                     valid_to_epoch: a.valid_to_epoch,
                 });
             }
-            if a_min.is_finite() {
+            if let ExtExact::Finite(lo_d) = a_min {
                 let strict_delta = if (a.flags & FLAG_MIN_EXCLUSIVE) != 0 {
                     -1
                 } else {
@@ -537,7 +954,7 @@ pub fn check_neighborhood_satisfiability(
                     atom_id: a.atom_id,
                     u: ZERO_VAR_NODE,
                     v: a.subj_hash32 as u64,
-                    weight: -a_min,
+                    weight: lo_d.neg(),
                     delta: strict_delta,
                     valid_from_epoch: a.valid_from_epoch,
                     valid_to_epoch: a.valid_to_epoch,
@@ -569,7 +986,7 @@ pub fn check_neighborhood_satisfiability(
         if v_cnt < 2 || resolved_edges.len() < 2 {
             continue;
         }
-        let mut dist = vec![(0.0_f64, 0_i32); v_cnt];
+        let mut dist = vec![(ExactDyadic::ZERO, 0_i32); v_cnt];
         let mut pred_var = vec![usize::MAX; v_cnt];
         let mut pred_edge = vec![usize::MAX; v_cnt];
         let mut last_updated = usize::MAX;
@@ -577,10 +994,10 @@ pub fn check_neighborhood_satisfiability(
             last_updated = usize::MAX;
             for &(ei, u, v) in &resolved_edges {
                 let cand = (
-                    dist[v].0 + bf_edges[ei].weight,
+                    dist[v].0.add(&bf_edges[ei].weight),
                     dist[v].1 + bf_edges[ei].delta,
                 );
-                if delta_lt(cand, dist[u]) {
+                if delta_lt(&cand, &dist[u]) {
                     dist[u] = cand;
                     pred_var[u] = v;
                     pred_edge[u] = ei;
@@ -597,7 +1014,7 @@ pub fn check_neighborhood_satisfiability(
                 enter = pred_var[enter];
             }
             let mut cycle_atoms = Vec::new();
-            let mut cycle_w = 0.0_f64;
+            let mut cycle_w = ExactDyadic::ZERO;
             let mut cycle_d = 0_i32;
             let mut ov_from = i16::MIN;
             let mut ov_to = i16::MAX;
@@ -609,7 +1026,7 @@ pub fn check_neighborhood_satisfiability(
                 if !cycle_atoms.contains(&e.atom_id) {
                     cycle_atoms.push(e.atom_id);
                 }
-                cycle_w += e.weight;
+                cycle_w = cycle_w.add(&e.weight);
                 cycle_d += e.delta;
                 ov_from = ov_from.max(e.valid_from_epoch);
                 ov_to = ov_to.min(e.valid_to_epoch);
@@ -620,8 +1037,8 @@ pub fn check_neighborhood_satisfiability(
                 }
             }
             cycle_atoms.reverse();
-            let reported_weight = if cycle_w < 0.0 {
-                cycle_w
+            let reported_weight = if cycle_w.is_negative() {
+                cycle_w.negative_f64_witness()
             } else {
                 (cycle_d.min(-1) as f64) * f64::EPSILON
             };
@@ -724,35 +1141,23 @@ pub fn extract_constraints_from_source(
             .or_else(|| trimmed.strip_prefix("const "))
         {
             if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
-                let ident = lhs.split(':').next().unwrap_or("").trim();
+                let mut lhs_parts = lhs.splitn(2, ':');
+                let ident = lhs_parts.next().unwrap_or("").trim();
+                let ty_opt = lhs_parts.next().map(str::trim);
                 if !ident.is_empty() {
-                    match classify_rust_const_numeric_rhs(rhs) {
-                        Some(PreScannedConstValue::FiniteF32(v)) => {
-                            atoms.push(TypedConstraintAtom::with_epochs(
-                                next_atom_id,
-                                fnv1a_32(ident),
-                                0,
-                                ConstraintOp::Eq,
-                                v,
-                                v,
-                                valid_from_epoch,
-                                valid_to_epoch,
-                            ));
-                            next_atom_id += 1;
-                        }
-                        Some(PreScannedConstValue::ExactF64(v64)) => {
-                            atoms.push(TypedConstraintAtom::eq_f64_with_epochs(
-                                next_atom_id,
-                                fnv1a_32(ident),
-                                0,
-                                v64,
-                                valid_from_epoch,
-                                valid_to_epoch,
-                            ));
-                            next_atom_id += 1;
-                        }
-                        Some(PreScannedConstValue::InvalidConstLiteral(_)) => {}
-                        None => {}
+                    if let Some(PreScannedConstValue::Exact(sc)) =
+                        classify_rust_const_rhs_with_type(rhs, ty_opt)
+                    {
+                        atoms.push(TypedConstraintAtom::single_exact_with_epochs(
+                            next_atom_id,
+                            fnv1a_32(ident),
+                            0,
+                            ConstraintOp::Eq,
+                            sc,
+                            valid_from_epoch,
+                            valid_to_epoch,
+                        ));
+                        next_atom_id += 1;
                     }
                 }
             }
@@ -775,6 +1180,104 @@ pub fn extract_constraints_from_source(
     (atoms, diffs, next_atom_id)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_unary_spec_atoms(
+    subj: u32,
+    prop: u16,
+    op: ConstraintOp,
+    lo: ExactScalar,
+    hi: ExactScalar,
+    valid_from: i16,
+    valid_to: i16,
+    next_atom_id: &mut u32,
+    atoms_out: &mut Vec<TypedConstraintAtom>,
+    mut on_atom: impl FnMut(u32),
+) {
+    if op == ConstraintOp::InRange {
+        let valid_order = match (lo.to_ext_exact(), hi.to_ext_exact()) {
+            (Some(l_ext), Some(h_ext)) => l_ext <= h_ext,
+            _ => false,
+        };
+        if !valid_order {
+            let aid = *next_atom_id;
+            *next_atom_id += 1;
+            atoms_out.push(TypedConstraintAtom::invalid_sentinel(
+                aid, subj, valid_from, valid_to,
+            ));
+            on_atom(aid);
+            return;
+        }
+        if lo.to_ext_exact() == hi.to_ext_exact() {
+            let aid = *next_atom_id;
+            *next_atom_id += 1;
+            atoms_out.push(TypedConstraintAtom::single_exact_with_epochs(
+                aid,
+                subj,
+                prop,
+                ConstraintOp::Eq,
+                lo,
+                valid_from,
+                valid_to,
+            ));
+            on_atom(aid);
+            return;
+        }
+        let lo_f32 = lo.to_f64_lossy() as f32;
+        let hi_f32 = hi.to_f64_lossy() as f32;
+        let lo_f32_exact = lo_f32.is_finite()
+            && ExactScalar::F64(lo_f32 as f64).to_ext_exact() == lo.to_ext_exact();
+        let hi_f32_exact = hi_f32.is_finite()
+            && ExactScalar::F64(hi_f32 as f64).to_ext_exact() == hi.to_ext_exact();
+        if lo_f32_exact && hi_f32_exact {
+            let aid = *next_atom_id;
+            *next_atom_id += 1;
+            atoms_out.push(TypedConstraintAtom::with_epochs(
+                aid,
+                subj,
+                prop,
+                ConstraintOp::InRange,
+                lo_f32,
+                hi_f32,
+                valid_from,
+                valid_to,
+            ));
+            on_atom(aid);
+        } else {
+            let aid_ge = *next_atom_id;
+            *next_atom_id += 1;
+            atoms_out.push(TypedConstraintAtom::single_exact_with_epochs(
+                aid_ge,
+                subj,
+                prop,
+                ConstraintOp::Ge,
+                lo,
+                valid_from,
+                valid_to,
+            ));
+            on_atom(aid_ge);
+            let aid_le = *next_atom_id;
+            *next_atom_id += 1;
+            atoms_out.push(TypedConstraintAtom::single_exact_with_epochs(
+                aid_le,
+                subj,
+                prop,
+                ConstraintOp::Le,
+                hi,
+                valid_from,
+                valid_to,
+            ));
+            on_atom(aid_le);
+        }
+    } else {
+        let aid = *next_atom_id;
+        *next_atom_id += 1;
+        atoms_out.push(TypedConstraintAtom::single_exact_with_epochs(
+            aid, subj, prop, op, lo, valid_from, valid_to,
+        ));
+        on_atom(aid);
+    }
+}
+
 fn parse_single_constraint_expr(
     expr: &str,
     next_atom_id: &mut u32,
@@ -788,13 +1291,14 @@ fn parse_single_constraint_expr(
         return;
     }
 
-    // Range syntax: `IDENT in A..=B`
     if let Some((lhs, rhs)) = clean.split_once(" in ") {
         if let Some((lo_s, hi_s)) = rhs.split_once("..=") {
-            if let (Some(lo), Some(hi)) = (parse_finite_f32(lo_s), parse_finite_f32(hi_s)) {
+            if let (Some(lo), Some(hi)) = (
+                parse_finite_spec_scalar(lo_s),
+                parse_finite_spec_scalar(hi_s),
+            ) {
                 let (subj, prop) = split_subj_prop(lhs.trim());
-                atoms.push(TypedConstraintAtom::with_epochs(
-                    *next_atom_id,
+                push_unary_spec_atoms(
                     subj,
                     prop,
                     ConstraintOp::InRange,
@@ -802,8 +1306,10 @@ fn parse_single_constraint_expr(
                     hi,
                     valid_from,
                     valid_to,
-                ));
-                *next_atom_id += 1;
+                    next_atom_id,
+                    atoms,
+                    |_| {},
+                );
                 return;
             }
         }
@@ -822,34 +1328,37 @@ fn parse_single_constraint_expr(
     for &(sym, op) in ops {
         if let Some((lhs_raw, rhs_raw)) = clean.split_once(sym) {
             let lhs = lhs_raw.trim();
-            let Some(val) = parse_finite_f32(rhs_raw) else {
+            let Some(val_sc) = parse_finite_spec_scalar(rhs_raw) else {
                 continue;
             };
 
-            // Difference-logic form: `VAR_U - VAR_V <= C` or `VAR_U - VAR_V >= C`
             if let Some((u_raw, v_raw)) = lhs.split_once('-') {
                 let u = u_raw.trim();
                 let v = v_raw.trim();
                 if is_ident_like(u) && is_ident_like(v) {
+                    let Some((vf32, neg_sc)) = validate_diff_scalar(val_sc) else {
+                        return;
+                    };
                     match op {
                         ConstraintOp::Le => {
                             diffs.push(DifferenceConstraint {
                                 atom_id: *next_atom_id,
                                 var_u: fnv1a_32(u),
                                 var_v: fnv1a_32(v),
-                                max_diff: val,
+                                max_diff: vf32,
+                                exact_max_diff: Some(val_sc),
                                 valid_from_epoch: valid_from,
                                 valid_to_epoch: valid_to,
                             });
                             *next_atom_id += 1;
                         }
                         ConstraintOp::Ge => {
-                            // `u - v >= val` <=> `v - u <= -val`
                             diffs.push(DifferenceConstraint {
                                 atom_id: *next_atom_id,
                                 var_u: fnv1a_32(v),
                                 var_v: fnv1a_32(u),
-                                max_diff: -val,
+                                max_diff: -vf32,
+                                exact_max_diff: Some(neg_sc),
                                 valid_from_epoch: valid_from,
                                 valid_to_epoch: valid_to,
                             });
@@ -860,7 +1369,8 @@ fn parse_single_constraint_expr(
                                 atom_id: *next_atom_id,
                                 var_u: fnv1a_32(u),
                                 var_v: fnv1a_32(v),
-                                max_diff: val,
+                                max_diff: vf32,
+                                exact_max_diff: Some(val_sc),
                                 valid_from_epoch: valid_from,
                                 valid_to_epoch: valid_to,
                             });
@@ -869,7 +1379,8 @@ fn parse_single_constraint_expr(
                                 atom_id: *next_atom_id,
                                 var_u: fnv1a_32(v),
                                 var_v: fnv1a_32(u),
-                                max_diff: -val,
+                                max_diff: -vf32,
+                                exact_max_diff: Some(neg_sc),
                                 valid_from_epoch: valid_from,
                                 valid_to_epoch: valid_to,
                             });
@@ -883,17 +1394,18 @@ fn parse_single_constraint_expr(
 
             if is_ident_or_prop(lhs) {
                 let (subj, prop) = split_subj_prop(lhs);
-                atoms.push(TypedConstraintAtom::with_epochs(
-                    *next_atom_id,
+                push_unary_spec_atoms(
                     subj,
                     prop,
                     op,
-                    val,
-                    val,
+                    val_sc,
+                    val_sc,
                     valid_from,
                     valid_to,
-                ));
-                *next_atom_id += 1;
+                    next_atom_id,
+                    atoms,
+                    |_| {},
+                );
                 return;
             }
         }
@@ -951,17 +1463,8 @@ pub struct ScopedWorkspaceConstraints {
     pub next_atom_id: u32,
 }
 
-#[inline]
-fn parse_finite_f32(raw: &str) -> Option<f32> {
-    raw.trim()
-        .replace('_', "")
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite() && (-*v).is_finite())
-}
-
-fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue> {
-    let trimmed = raw_rhs.trim();
+fn parse_atomic_numeric_literal(raw: &str) -> Option<ExactScalar> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -971,44 +1474,80 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
         | "std::f64::INFINITY"
         | "std::f32::INFINITY"
         | "core::f64::INFINITY"
-        | "core::f32::INFINITY" => {
-            return Some(PreScannedConstValue::ExactF64(f64::INFINITY));
-        }
+        | "core::f32::INFINITY" => return Some(ExactScalar::F64(f64::INFINITY)),
         "f64::NEG_INFINITY"
         | "f32::NEG_INFINITY"
         | "std::f64::NEG_INFINITY"
         | "std::f32::NEG_INFINITY"
         | "core::f64::NEG_INFINITY"
-        | "core::f32::NEG_INFINITY" => {
-            return Some(PreScannedConstValue::ExactF64(f64::NEG_INFINITY));
+        | "core::f32::NEG_INFINITY" => return Some(ExactScalar::F64(f64::NEG_INFINITY)),
+        "f64::MAX" | "std::f64::MAX" | "core::f64::MAX" => return Some(ExactScalar::F64(f64::MAX)),
+        "f64::MIN" | "std::f64::MIN" | "core::f64::MIN" => return Some(ExactScalar::F64(f64::MIN)),
+        "f32::MAX" | "std::f32::MAX" | "core::f32::MAX" => {
+            return Some(ExactScalar::F64(f32::MAX as f64))
         }
-        "f64::MAX" | "std::f64::MAX" | "core::f64::MAX" => {
-            return Some(PreScannedConstValue::ExactF64(f64::MAX));
+        "f32::MIN" | "std::f32::MIN" | "core::f32::MIN" => {
+            return Some(ExactScalar::F64(f32::MIN as f64))
         }
-        "f64::MIN" | "std::f64::MIN" | "core::f64::MIN" => {
-            return Some(PreScannedConstValue::ExactF64(f64::MIN));
+        "u8::MAX" | "std::u8::MAX" | "core::u8::MAX" => {
+            return Some(ExactScalar::I128(u8::MAX as i128))
+        }
+        "u8::MIN" | "u16::MIN" | "u32::MIN" | "u64::MIN" | "u128::MIN" | "usize::MIN" => {
+            return Some(ExactScalar::I128(0))
+        }
+        "u16::MAX" | "std::u16::MAX" | "core::u16::MAX" => {
+            return Some(ExactScalar::I128(u16::MAX as i128))
+        }
+        "u32::MAX" | "std::u32::MAX" | "core::u32::MAX" => {
+            return Some(ExactScalar::I128(u32::MAX as i128))
+        }
+        "u64::MAX" | "std::u64::MAX" | "core::u64::MAX" => {
+            return Some(ExactScalar::I128(u64::MAX as i128))
         }
         "u128::MAX" | "std::u128::MAX" | "core::u128::MAX" => {
-            return Some(PreScannedConstValue::ExactF64(u128::MAX as f64));
+            return Some(ExactScalar::U128(u128::MAX))
+        }
+        "i8::MAX" | "std::i8::MAX" | "core::i8::MAX" => {
+            return Some(ExactScalar::I128(i8::MAX as i128))
+        }
+        "i8::MIN" | "std::i8::MIN" | "core::i8::MIN" => {
+            return Some(ExactScalar::I128(i8::MIN as i128))
+        }
+        "i16::MAX" | "std::i16::MAX" | "core::i16::MAX" => {
+            return Some(ExactScalar::I128(i16::MAX as i128))
+        }
+        "i16::MIN" | "std::i16::MIN" | "core::i16::MIN" => {
+            return Some(ExactScalar::I128(i16::MIN as i128))
+        }
+        "i32::MAX" | "std::i32::MAX" | "core::i32::MAX" => {
+            return Some(ExactScalar::I128(i32::MAX as i128))
+        }
+        "i32::MIN" | "std::i32::MIN" | "core::i32::MIN" => {
+            return Some(ExactScalar::I128(i32::MIN as i128))
+        }
+        "i64::MAX" | "std::i64::MAX" | "core::i64::MAX" => {
+            return Some(ExactScalar::I128(i64::MAX as i128))
+        }
+        "i64::MIN" | "std::i64::MIN" | "core::i64::MIN" => {
+            return Some(ExactScalar::I128(i64::MIN as i128))
+        }
+        "i128::MAX" | "std::i128::MAX" | "core::i128::MAX" => {
+            return Some(ExactScalar::I128(i128::MAX))
         }
         "i128::MIN" | "std::i128::MIN" | "core::i128::MIN" => {
-            return Some(PreScannedConstValue::ExactF64(i128::MIN as f64));
+            return Some(ExactScalar::I128(i128::MIN))
         }
         "f64::NAN" | "f32::NAN" | "std::f64::NAN" | "std::f32::NAN" | "core::f64::NAN"
-        | "core::f32::NAN" => {
-            return Some(PreScannedConstValue::InvalidConstLiteral(
-                trimmed.to_string(),
-            ));
-        }
+        | "core::f32::NAN" => return Some(ExactScalar::F64(f64::NAN)),
         _ => {}
     }
 
-    let (sign, after_sign) = if let Some(r) = trimmed.strip_prefix('-') {
-        (-1.0_f64, r.trim_start())
+    let (neg, after_sign) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r.trim_start())
     } else if let Some(r) = trimmed.strip_prefix('+') {
-        (1.0_f64, r.trim_start())
+        (false, r.trim_start())
     } else {
-        (1.0_f64, trimmed)
+        (false, trimmed)
     };
 
     let first = after_sign.as_bytes().first().copied()?;
@@ -1022,6 +1561,7 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
     ];
     let is_hex = after_sign.starts_with("0x") || after_sign.starts_with("0X");
     let mut body = after_sign;
+    let mut matched_suf: Option<&str> = None;
     for suf in suffixes {
         if let Some(stripped) = body.strip_suffix(suf) {
             if is_hex && (suf == "f32" || suf == "f64") {
@@ -1029,6 +1569,7 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
             }
             if !stripped.is_empty() {
                 body = stripped;
+                matched_suf = Some(suf);
                 break;
             }
         }
@@ -1038,15 +1579,21 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
         return None;
     }
 
-    let classify_f64 = |v64: f64| -> PreScannedConstValue {
-        let vf32 = v64 as f32;
-        if vf32.is_finite() && (-vf32).is_finite() && (vf32 as f64) == v64 {
-            PreScannedConstValue::FiniteF32(vf32)
-        } else if vf32.is_finite() && (-vf32).is_finite() {
-            // Keep full 64-bit precision in `ExactF64` too when `f32` rounds!
-            PreScannedConstValue::ExactF64(v64)
+    let u128_to_signed = |u: u128, is_neg: bool| -> Option<ExactScalar> {
+        if !is_neg {
+            if u <= (i128::MAX as u128) {
+                Some(ExactScalar::I128(u as i128))
+            } else {
+                Some(ExactScalar::U128(u))
+            }
+        } else if u == 0 {
+            Some(ExactScalar::I128(0))
+        } else if u <= (i128::MAX as u128) {
+            Some(ExactScalar::I128(-(u as i128)))
+        } else if u == (i128::MAX as u128) + 1 {
+            Some(ExactScalar::I128(i128::MIN))
         } else {
-            PreScannedConstValue::ExactF64(v64)
+            None
         }
     };
 
@@ -1055,10 +1602,8 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
         .or_else(|| clean.strip_prefix("0X"))
     {
         if !hex_digits.is_empty() && hex_digits.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Ok(u) = u128::from_str_radix(hex_digits, 16) {
-                return Some(classify_f64(sign * (u as f64)));
-            }
-            return Some(PreScannedConstValue::ExactF64(sign * f64::INFINITY));
+            let u = u128::from_str_radix(hex_digits, 16).ok()?;
+            return u128_to_signed(u, neg);
         }
         return None;
     }
@@ -1067,10 +1612,8 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
         .or_else(|| clean.strip_prefix("0O"))
     {
         if !oct_digits.is_empty() && oct_digits.chars().all(|c| matches!(c, '0'..='7')) {
-            if let Ok(u) = u128::from_str_radix(oct_digits, 8) {
-                return Some(classify_f64(sign * (u as f64)));
-            }
-            return Some(PreScannedConstValue::ExactF64(sign * f64::INFINITY));
+            let u = u128::from_str_radix(oct_digits, 8).ok()?;
+            return u128_to_signed(u, neg);
         }
         return None;
     }
@@ -1079,33 +1622,491 @@ fn classify_rust_const_numeric_rhs(raw_rhs: &str) -> Option<PreScannedConstValue
         .or_else(|| clean.strip_prefix("0B"))
     {
         if !bin_digits.is_empty() && bin_digits.chars().all(|c| matches!(c, '0' | '1')) {
-            if let Ok(u) = u128::from_str_radix(bin_digits, 2) {
-                return Some(classify_f64(sign * (u as f64)));
-            }
-            return Some(PreScannedConstValue::ExactF64(sign * f64::INFINITY));
+            let u = u128::from_str_radix(bin_digits, 2).ok()?;
+            return u128_to_signed(u, neg);
         }
         return None;
     }
 
-    let signed_clean = if sign < 0.0 {
-        format!("-{clean}")
-    } else {
-        clean
+    let force_float = matches!(matched_suf, Some("f32" | "f64"))
+        || clean.contains('.')
+        || clean.contains('e')
+        || clean.contains('E');
+
+    if !force_float && clean.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(u) = clean.parse::<u128>() {
+            if let Some(sc) = u128_to_signed(u, neg) {
+                return apply_numeric_type_check(sc, matched_suf);
+            }
+        }
+        return None;
+    }
+
+    let signed_clean = if neg { format!("-{clean}") } else { clean };
+    if matched_suf == Some("f32") {
+        let vf32 = signed_clean.parse::<f32>().ok()?;
+        return Some(ExactScalar::F64(vf32 as f64));
+    }
+    let v64 = signed_clean.parse::<f64>().ok()?;
+    Some(ExactScalar::F64(v64))
+}
+
+fn apply_numeric_type_check(val: ExactScalar, ty_opt: Option<&str>) -> Option<ExactScalar> {
+    let Some(raw_ty) = ty_opt else {
+        return Some(val);
     };
-    if let Ok(vf32) = signed_clean.parse::<f32>() {
-        if vf32.is_finite() && (-vf32).is_finite() {
-            return Some(PreScannedConstValue::FiniteF32(vf32));
+    let ty = raw_ty.trim();
+    let check_int_bounds = |lo: i128, hi: u128| -> Option<ExactScalar> {
+        match val {
+            ExactScalar::I128(i) => {
+                if i < lo || (i >= 0 && (i as u128) > hi) {
+                    None
+                } else {
+                    Some(val)
+                }
+            }
+            ExactScalar::U128(u) => {
+                if lo <= 0 && u <= hi {
+                    Some(val)
+                } else {
+                    None
+                }
+            }
+            ExactScalar::F64(_) => None,
+        }
+    };
+    match ty {
+        "u8" => check_int_bounds(0, u8::MAX as u128),
+        "u16" => check_int_bounds(0, u16::MAX as u128),
+        "u32" => check_int_bounds(0, u32::MAX as u128),
+        "u64" => check_int_bounds(0, u64::MAX as u128),
+        "u128" => check_int_bounds(0, u128::MAX),
+        "usize" => check_int_bounds(0, u64::MAX as u128),
+        "i8" => check_int_bounds(i8::MIN as i128, i8::MAX as u128),
+        "i16" => check_int_bounds(i16::MIN as i128, i16::MAX as u128),
+        "i32" => check_int_bounds(i32::MIN as i128, i32::MAX as u128),
+        "i64" => check_int_bounds(i64::MIN as i128, i64::MAX as u128),
+        "i128" => check_int_bounds(i128::MIN, i128::MAX as u128),
+        "isize" => check_int_bounds(i64::MIN as i128, i64::MAX as u128),
+        "f32" => match val {
+            ExactScalar::F64(v) => Some(ExactScalar::F64((v as f32) as f64)),
+            _ => None,
+        },
+        "f64" => match val {
+            ExactScalar::F64(_) => Some(val),
+            _ => None,
+        },
+        _ => Some(val),
+    }
+}
+
+fn eval_const_cast(val: ExactScalar, target_ty: &str) -> Option<ExactScalar> {
+    let ty = target_ty.trim();
+    let to_u128_bits = |v: ExactScalar| -> Option<u128> {
+        match v {
+            ExactScalar::I128(i) => Some(i as u128),
+            ExactScalar::U128(u) => Some(u),
+            ExactScalar::F64(_) => None,
+        }
+    };
+    match ty {
+        "u8" => to_u128_bits(val).map(|b| ExactScalar::I128((b as u8) as i128)),
+        "u16" => to_u128_bits(val).map(|b| ExactScalar::I128((b as u16) as i128)),
+        "u32" => to_u128_bits(val).map(|b| ExactScalar::I128((b as u32) as i128)),
+        "u64" => to_u128_bits(val).map(|b| ExactScalar::I128((b as u64) as i128)),
+        "u128" => to_u128_bits(val).map(ExactScalar::U128),
+        "usize" => match val {
+            ExactScalar::I128(i) if (0..=(u32::MAX as i128)).contains(&i) => Some(val),
+            ExactScalar::U128(u) if u <= (u32::MAX as u128) => Some(ExactScalar::I128(u as i128)),
+            _ => None,
+        },
+        "i8" => to_u128_bits(val).map(|b| ExactScalar::I128((b as i8) as i128)),
+        "i16" => to_u128_bits(val).map(|b| ExactScalar::I128((b as i16) as i128)),
+        "i32" => to_u128_bits(val).map(|b| ExactScalar::I128((b as i32) as i128)),
+        "i64" => to_u128_bits(val).map(|b| ExactScalar::I128((b as i64) as i128)),
+        "i128" => to_u128_bits(val).map(|b| ExactScalar::I128(b as i128)),
+        "isize" => match val {
+            ExactScalar::I128(i) if ((i32::MIN as i128)..=(i32::MAX as i128)).contains(&i) => {
+                Some(val)
+            }
+            ExactScalar::U128(u) if u <= (i32::MAX as u128) => Some(ExactScalar::I128(u as i128)),
+            _ => None,
+        },
+        "f64" => Some(ExactScalar::F64(val.to_f64_lossy())),
+        "f32" => Some(ExactScalar::F64((val.to_f64_lossy() as f32) as f64)),
+        _ => None,
+    }
+}
+
+fn strip_outer_balanced_delims(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        let bytes = t.as_bytes();
+        if bytes.len() < 2 {
+            return t;
+        }
+        let (open_b, close_b) = match (bytes[0], bytes[bytes.len() - 1]) {
+            (b'(', b')') => (b'(', b')'),
+            (b'{', b'}') => (b'{', b'}'),
+            _ => return t,
+        };
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth -= 1;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = &t[1..t.len() - 1];
+        } else {
+            return t;
         }
     }
-    if let Ok(v64) = signed_clean.parse::<f64>() {
-        if !v64.is_nan() {
-            return Some(PreScannedConstValue::ExactF64(v64));
+}
+
+fn is_binary_op_boundary(before: &str) -> bool {
+    let b = before.trim_end();
+    if b.is_empty() {
+        return false;
+    }
+    let last = b.as_bytes()[b.len() - 1];
+    if matches!(
+        last,
+        b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>' | b'(' | b'{'
+    ) {
+        return false;
+    }
+    // Scientific notation `1e+10` / `1e-5` / `1E-5` (when NOT a hex literal `0x...e-1`)
+    if matches!(last, b'e' | b'E') {
+        let tok_start = b
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let tok = &b[tok_start..];
+        let is_hex_tok = tok.starts_with("0x") || tok.starts_with("0X");
+        let first_b = tok.as_bytes().first().copied().unwrap_or(b' ');
+        if !is_hex_tok && (first_b.is_ascii_digit() || first_b == b'.') {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_last_top_level_binop(s: &str, ops: &[&'static str]) -> Option<(usize, &'static str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut found: Option<(usize, &'static str)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'(' | b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            for &op in ops {
+                let ob = op.as_bytes();
+                if i + ob.len() <= bytes.len() && &bytes[i..i + ob.len()] == ob {
+                    // Guard single `|`, `&`, `<`, `>` from matching inside `||`, `&&`, `<<`, `>>`
+                    if ob.len() == 1 {
+                        let c = ob[0];
+                        if matches!(c, b'|' | b'&' | b'<' | b'>') {
+                            let prev_same = i > 0 && bytes[i - 1] == c;
+                            let next_same = i + 1 < bytes.len() && bytes[i + 1] == c;
+                            if prev_same || next_same {
+                                continue;
+                            }
+                        }
+                    }
+                    if op == " as " || is_binary_op_boundary(&s[..i]) {
+                        found = Some((i, op));
+                        i += ob.len();
+                        break;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    found
+}
+
+fn eval_const_numeric_expr(raw: &str, depth: usize) -> Option<ExactScalar> {
+    if depth > 48 {
+        return None;
+    }
+    let s = strip_outer_balanced_delims(raw);
+    if s.is_empty() || s.contains(';') {
+        return None;
+    }
+    if let Some(lit) = parse_atomic_numeric_literal(s) {
+        return Some(lit);
+    }
+
+    // Precedence from lowest to highest:
+    // 1. Bitwise OR `|`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &["|"]) {
+        let l = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        let r = eval_const_numeric_expr(&s[pos + op.len()..], depth + 1)?;
+        return eval_int_binop(l, r, "|");
+    }
+    // 2. Bitwise XOR `^`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &["^"]) {
+        let l = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        let r = eval_const_numeric_expr(&s[pos + op.len()..], depth + 1)?;
+        return eval_int_binop(l, r, "^");
+    }
+    // 3. Bitwise AND `&`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &["&"]) {
+        let l = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        let r = eval_const_numeric_expr(&s[pos + op.len()..], depth + 1)?;
+        return eval_int_binop(l, r, "&");
+    }
+    // 4. Bit shifts `<<`, `>>`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &["<<", ">>"]) {
+        let l = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        let r = eval_const_numeric_expr(&s[pos + op.len()..], depth + 1)?;
+        return eval_int_binop(l, r, op);
+    }
+    // 5. Additive `+`, `-`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &["+", "-"]) {
+        let l = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        let r = eval_const_numeric_expr(&s[pos + op.len()..], depth + 1)?;
+        return eval_arith_binop(l, r, op);
+    }
+    // 6. Multiplicative `*`, `/`, `%`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &["*", "/", "%"]) {
+        let l = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        let r = eval_const_numeric_expr(&s[pos + op.len()..], depth + 1)?;
+        return eval_arith_binop(l, r, op);
+    }
+    // 7. Cast `as <ty>`
+    if let Some((pos, op)) = find_last_top_level_binop(s, &[" as "]) {
+        let inner = eval_const_numeric_expr(&s[..pos], depth + 1)?;
+        return eval_const_cast(inner, &s[pos + op.len()..]);
+    }
+    // 8. Unary `-` / `+`
+    if let Some(rest) = s.strip_prefix('-') {
+        let v = eval_const_numeric_expr(rest, depth + 1)?;
+        return v.negated();
+    }
+    if let Some(rest) = s.strip_prefix('+') {
+        return eval_const_numeric_expr(rest, depth + 1);
+    }
+    None
+}
+
+fn eval_int_binop(lhs: ExactScalar, rhs: ExactScalar, op: &str) -> Option<ExactScalar> {
+    match (lhs, rhs) {
+        (ExactScalar::I128(a), ExactScalar::I128(b)) => match op {
+            "|" => Some(ExactScalar::I128(a | b)),
+            "^" => Some(ExactScalar::I128(a ^ b)),
+            "&" => Some(ExactScalar::I128(a & b)),
+            "<<" => u32::try_from(b)
+                .ok()
+                .and_then(|sh| a.checked_shl(sh))
+                .map(ExactScalar::I128),
+            ">>" => u32::try_from(b)
+                .ok()
+                .and_then(|sh| a.checked_shr(sh))
+                .map(ExactScalar::I128),
+            _ => None,
+        },
+        (ExactScalar::U128(a), ExactScalar::U128(b)) => match op {
+            "|" => Some(ExactScalar::U128(a | b)),
+            "^" => Some(ExactScalar::U128(a ^ b)),
+            "&" => Some(ExactScalar::U128(a & b)),
+            _ => None,
+        },
+        (ExactScalar::U128(a), ExactScalar::I128(b)) if b >= 0 => match op {
+            "|" => Some(ExactScalar::U128(a | (b as u128))),
+            "^" => Some(ExactScalar::U128(a ^ (b as u128))),
+            "&" => Some(ExactScalar::U128(a & (b as u128))),
+            "<<" => u32::try_from(b)
+                .ok()
+                .and_then(|sh| a.checked_shl(sh))
+                .map(ExactScalar::U128),
+            ">>" => u32::try_from(b)
+                .ok()
+                .and_then(|sh| a.checked_shr(sh))
+                .map(ExactScalar::U128),
+            _ => None,
+        },
+        (ExactScalar::I128(a), ExactScalar::U128(b)) if a >= 0 => {
+            eval_int_binop(ExactScalar::U128(a as u128), ExactScalar::U128(b), op)
+        }
+        _ => None,
+    }
+}
+
+fn eval_arith_binop(lhs: ExactScalar, rhs: ExactScalar, op: &str) -> Option<ExactScalar> {
+    let i128_or_u128_from_u = |u: u128| -> ExactScalar {
+        if u <= (i128::MAX as u128) {
+            ExactScalar::I128(u as i128)
+        } else {
+            ExactScalar::U128(u)
+        }
+    };
+    match (lhs, rhs) {
+        (ExactScalar::F64(a), ExactScalar::F64(b)) => {
+            let res = match op {
+                "+" => a + b,
+                "-" => a - b,
+                "*" => a * b,
+                "/" => a / b,
+                "%" => a % b,
+                _ => return None,
+            };
+            Some(ExactScalar::F64(res))
+        }
+        (ExactScalar::I128(a), ExactScalar::I128(b)) => match op {
+            "+" => {
+                if let Some(s) = a.checked_add(b) {
+                    Some(ExactScalar::I128(s))
+                } else if a >= 0 && b >= 0 {
+                    (a as u128).checked_add(b as u128).map(i128_or_u128_from_u)
+                } else {
+                    None
+                }
+            }
+            "-" => a.checked_sub(b).map(ExactScalar::I128),
+            "*" => {
+                if let Some(p) = a.checked_mul(b) {
+                    Some(ExactScalar::I128(p))
+                } else if a >= 0 && b >= 0 {
+                    (a as u128).checked_mul(b as u128).map(i128_or_u128_from_u)
+                } else {
+                    None
+                }
+            }
+            "/" => {
+                if b == 0 {
+                    None
+                } else {
+                    a.checked_div(b).map(ExactScalar::I128)
+                }
+            }
+            "%" => {
+                if b == 0 {
+                    None
+                } else {
+                    a.checked_rem(b).map(ExactScalar::I128)
+                }
+            }
+            _ => None,
+        },
+        (ExactScalar::U128(a), ExactScalar::U128(b)) => match op {
+            "+" => a.checked_add(b).map(i128_or_u128_from_u),
+            "-" => {
+                if a >= b {
+                    Some(i128_or_u128_from_u(a - b))
+                } else {
+                    let diff = b - a;
+                    if diff <= (i128::MAX as u128) {
+                        Some(ExactScalar::I128(-(diff as i128)))
+                    } else if diff == (i128::MAX as u128) + 1 {
+                        Some(ExactScalar::I128(i128::MIN))
+                    } else {
+                        None
+                    }
+                }
+            }
+            "*" => a.checked_mul(b).map(i128_or_u128_from_u),
+            "/" => a.checked_div(b).map(i128_or_u128_from_u),
+            "%" => a.checked_rem(b).map(i128_or_u128_from_u),
+            _ => None,
+        },
+        (ExactScalar::U128(a), ExactScalar::I128(b)) if b >= 0 => {
+            eval_arith_binop(ExactScalar::U128(a), ExactScalar::U128(b as u128), op)
+        }
+        (ExactScalar::I128(a), ExactScalar::U128(b)) if a >= 0 => {
+            eval_arith_binop(ExactScalar::U128(a as u128), ExactScalar::U128(b), op)
+        }
+        _ => None,
+    }
+}
+
+fn is_obviously_non_numeric_rust_type(raw_ty: &str) -> bool {
+    let t = raw_ty.trim();
+    t.starts_with('&')
+        || t.starts_with('[')
+        || t.starts_with('(')
+        || t.starts_with('*')
+        || matches!(t, "bool" | "char" | "str" | "String")
+}
+
+fn classify_rust_const_rhs_with_type(
+    raw_rhs: &str,
+    ty_opt: Option<&str>,
+) -> Option<PreScannedConstValue> {
+    let trimmed = raw_rhs.trim();
+    if trimmed.is_empty() {
+        return Some(PreScannedConstValue::InvalidConstLiteral(String::new()));
+    }
+    if let Some(ty) = ty_opt {
+        if is_obviously_non_numeric_rust_type(ty) {
+            return None;
+        }
+    }
+    if let Some(sc) = eval_const_numeric_expr(trimmed, 0) {
+        if sc.is_nan() {
+            return Some(PreScannedConstValue::InvalidConstLiteral(
+                trimmed.to_string(),
+            ));
+        }
+        if let Some(checked) = apply_numeric_type_check(sc, ty_opt) {
+            return Some(PreScannedConstValue::Exact(checked));
         }
         return Some(PreScannedConstValue::InvalidConstLiteral(
             trimmed.to_string(),
         ));
     }
-    None
+    Some(PreScannedConstValue::InvalidConstLiteral(
+        trimmed.to_string(),
+    ))
+}
+
+#[inline]
+fn parse_finite_spec_scalar(raw: &str) -> Option<ExactScalar> {
+    let sc = parse_atomic_numeric_literal(raw)?;
+    let vf64 = sc.to_f64_lossy();
+    // Specs require finite thresholds within finite `f32` range (`[-f32::MAX, +f32::MAX]`) while
+    // retaining full `i64`/`u64`/`i128`/`u128`/`f64` mantissa precision (e.g. `16_777_217`).
+    let vf32 = vf64 as f32;
+    if vf64.is_finite() && vf32.is_finite() && (-vf32).is_finite() {
+        Some(sc)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn validate_diff_scalar(sc: ExactScalar) -> Option<(f32, ExactScalar)> {
+    let vf64 = sc.to_f64_lossy();
+    let vf32 = vf64 as f32;
+    if vf64.is_finite() && vf32.is_finite() && (-vf32).is_finite() {
+        let neg = sc.negated()?;
+        Some((vf32, neg))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1119,8 +2120,7 @@ struct PendingSpecExpr {
 
 #[derive(Clone, Debug)]
 enum PreScannedConstValue {
-    FiniteF32(f32),
-    ExactF64(f64),
+    Exact(ExactScalar),
     InvalidConstLiteral(String),
 }
 
@@ -1146,13 +2146,14 @@ enum ParsedSpecExpr {
     Unary {
         var_name: String,
         op: ConstraintOp,
-        lo: f32,
-        hi: f32,
+        lo: ExactScalar,
+        hi: ExactScalar,
     },
     Diff {
         u_name: String,
         v_name: String,
         max_diff: f32,
+        exact_max_diff: ExactScalar,
     },
 }
 
@@ -1191,30 +2192,34 @@ fn canonical_module_key(raw: &str) -> String {
     format!("mod:{}", s.replace('/', "::"))
 }
 
-fn path_matches_spec_prefix(def_path: &str, raw_prefix: &str) -> bool {
-    let raw_p = normalize_rel_spec_str(raw_prefix);
-    if raw_p.is_empty() || raw_p == "global" {
-        return true;
-    }
-    let d = normalize_rel_spec_str(def_path);
+fn inline_mod_logical_virtual_path(def_path: &str) -> Option<(&str, String)> {
+    let (host_file, inline_rel) = def_path.split_once("#mod/")?;
+    // Compute the crate-relative virtual `.rs` path of an inline module inside `host_file`:
+    // - `src/lib.rs#mod/limits.rs` or `src/main.rs#mod/limits.rs` -> `src/limits.rs`
+    // - `src/foo/mod.rs#mod/limits.rs` -> `src/foo/limits.rs`
+    // - `src/foo.rs#mod/limits.rs` -> `src/foo/limits.rs`
+    let virt = if matches!(host_file, "src/lib.rs" | "src/main.rs") {
+        format!("src/{inline_rel}")
+    } else if matches!(host_file, "lib.rs" | "main.rs" | "mod.rs") {
+        inline_rel.to_string()
+    } else if let Some(dir_prefix) = host_file.strip_suffix("/mod.rs") {
+        format!("{dir_prefix}/{inline_rel}")
+    } else if let Some(stem_prefix) = host_file.strip_suffix(".rs") {
+        format!("{stem_prefix}/{inline_rel}")
+    } else {
+        format!("{host_file}/{inline_rel}")
+    };
+    Some((host_file, virt))
+}
 
-    // 1. Explicit `.rs` file path (or `file:...` key): exact file match ONLY (never expand `foo.rs` to `foo/mod.rs`
-    //    and never conflate `tests/codec.rs` with `src/tests/codec.rs`).
-    if let Some(explicit_file) = raw_p.strip_prefix("file:") {
-        return d == normalize_rel_spec_str(explicit_file);
-    }
-    if raw_p.ends_with(".rs") {
-        return d == raw_p;
-    }
-
-    // 2. Explicit rooted path without `.rs` (`src/foo`, `tests/foo`, or `root:...`): keep exact root directory.
+fn plain_rs_path_matches_non_file_prefix(d: &str, raw_p: &str) -> bool {
     let rooted_opt = raw_p.strip_prefix("root:").or_else(|| {
         if raw_p.starts_with("src/")
             || raw_p.starts_with("tests/")
             || raw_p.starts_with("examples/")
             || raw_p.starts_with("benches/")
         {
-            Some(raw_p.as_str())
+            Some(raw_p)
         } else {
             None
         }
@@ -1224,10 +2229,7 @@ fn path_matches_spec_prefix(def_path: &str, raw_prefix: &str) -> bool {
         return d == format!("{base}.rs") || d == format!("{base}/mod.rs");
     }
 
-    // 3. Logical module identifier (`codec`, `net::codec`, `mod:codec`): match any crate/binary/target
-    //    submodule `<root>/<m>.rs` or `<root>/<m>/mod.rs` (including `src/bin/<bin>/<m>.rs` and
-    //    `src/bin/<bin>/<m>/mod.rs`), while never matching unrelated `<other>/mod.rs`.
-    let logical = raw_p.strip_prefix("mod:").unwrap_or(&raw_p);
+    let logical = raw_p.strip_prefix("mod:").unwrap_or(raw_p);
     let p_slash = logical.replace("::", "/");
     let is_mod_rs = d == "mod.rs" || d.ends_with("/mod.rs");
     if is_mod_rs {
@@ -1237,12 +2239,39 @@ fn path_matches_spec_prefix(def_path: &str, raw_prefix: &str) -> bool {
     }
 }
 
+fn path_matches_spec_prefix(def_path: &str, raw_prefix: &str) -> bool {
+    let raw_p = normalize_rel_spec_str(raw_prefix);
+    if raw_p.is_empty() || raw_p == "global" {
+        return true;
+    }
+    let d = normalize_rel_spec_str(def_path);
+
+    if let Some((_host_file, virt_rs)) = inline_mod_logical_virtual_path(&d) {
+        if let Some(explicit_file) = raw_p.strip_prefix("file:") {
+            return d == normalize_rel_spec_str(explicit_file);
+        }
+        if raw_p.ends_with(".rs") {
+            return d == raw_p;
+        }
+        return plain_rs_path_matches_non_file_prefix(&virt_rs, &raw_p);
+    }
+
+    if let Some(explicit_file) = raw_p.strip_prefix("file:") {
+        return d == normalize_rel_spec_str(explicit_file);
+    }
+    if raw_p.ends_with(".rs") {
+        return d == raw_p;
+    }
+
+    plain_rs_path_matches_non_file_prefix(&d, &raw_p)
+}
+
 fn is_qualified_ident_like(s: &str) -> bool {
     if let Some((prefix, ident)) = s.rsplit_once("::") {
         !prefix.trim().is_empty()
-            && prefix
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | ':'))
+            && prefix.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | ':' | '#')
+            })
             && is_ident_like(ident.trim())
     } else {
         is_ident_like(s.trim())
@@ -1254,7 +2283,7 @@ fn is_qualified_ident_or_prop(s: &str) -> bool {
         if let Some((prefix, ident)) = s.rsplit_once("::") {
             return !prefix.trim().is_empty()
                 && prefix.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | ':')
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | ':' | '#')
                 })
                 && is_ident_or_prop(ident.trim());
         }
@@ -1316,22 +2345,28 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
         return Vec::new();
     }
 
-    // Support `const IDENT: <ty> = <num>` and `pub const IDENT: <ty> = <num>` identically across
-    // `register_spec_constraint`, `integrate`, and `what-if`.
     if let Some(rest) = clean
         .strip_prefix("pub const ")
         .or_else(|| clean.strip_prefix("const "))
     {
         if let Some((lhs, rhs)) = rest.split_once('=') {
-            let ident = lhs.split(':').next().unwrap_or("").trim();
+            let mut lhs_parts = lhs.splitn(2, ':');
+            let ident = lhs_parts.next().unwrap_or("").trim();
+            let ty_opt = lhs_parts.next().map(str::trim);
             if is_qualified_ident_like(ident) {
-                if let Some(v) = parse_finite_f32(rhs) {
-                    return vec![ParsedSpecExpr::Unary {
-                        var_name: ident.to_string(),
-                        op: ConstraintOp::Eq,
-                        lo: v,
-                        hi: v,
-                    }];
+                if let Some(PreScannedConstValue::Exact(sc)) =
+                    classify_rust_const_rhs_with_type(rhs, ty_opt)
+                {
+                    let vf64 = sc.to_f64_lossy();
+                    let vf32 = vf64 as f32;
+                    if vf64.is_finite() && vf32.is_finite() && (-vf32).is_finite() {
+                        return vec![ParsedSpecExpr::Unary {
+                            var_name: ident.to_string(),
+                            op: ConstraintOp::Eq,
+                            lo: sc,
+                            hi: sc,
+                        }];
+                    }
                 }
             }
         }
@@ -1340,7 +2375,10 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
 
     if let Some((lhs, rhs)) = clean.split_once(" in ") {
         if let Some((lo_s, hi_s)) = rhs.split_once("..=") {
-            if let (Some(lo), Some(hi)) = (parse_finite_f32(lo_s), parse_finite_f32(hi_s)) {
+            if let (Some(lo), Some(hi)) = (
+                parse_finite_spec_scalar(lo_s),
+                parse_finite_spec_scalar(hi_s),
+            ) {
                 let lhs_trim = lhs.trim();
                 if is_qualified_ident_or_prop(lhs_trim) {
                     return vec![ParsedSpecExpr::Unary {
@@ -1367,7 +2405,7 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
     for &(sym, op) in ops {
         if let Some((lhs_raw, rhs_raw)) = clean.split_once(sym) {
             let lhs = lhs_raw.trim();
-            let Some(val) = parse_finite_f32(rhs_raw) else {
+            let Some(val_sc) = parse_finite_spec_scalar(rhs_raw) else {
                 continue;
             };
 
@@ -1375,27 +2413,34 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
                 let u = u_raw.trim();
                 let v = v_raw.trim();
                 if is_qualified_ident_like(u) && is_qualified_ident_like(v) {
+                    let Some((vf32, neg_sc)) = validate_diff_scalar(val_sc) else {
+                        return Vec::new();
+                    };
                     return match op {
                         ConstraintOp::Le => vec![ParsedSpecExpr::Diff {
                             u_name: u.to_string(),
                             v_name: v.to_string(),
-                            max_diff: val,
+                            max_diff: vf32,
+                            exact_max_diff: val_sc,
                         }],
                         ConstraintOp::Ge => vec![ParsedSpecExpr::Diff {
                             u_name: v.to_string(),
                             v_name: u.to_string(),
-                            max_diff: -val,
+                            max_diff: -vf32,
+                            exact_max_diff: neg_sc,
                         }],
                         ConstraintOp::Eq => vec![
                             ParsedSpecExpr::Diff {
                                 u_name: u.to_string(),
                                 v_name: v.to_string(),
-                                max_diff: val,
+                                max_diff: vf32,
+                                exact_max_diff: val_sc,
                             },
                             ParsedSpecExpr::Diff {
                                 u_name: v.to_string(),
                                 v_name: u.to_string(),
-                                max_diff: -val,
+                                max_diff: -vf32,
+                                exact_max_diff: neg_sc,
                             },
                         ],
                         _ => Vec::new(),
@@ -1407,8 +2452,8 @@ fn parse_single_spec_expr(expr: &str) -> Vec<ParsedSpecExpr> {
                 return vec![ParsedSpecExpr::Unary {
                     var_name: lhs.to_string(),
                     op,
-                    lo: val,
-                    hi: val,
+                    lo: val_sc,
+                    hi: val_sc,
                 }];
             }
         }
@@ -1592,10 +2637,7 @@ fn emit_parsed_spec_expr(
 
             let qvar = qualify_spec_var_name(&var_name, spec_module_id);
             let (subj, prop) = spec_subj_prop(&qvar);
-            let g_aid = *next_atom_id;
-            *next_atom_id += 1;
-            atoms_out.push(TypedConstraintAtom::with_epochs(
-                g_aid,
+            push_unary_spec_atoms(
                 subj,
                 prop,
                 op,
@@ -1603,17 +2645,16 @@ fn emit_parsed_spec_expr(
                 hi,
                 valid_from_epoch,
                 valid_to_epoch,
-            ));
-            on_atom(g_aid);
+                next_atom_id,
+                atoms_out,
+                &mut on_atom,
+            );
 
             if is_var_global {
                 for m in explicit_modules {
                     let mq = qualify_spec_var_name(leaf, m);
                     let (m_subj, m_prop) = spec_subj_prop(&mq);
-                    let m_aid = *next_atom_id;
-                    *next_atom_id += 1;
-                    atoms_out.push(TypedConstraintAtom::with_epochs(
-                        m_aid,
+                    push_unary_spec_atoms(
                         m_subj,
                         m_prop,
                         op,
@@ -1621,13 +2662,13 @@ fn emit_parsed_spec_expr(
                         hi,
                         valid_from_epoch,
                         valid_to_epoch,
-                    ));
-                    on_atom(m_aid);
+                        next_atom_id,
+                        atoms_out,
+                        &mut on_atom,
+                    );
                 }
             }
 
-            // Project onto active target `.rs` files (only files that actually declare or reference
-            // this variable for global specs, avoiding quadratic explosion on 1,000+ unreferenced files).
             let mut emitted_paths: HashSet<String> = HashSet::new();
             for tp in resolve_active_target_files_for_var(
                 sel,
@@ -1638,10 +2679,7 @@ fn emit_parsed_spec_expr(
             ) {
                 if emitted_paths.insert(tp.clone()) {
                     let (f_subj, f_prop) = file_scoped_subj_prop(&tp, leaf);
-                    let p_aid = *next_atom_id;
-                    *next_atom_id += 1;
-                    atoms_out.push(TypedConstraintAtom::with_epochs(
-                        p_aid,
+                    push_unary_spec_atoms(
                         f_subj,
                         f_prop,
                         op,
@@ -1649,8 +2687,10 @@ fn emit_parsed_spec_expr(
                         hi,
                         valid_from_epoch,
                         valid_to_epoch,
-                    ));
-                    on_atom(p_aid);
+                        next_atom_id,
+                        atoms_out,
+                        &mut on_atom,
+                    );
                 }
             }
 
@@ -1661,10 +2701,7 @@ fn emit_parsed_spec_expr(
                         && (!is_synth || is_var_global)
                         && spec_var_matches_const(&var_name, spec_module_id, def_path, def_ident)
                     {
-                        let p_aid = *next_atom_id;
-                        *next_atom_id += 1;
-                        atoms_out.push(TypedConstraintAtom::with_epochs(
-                            p_aid,
+                        push_unary_spec_atoms(
                             *scoped_var_id,
                             0,
                             op,
@@ -1672,8 +2709,10 @@ fn emit_parsed_spec_expr(
                             hi,
                             valid_from_epoch,
                             valid_to_epoch,
-                        ));
-                        on_atom(p_aid);
+                            next_atom_id,
+                            atoms_out,
+                            &mut on_atom,
+                        );
                     }
                 }
             }
@@ -1682,6 +2721,7 @@ fn emit_parsed_spec_expr(
             u_name,
             v_name,
             max_diff,
+            exact_max_diff,
         } => {
             let (u_sel, u_leaf) = split_var_selector_and_leaf(&u_name, spec_module_id);
             let (v_sel, v_leaf) = split_var_selector_and_leaf(&v_name, spec_module_id);
@@ -1698,6 +2738,7 @@ fn emit_parsed_spec_expr(
                     var_u: fnv1a_32(&qu),
                     var_v: fnv1a_32(&qv),
                     max_diff,
+                    exact_max_diff: Some(exact_max_diff),
                     valid_from_epoch,
                     valid_to_epoch,
                 });
@@ -1715,6 +2756,7 @@ fn emit_parsed_spec_expr(
                         var_u: fnv1a_32(&mu),
                         var_v: fnv1a_32(&mv),
                         max_diff,
+                        exact_max_diff: Some(exact_max_diff),
                         valid_from_epoch,
                         valid_to_epoch,
                     });
@@ -1730,6 +2772,7 @@ fn emit_parsed_spec_expr(
                     var_u: fnv1a_32(&mu),
                     var_v: fnv1a_32(&mv),
                     max_diff,
+                    exact_max_diff: Some(exact_max_diff),
                     valid_from_epoch,
                     valid_to_epoch,
                 });
@@ -1744,6 +2787,7 @@ fn emit_parsed_spec_expr(
                     var_u: fnv1a_32(&mu),
                     var_v: fnv1a_32(&mv),
                     max_diff,
+                    exact_max_diff: Some(exact_max_diff),
                     valid_from_epoch,
                     valid_to_epoch,
                 });
@@ -1780,6 +2824,7 @@ fn emit_parsed_spec_expr(
                                 var_u: fnv1a_32(&format!("{uf}::{u_leaf}")),
                                 var_v: fnv1a_32(&format!("{vf}::{v_leaf}")),
                                 max_diff,
+                                exact_max_diff: Some(exact_max_diff),
                                 valid_from_epoch,
                                 valid_to_epoch,
                             });
@@ -1799,6 +2844,7 @@ fn emit_parsed_spec_expr(
                             var_u: fnv1a_32(&format!("{uf}::{u_leaf}")),
                             var_v: fnv1a_32(&format!("{uf}::{v_leaf}")),
                             max_diff,
+                            exact_max_diff: Some(exact_max_diff),
                             valid_from_epoch,
                             valid_to_epoch,
                         });
@@ -1817,6 +2863,7 @@ fn emit_parsed_spec_expr(
                             var_u: fnv1a_32(&format!("{vf}::{u_leaf}")),
                             var_v: fnv1a_32(&format!("{vf}::{v_leaf}")),
                             max_diff,
+                            exact_max_diff: Some(exact_max_diff),
                             valid_from_epoch,
                             valid_to_epoch,
                         });
@@ -1839,6 +2886,7 @@ fn emit_parsed_spec_expr(
                                 var_u: fnv1a_32(&format!("{uf}::{u_leaf}")),
                                 var_v: fnv1a_32(&format!("{uf}::{v_leaf}")),
                                 max_diff,
+                                exact_max_diff: Some(exact_max_diff),
                                 valid_from_epoch,
                                 valid_to_epoch,
                             });
@@ -1858,6 +2906,7 @@ fn emit_parsed_spec_expr(
                         var_u: fnv1a_32(&format!("{}::{u_leaf}", u_files[0])),
                         var_v: fnv1a_32(&format!("{}::{v_leaf}", v_files[0])),
                         max_diff,
+                        exact_max_diff: Some(exact_max_diff),
                         valid_from_epoch,
                         valid_to_epoch,
                     });
@@ -1933,6 +2982,7 @@ fn emit_parsed_spec_expr(
                                 var_u: uvid,
                                 var_v: vvid,
                                 max_diff,
+                                exact_max_diff: Some(exact_max_diff),
                                 valid_from_epoch,
                                 valid_to_epoch,
                             });
@@ -1993,9 +3043,35 @@ fn count_commonmark_indent(line: &str) -> (usize, &str) {
     (col, &line[idx..])
 }
 
+fn advance_html_comment_state(line: &str, in_html_comment: &mut bool) {
+    let scan_line = if *in_html_comment {
+        std::borrow::Cow::Borrowed(line)
+    } else {
+        std::borrow::Cow::Owned(strip_matched_backtick_spans(line))
+    };
+    let s = scan_line.as_ref();
+    let mut pos = 0usize;
+    while pos < s.len() {
+        if *in_html_comment {
+            if let Some(rel) = s[pos..].find("-->") {
+                *in_html_comment = false;
+                pos += rel + 3;
+            } else {
+                break;
+            }
+        } else if let Some(rel) = s[pos..].find("<!--") {
+            *in_html_comment = true;
+            pos += rel + 4;
+        } else {
+            break;
+        }
+    }
+}
+
 fn filter_out_markdown_fenced_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     let mut out = Vec::with_capacity(lines.len());
     let mut active_fence: Option<(u8, usize)> = None;
+    let mut in_html_comment = false;
     let mut prev_blank = true;
     let mut in_indented_code = false;
 
@@ -2013,6 +3089,18 @@ fn filter_out_markdown_fenced_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
                     active_fence = None;
                     prev_blank = false;
                 }
+            }
+            continue;
+        }
+
+        // CommonMark §4.6 (HTML block type 2 `<!-- ... -->`): while an HTML comment is open,
+        // neither indented code blocks nor fenced code blocks can start inside it.
+        if in_html_comment {
+            out.push(line);
+            advance_html_comment_state(line, &mut in_html_comment);
+            if !in_html_comment {
+                prev_blank = false;
+                in_indented_code = false;
             }
             continue;
         }
@@ -2050,6 +3138,7 @@ fn filter_out_markdown_fenced_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
                 }
             }
         }
+        advance_html_comment_state(line, &mut in_html_comment);
         out.push(line);
     }
     out
@@ -2205,7 +3294,11 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
     let mut i = 0usize;
     let mut at_line_start = true;
     let mut at_scalar_start = true;
+    let mut just_closed_json_key = false;
     let mut cur_line_indent = 0usize;
+    let mut line_col = 0usize;
+    let mut node_key_indent = 0usize;
+    let mut has_node_key_indent = false;
     let mut counting_indent = true;
     let mut flow_depth = 0usize;
 
@@ -2216,17 +3309,27 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
             if counting_indent {
                 cur_line_indent += 1;
             }
+            line_col += 1;
             i += 1;
             continue;
         }
-        if matches!(b, b'\t' | b'\r') {
+        if b == b'\t' {
+            line_col += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'\r' {
             i += 1;
             continue;
         }
         if b == b'\n' {
             at_line_start = true;
             at_scalar_start = true;
+            just_closed_json_key = false;
             cur_line_indent = 0;
+            line_col = 0;
+            node_key_indent = 0;
+            has_node_key_indent = false;
             counting_indent = true;
             i += 1;
             continue;
@@ -2239,18 +3342,87 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
             while i < n && bytes[i] != b'\n' {
                 i += 1;
             }
-            comments.push(source[start..i].to_string());
+            comments.push(source[start..i].trim_end_matches('\r').to_string());
             continue;
         }
 
+        // YAML document start/end markers (`---` / `...`) at column 0
+        if at_line_start
+            && cur_line_indent == 0
+            && flow_depth == 0
+            && i + 3 <= n
+            && (&bytes[i..i + 3] == b"---" || &bytes[i..i + 3] == b"...")
+            && (i + 3 == n || matches!(bytes[i + 3], b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            at_line_start = false;
+            at_scalar_start = true;
+            just_closed_json_key = false;
+            line_col += 3;
+            i += 3;
+            continue;
+        }
+
+        // YAML node properties (`&anchor`, `!tag`, `!!str`, `!<verbatim>`) preserve `at_scalar_start`!
+        if at_scalar_start && matches!(b, b'&' | b'!') {
+            if !has_node_key_indent {
+                node_key_indent = line_col;
+                has_node_key_indent = true;
+            }
+            if b == b'!' && i + 1 < n && bytes[i + 1] == b'<' {
+                i += 2;
+                line_col += 2;
+                while i < n && !matches!(bytes[i], b'>' | b'\n') {
+                    let ch = source[i..].chars().next().unwrap_or(' ');
+                    i += ch.len_utf8();
+                    line_col += 1;
+                }
+                if i < n && bytes[i] == b'>' {
+                    i += 1;
+                    line_col += 1;
+                }
+            } else {
+                i += 1;
+                line_col += 1;
+                while i < n
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                    )
+                {
+                    let ch = source[i..].chars().next().unwrap_or(' ');
+                    i += ch.len_utf8();
+                    line_col += 1;
+                }
+            }
+            at_line_start = false;
+            just_closed_json_key = false;
+            continue;
+        }
+
+        // YAML block scalar (`|` or `>` with optional chomping `[+-]` and explicit indentation `1..=9`)
         if at_scalar_start && flow_depth == 0 && matches!(b, b'|' | b'>') {
             let mut k = i + 1;
+            let mut explicit_indent: Option<usize> = None;
+            let mut seen_chomp = false;
+            let mut valid_header = true;
             while k < n && matches!(bytes[k], b'+' | b'-' | b'1'..=b'9') {
+                if matches!(bytes[k], b'+' | b'-') {
+                    if seen_chomp {
+                        valid_header = false;
+                        break;
+                    }
+                    seen_chomp = true;
+                } else {
+                    if explicit_indent.is_some() {
+                        valid_header = false;
+                        break;
+                    }
+                    explicit_indent = Some((bytes[k] - b'0') as usize);
+                }
                 k += 1;
             }
-            let mut valid_header = true;
             let mut header_comment_start = None;
-            while k < n && bytes[k] != b'\n' {
+            while valid_header && k < n && bytes[k] != b'\n' {
                 if matches!(bytes[k], b' ' | b'\t' | b'\r') {
                     k += 1;
                 } else if bytes[k] == b'#' && matches!(bytes[k - 1], b' ' | b'\t') {
@@ -2269,8 +3441,13 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
                     comments.push(source[cstart..k].trim_end_matches('\r').to_string());
                 }
                 i = if k < n && bytes[k] == b'\n' { k + 1 } else { k };
-                let parent_indent = cur_line_indent;
-                let mut content_min_indent: Option<usize> = None;
+                let parent_indent = if has_node_key_indent {
+                    node_key_indent
+                } else {
+                    cur_line_indent
+                };
+                let mut content_min_indent: Option<usize> =
+                    explicit_indent.map(|d| parent_indent + d);
                 while i < n {
                     let line_start = i;
                     let mut sp = 0usize;
@@ -2287,7 +3464,7 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
                         continue;
                     }
                     let min_req = content_min_indent.unwrap_or(parent_indent + 1);
-                    if sp >= min_req && sp > parent_indent {
+                    if sp >= min_req {
                         if content_min_indent.is_none() {
                             content_min_indent = Some(sp);
                         }
@@ -2304,58 +3481,100 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
                 }
                 at_line_start = true;
                 at_scalar_start = true;
+                just_closed_json_key = false;
                 cur_line_indent = 0;
+                line_col = 0;
+                node_key_indent = 0;
+                has_node_key_indent = false;
                 counting_indent = true;
                 continue;
             }
         }
 
         if at_scalar_start && b == b'"' {
+            if !has_node_key_indent {
+                node_key_indent = line_col;
+                has_node_key_indent = true;
+            }
             i += 1;
+            line_col += 1;
             while i < n {
                 if bytes[i] == b'\\' {
                     i += 1;
+                    line_col += 1;
                     if i < n {
+                        if bytes[i] == b'\n' {
+                            line_col = 0;
+                        }
                         let ch = source[i..].chars().next().unwrap_or(' ');
                         i += ch.len_utf8();
+                        line_col += 1;
                     }
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
+                    line_col += 1;
                     break;
+                }
+                if bytes[i] == b'\n' {
+                    line_col = 0;
+                    i += 1;
+                    continue;
                 }
                 let ch = source[i..].chars().next().unwrap_or(' ');
                 i += ch.len_utf8();
+                line_col += 1;
             }
             at_line_start = false;
             at_scalar_start = false;
+            just_closed_json_key = true;
             continue;
         }
 
         if at_scalar_start && b == b'\'' {
+            if !has_node_key_indent {
+                node_key_indent = line_col;
+                has_node_key_indent = true;
+            }
             i += 1;
+            line_col += 1;
             while i < n {
                 if i + 1 < n && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
                     i += 2;
+                    line_col += 2;
                     continue;
                 }
                 if bytes[i] == b'\'' {
                     i += 1;
+                    line_col += 1;
                     break;
+                }
+                if bytes[i] == b'\n' {
+                    line_col = 0;
+                    i += 1;
+                    continue;
                 }
                 let ch = source[i..].chars().next().unwrap_or(' ');
                 i += ch.len_utf8();
+                line_col += 1;
             }
             at_line_start = false;
             at_scalar_start = false;
+            just_closed_json_key = true;
             continue;
         }
 
         if matches!(b, b'[' | b'{') {
+            if !has_node_key_indent {
+                node_key_indent = line_col;
+                has_node_key_indent = true;
+            }
             flow_depth += 1;
             at_line_start = false;
             at_scalar_start = true;
+            just_closed_json_key = false;
+            line_col += 1;
             i += 1;
             continue;
         }
@@ -2363,22 +3582,33 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
             flow_depth = flow_depth.saturating_sub(1);
             at_line_start = false;
             at_scalar_start = false;
+            just_closed_json_key = true;
+            line_col += 1;
             i += 1;
             continue;
         }
         if b == b',' && flow_depth > 0 {
             at_line_start = false;
             at_scalar_start = true;
+            just_closed_json_key = false;
+            line_col += 1;
             i += 1;
             continue;
         }
         if b == b':' {
-            let followed_by_delim = i + 1 >= n
+            let followed_by_delim = just_closed_json_key
+                || i + 1 >= n
                 || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b'\r')
-                || (flow_depth > 0 && matches!(bytes[i + 1], b',' | b']' | b'}'));
+                || (flow_depth > 0
+                    && matches!(
+                        bytes[i + 1],
+                        b',' | b']' | b'}' | b'"' | b'\'' | b'[' | b'{' | b'&' | b'!' | b'*'
+                    ));
             if followed_by_delim {
                 at_line_start = false;
                 at_scalar_start = true;
+                just_closed_json_key = false;
+                line_col += 1;
                 i += 1;
                 continue;
             }
@@ -2386,17 +3616,25 @@ fn extract_yaml_comments(source: &str) -> Vec<String> {
         if at_line_start && flow_depth == 0 && matches!(b, b'-' | b'?') {
             let followed_by_ws = i + 1 >= n || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b'\r');
             if followed_by_ws {
-                // Sequence/key block indicator at start of line: `- - 'val'` remains at_line_start & at_scalar_start
                 at_scalar_start = true;
+                just_closed_json_key = false;
+                has_node_key_indent = false;
+                line_col += 1;
                 i += 1;
                 continue;
             }
         }
 
+        if !has_node_key_indent {
+            node_key_indent = line_col;
+            has_node_key_indent = true;
+        }
         at_line_start = false;
         at_scalar_start = false;
+        just_closed_json_key = false;
         let ch = source[i..].chars().next().unwrap_or(' ');
         i += ch.len_utf8();
+        line_col += 1;
     }
 
     comments
@@ -2789,81 +4027,178 @@ fn strip_leading_rust_attributes(mut item: &str) -> &str {
     }
 }
 
-fn extract_top_level_rust_consts(code_only: &str) -> Vec<(String, PreScannedConstValue)> {
+fn strip_optional_rust_vis(item: &str) -> &str {
+    let t = item.trim_start();
+    if let Some(after_pub) = t.strip_prefix("pub(") {
+        if let Some((_, r)) = after_pub.split_once(')') {
+            return r.trim_start();
+        }
+    }
+    if let Some(r) = t.strip_prefix("pub ") {
+        return r.trim_start();
+    }
+    if let Some(r) = t.strip_prefix("pub\t") {
+        return r.trim_start();
+    }
+    if let Some(r) = t.strip_prefix("pub\n") {
+        return r.trim_start();
+    }
+    t
+}
+
+fn parse_inline_mod_header_ident(raw_header: &str) -> Option<String> {
+    let item = strip_leading_rust_attributes(raw_header);
+    let after_vis = strip_optional_rust_vis(item);
+    let after_unsafe = after_vis
+        .strip_prefix("unsafe ")
+        .map(str::trim_start)
+        .unwrap_or(after_vis);
+    let rest = after_unsafe.strip_prefix("mod ")?.trim();
+    let ident = rest.strip_prefix("r#").unwrap_or(rest);
+    if !ident.is_empty() && is_ident_like(ident) {
+        Some(ident.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_const_decl_item(
+    raw_item: &str,
+    force_report_unparseable: bool,
+) -> Option<(String, PreScannedConstValue)> {
+    let item = strip_leading_rust_attributes(raw_item);
+    let after_vis = strip_optional_rust_vis(item);
+    let rest = after_vis.strip_prefix("const ")?;
+    let (lhs, rhs) = rest.split_once('=')?;
+    let mut lhs_parts = lhs.splitn(2, ':');
+    let raw_ident = lhs_parts.next().unwrap_or("").trim();
+    let ident = raw_ident.strip_prefix("r#").unwrap_or(raw_ident);
+    if ident.is_empty() || !is_ident_like(ident) {
+        return None;
+    }
+    let ty_opt = lhs_parts.next().map(str::trim);
+    match classify_rust_const_rhs_with_type(rhs, ty_opt) {
+        Some(v) => Some((ident.to_string(), v)),
+        None if force_report_unparseable => Some((
+            ident.to_string(),
+            PreScannedConstValue::InvalidConstLiteral(rhs.trim().to_string()),
+        )),
+        None => None,
+    }
+}
+
+fn is_const_header_prefix(raw_item: &str) -> bool {
+    let item = strip_leading_rust_attributes(raw_item);
+    let after_vis = strip_optional_rust_vis(item);
+    after_vis.starts_with("const ") && !after_vis.starts_with("const fn ")
+}
+
+type ScopedRustConstItem = (Vec<String>, String, PreScannedConstValue);
+
+fn extract_module_scoped_rust_consts(
+    code_only: &str,
+    force_report_all_const_decls: bool,
+) -> (Vec<ScopedRustConstItem>, Vec<Vec<String>>) {
     let mut out = Vec::new();
-    let mut brace_depth = 0usize;
+    let mut seen_inline_mods: Vec<Vec<String>> = Vec::new();
+    // `Some(mod_ident)` for inline `mod <ident> { ... }`, `None` for `impl`/`trait`/`fn`/`struct`/etc.
+    let mut scope_stack: Vec<Option<String>> = Vec::new();
+    let mut const_brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut cur_top_item = String::new();
 
     for ch in code_only.chars() {
+        let in_mod_scope = scope_stack.iter().all(|s| s.is_some());
+        if !in_mod_scope {
+            match ch {
+                '{' => scope_stack.push(None),
+                '}' => {
+                    scope_stack.pop();
+                    cur_top_item.clear();
+                    const_brace_depth = 0;
+                    paren_depth = 0;
+                    bracket_depth = 0;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if const_brace_depth > 0 {
+            cur_top_item.push(ch);
+            match ch {
+                '{' => const_brace_depth += 1,
+                '}' => const_brace_depth = const_brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+
         match ch {
             '{' => {
-                brace_depth += 1;
-                cur_top_item.clear();
+                if paren_depth == 0 && bracket_depth == 0 && is_const_header_prefix(&cur_top_item) {
+                    const_brace_depth = 1;
+                    cur_top_item.push(ch);
+                } else {
+                    if paren_depth == 0 && bracket_depth == 0 {
+                        if let Some(mod_ident) = parse_inline_mod_header_ident(&cur_top_item) {
+                            scope_stack.push(Some(mod_ident));
+                            let cur_mod_path: Vec<String> =
+                                scope_stack.iter().filter_map(|s| s.clone()).collect();
+                            if !cur_mod_path.is_empty() && !seen_inline_mods.contains(&cur_mod_path)
+                            {
+                                seen_inline_mods.push(cur_mod_path);
+                            }
+                        } else {
+                            scope_stack.push(None);
+                        }
+                    } else {
+                        scope_stack.push(None);
+                    }
+                    cur_top_item.clear();
+                    paren_depth = 0;
+                    bracket_depth = 0;
+                }
             }
             '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
+                scope_stack.pop();
                 cur_top_item.clear();
+                paren_depth = 0;
+                bracket_depth = 0;
             }
             '(' => {
-                if brace_depth == 0 {
-                    paren_depth += 1;
-                    cur_top_item.push(ch);
-                }
+                paren_depth += 1;
+                cur_top_item.push(ch);
             }
             ')' => {
-                if brace_depth == 0 {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    cur_top_item.push(ch);
-                }
+                paren_depth = paren_depth.saturating_sub(1);
+                cur_top_item.push(ch);
             }
             '[' => {
-                if brace_depth == 0 {
-                    bracket_depth += 1;
-                    cur_top_item.push(ch);
-                }
+                bracket_depth += 1;
+                cur_top_item.push(ch);
             }
             ']' => {
-                if brace_depth == 0 {
-                    bracket_depth = bracket_depth.saturating_sub(1);
-                    cur_top_item.push(ch);
-                }
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur_top_item.push(ch);
             }
-            ';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
-                let item = strip_leading_rust_attributes(&cur_top_item);
-                let rest_opt = item
-                    .strip_prefix("pub const ")
-                    .or_else(|| item.strip_prefix("const "))
-                    .or_else(|| {
-                        if let Some(after_pub) = item.strip_prefix("pub(") {
-                            after_pub
-                                .split_once(')')
-                                .and_then(|(_, r)| r.trim_start().strip_prefix("const "))
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(rest) = rest_opt {
-                    if let Some((lhs, rhs)) = rest.split_once('=') {
-                        let ident = lhs.split(':').next().unwrap_or("").trim();
-                        if !ident.is_empty() && is_ident_like(ident) {
-                            if let Some(classified) = classify_rust_const_numeric_rhs(rhs) {
-                                out.push((ident.to_string(), classified));
-                            }
-                        }
-                    }
+            ';' if paren_depth == 0 && bracket_depth == 0 => {
+                if let Some((ident, classified)) =
+                    parse_const_decl_item(&cur_top_item, force_report_all_const_decls)
+                {
+                    let mod_path: Vec<String> =
+                        scope_stack.iter().filter_map(|s| s.clone()).collect();
+                    out.push((mod_path, ident, classified));
                 }
                 cur_top_item.clear();
             }
             _ => {
-                if brace_depth == 0 {
-                    cur_top_item.push(ch);
-                }
+                cur_top_item.push(ch);
             }
         }
     }
-    out
+    (out, seen_inline_mods)
 }
 
 fn extract_non_rust_annotation_lines(norm_rel: &str, content: &str) -> Vec<String> {
@@ -2914,15 +4249,32 @@ fn prescan_workspace_constraint_parts(
                     });
                 }
             }
-            for (ident, classified) in extract_top_level_rust_consts(&code_only) {
+            let (extracted_consts, inline_mods) =
+                extract_module_scoped_rust_consts(&code_only, false);
+            if is_real_rs {
+                for mp in &inline_mods {
+                    let vpath = format!("{norm_rel}#mod/{}.rs", mp.join("/"));
+                    if !rs_paths.iter().any(|x| x == &vpath) {
+                        rs_paths.push(vpath);
+                    }
+                }
+            }
+            for (mod_path, ident, classified) in extracted_consts {
                 let effective_norm = if is_synthetic_contracts {
                     format!("__crystallized_contracts__/{}__.rs", const_records.len())
-                } else {
+                } else if mod_path.is_empty() {
                     norm_rel.clone()
+                } else {
+                    format!("{norm_rel}#mod/{}.rs", mod_path.join("/"))
+                };
+                let label_raw_path = if mod_path.is_empty() {
+                    rel_path.clone()
+                } else {
+                    format!("{rel_path}::{}", mod_path.join("::"))
                 };
                 let scoped_var_id = fnv1a_32(&format!("{effective_norm}::{ident}"));
                 const_records.push(PreScannedConst {
-                    raw_path: rel_path.clone(),
+                    raw_path: label_raw_path,
                     norm_path: effective_norm,
                     ident,
                     value: classified,
@@ -3079,17 +4431,12 @@ fn compile_scoped_constraints_from_parts(
                 .push(format!("{}: `{}`", sp.source, sp.expr));
             let bad_aid = next_atom_id;
             next_atom_id += 1;
-            out.atoms.push(TypedConstraintAtom {
-                atom_id: bad_aid,
-                subj_hash32: fnv1a_32("__invalid_or_out_of_range_constraint__"),
-                prop_id: u16::MAX,
-                op: ConstraintOp::InRange,
-                flags: 0,
+            out.atoms.push(TypedConstraintAtom::invalid_sentinel(
+                bad_aid,
+                fnv1a_32("__invalid_or_out_of_range_constraint__"),
                 valid_from_epoch,
                 valid_to_epoch,
-                val_min: 1.0,
-                val_max: -1.0,
-            });
+            ));
             if sp.is_hypothetical {
                 hypothetical_aids.insert(bad_aid);
             } else {
@@ -3118,46 +4465,34 @@ fn compile_scoped_constraints_from_parts(
     }
 
     for c in const_records {
+        let src_doc = c
+            .raw_path
+            .split_once("::")
+            .map(|(f, _)| f.to_string())
+            .unwrap_or_else(|| c.raw_path.clone());
         match &c.value {
-            PreScannedConstValue::FiniteF32(v) => {
+            PreScannedConstValue::Exact(sc) => {
                 let aid = next_atom_id;
                 next_atom_id += 1;
-                out.atoms.push(TypedConstraintAtom::with_epochs(
-                    aid,
-                    c.scoped_var_id,
-                    0,
-                    ConstraintOp::Eq,
-                    *v,
-                    *v,
-                    valid_from_epoch,
-                    valid_to_epoch,
-                ));
-                out.atom_sources.insert(aid, c.raw_path.clone());
-                out.atom_labels
-                    .insert(aid, format!("const `{}::{}` = {}", c.raw_path, c.ident, v));
-                record_active_file_var(
-                    c.norm_path.clone(),
-                    &c.ident,
-                    &mut active_paths,
-                    &mut active_file_vars,
-                );
-                const_defs.push((c.norm_path.clone(), c.ident.clone(), c.scoped_var_id));
-            }
-            PreScannedConstValue::ExactF64(v64) => {
-                let aid = next_atom_id;
-                next_atom_id += 1;
-                out.atoms.push(TypedConstraintAtom::eq_f64_with_epochs(
-                    aid,
-                    c.scoped_var_id,
-                    0,
-                    *v64,
-                    valid_from_epoch,
-                    valid_to_epoch,
-                ));
-                out.atom_sources.insert(aid, c.raw_path.clone());
+                out.atoms
+                    .push(TypedConstraintAtom::single_exact_with_epochs(
+                        aid,
+                        c.scoped_var_id,
+                        0,
+                        ConstraintOp::Eq,
+                        *sc,
+                        valid_from_epoch,
+                        valid_to_epoch,
+                    ));
+                out.atom_sources.insert(aid, src_doc);
+                let disp = match sc {
+                    ExactScalar::F64(v) => format!("{v}"),
+                    ExactScalar::I128(i) => format!("{i}"),
+                    ExactScalar::U128(u) => format!("{u}"),
+                };
                 out.atom_labels.insert(
                     aid,
-                    format!("const `{}::{}` = {}", c.raw_path, c.ident, v64),
+                    format!("const `{}::{}` = {}", c.raw_path, c.ident, disp),
                 );
                 record_active_file_var(
                     c.norm_path.clone(),
@@ -3171,23 +4506,18 @@ fn compile_scoped_constraints_from_parts(
                 if is_const_targeted_by_specs(&c.norm_path, &c.ident, &parsed_specs) {
                     let bad_aid = next_atom_id;
                     next_atom_id += 1;
-                    out.atoms.push(TypedConstraintAtom {
-                        atom_id: bad_aid,
-                        subj_hash32: c.scoped_var_id,
-                        prop_id: u16::MAX,
-                        op: ConstraintOp::InRange,
-                        flags: 0,
+                    out.atoms.push(TypedConstraintAtom::invalid_sentinel(
+                        bad_aid,
+                        c.scoped_var_id,
                         valid_from_epoch,
                         valid_to_epoch,
-                        val_min: 1.0,
-                        val_max: -1.0,
-                    });
+                    ));
                     let msg = format!(
-                        "const `{}::{}` = {} is non-numeric/NaN",
+                        "const `{}::{}` = {} cannot be statically verified",
                         c.raw_path, c.ident, raw_lit
                     );
                     out.unparsed_specs.push(msg.clone());
-                    out.atom_sources.insert(bad_aid, c.raw_path.clone());
+                    out.atom_sources.insert(bad_aid, src_doc);
                     out.atom_labels.insert(bad_aid, msg);
                 }
             }
@@ -4108,23 +5438,56 @@ pub fn analyze_counterfactual_what_if(
             // Extract any top-level `const` value proposed in `new_signature` and replace matching
             // resolved declaration(s) in `const_records` while preserving other files' same-named constants!
             let mut sig_with_semi = non_annotated_sig_lines.trim().to_string();
+            let sig_is_const_decl = is_const_header_prefix(&sig_with_semi);
             if !sig_with_semi.is_empty()
                 && !sig_with_semi.ends_with(';')
-                && !sig_with_semi.ends_with('}')
+                && (sig_is_const_decl || !sig_with_semi.ends_with('}'))
             {
                 sig_with_semi.push(';');
             }
-            let proposed_consts = extract_top_level_rust_consts(&sig_with_semi);
+            let (raw_proposed_consts, _) = extract_module_scoped_rust_consts(&sig_with_semi, true);
+            let mut proposed_consts: Vec<(String, PreScannedConstValue)> = raw_proposed_consts
+                .into_iter()
+                .map(|(_, id, val)| (id, val))
+                .collect();
+            if sig_is_const_decl && proposed_consts.is_empty() && !sym_leaf.is_empty() {
+                proposed_consts.push((
+                    sym_leaf.to_string(),
+                    PreScannedConstValue::InvalidConstLiteral(
+                        non_annotated_sig_lines.trim().to_string(),
+                    ),
+                ));
+            }
 
             let resolved_target_files: HashSet<String> = matched_indices
                 .iter()
                 .map(|&idx| normalize_rel_spec_str(&workspace.symbols[idx].file))
                 .collect();
 
+            let norm_sel = normalize_rel_spec_str(sym_sel);
+            let direct_const_match_exists = !sym_sel_key.is_empty()
+                && workspace.const_records.iter().any(|rec| {
+                    rec.ident == sym_leaf
+                        && !rec.norm_path.starts_with("__crystallized_contracts__/")
+                        && path_matches_spec_prefix(&rec.norm_path, sym_sel)
+                });
+
             let matches_target_const_file = |norm_path: &str| -> bool {
                 if !sym_sel_key.is_empty() {
-                    !norm_path.starts_with("__crystallized_contracts__/")
-                        && path_matches_spec_prefix(norm_path, sym_sel)
+                    if norm_path.starts_with("__crystallized_contracts__/") {
+                        return false;
+                    }
+                    if path_matches_spec_prefix(norm_path, sym_sel) {
+                        return true;
+                    }
+                    // If `sym_sel` was an explicit host `.rs` file (e.g. `src/lib.rs::CAP`) and no
+                    // root-level `CAP` existed in `src/lib.rs`, match inline modules inside `src/lib.rs`!
+                    if !direct_const_match_exists && norm_sel.ends_with(".rs") {
+                        if let Some((host, _)) = inline_mod_logical_virtual_path(norm_path) {
+                            return host == norm_sel;
+                        }
+                    }
+                    false
                 } else if !resolved_target_files.is_empty() {
                     resolved_target_files.contains(norm_path)
                 } else {

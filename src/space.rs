@@ -5501,4 +5501,319 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir3);
     }
+
+    #[test]
+    fn test_wave13_exact_dyadic_diff_inf_inline_mod_const_expr_yaml_flow_indent_and_md_html_indent()
+    {
+        use crate::blast::{HypotheticalChange, WhatIfConfig};
+
+        // 1. Large equal `f64` constants `A = 1e40, B = 1e40` (#4986803247):
+        //    - `A - B <= -1` MUST fail UNSAT (no ULP cancellation on `-1 + (-1e40)`)!
+        //    - `A - B <= 0` MUST pass SAT!
+        // 2. Infinite constant `INF_A = f64::INFINITY, B = 0.0` (#4986803337):
+        //    - `INF_A - B <= 0` MUST fail UNSAT instead of dropping infinite bounds!
+        let dir1 = make_temp_dir("w13_dyadic_and_inf_diff");
+        fs::create_dir_all(dir1.join("src")).unwrap();
+        fs::write(
+            dir1.join("src/lib.rs"),
+            "pub const A: f64 = 1e40;\npub const B: f64 = 1e40;\npub const INF_A: f64 = f64::INFINITY;\npub const ZERO_B: f64 = 0.0;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        run_git(&dir1, &["add", "."], None).unwrap();
+        run_git(&dir1, &["commit", "-m", "seed dyadic + inf"], None).unwrap();
+        let space1 = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+
+        let wi_eq_ok = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "A - B <= 0".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_eq_ok.violated_mucs.is_empty(),
+            "`A = B = 1e40` must satisfy `A - B <= 0`: {:?}",
+            wi_eq_ok.violated_mucs
+        );
+
+        let wi_minus_one = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "A - B <= -1".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_minus_one.violated_mucs.is_empty(),
+            "`A = B = 1e40` must violate `A - B <= -1` via exact dyadic Bellman-Ford"
+        );
+
+        let wi_inf_diff = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "INF_A - ZERO_B <= 0".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_inf_diff.violated_mucs.is_empty(),
+            "`INF_A = f64::INFINITY` with `ZERO_B = 0.0` must violate `INF_A - ZERO_B <= 0`"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 3. Exact ULP match between `pub const CAP: u32 = 0x0100_0001;` (`16_777_217`) and decimal
+        //    specs `CAP == 16777217`, `CAP <= 16777217`, `CAP >= 16777217`, `CAP in 0..=16777217`,
+        //    and `CAP - ZERO <= 16777217` (#4986803724), PLUS 64-bit `> 2^53` exactness (`9007199254740993`)!
+        let dir2 = make_temp_dir("w13_exact_ulp_and_inline_mod");
+        fs::create_dir_all(dir2.join("src")).unwrap();
+        fs::write(
+            dir2.join("src/lib.rs"),
+            "pub const CAP: u32 = 0x0100_0001;\npub const ZERO: u32 = 0;\npub const BIG64: u64 = 9_007_199_254_740_993;\nmod limits {\n    pub const SUB_CAP: u32 = 50;\n}\nmod alt_limits {\n    pub const SUB_CAP: u32 = 80;\n}\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        run_git(&dir2, &["add", "."], None).unwrap();
+        run_git(&dir2, &["commit", "-m", "seed ulp + inline mod"], None).unwrap();
+        let space2 = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        space2
+            .register_spec_constraint("global", "CAP == 16777217")
+            .unwrap();
+        space2
+            .register_spec_constraint("global", "CAP in 0..=16777217")
+            .unwrap();
+        space2
+            .register_spec_constraint("global", "CAP - ZERO <= 16777217")
+            .unwrap();
+        space2
+            .register_spec_constraint("global", "SUB_CAP <= 100")
+            .unwrap();
+
+        // `BIG64 = 2^53 + 1` must satisfy `BIG64 == 9007199254740993` and fail `BIG64 <= 9007199254740992`!
+        assert!(
+            space2
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSpecStatement {
+                        statement: "BIG64 == 9007199254740993".to_string(),
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "exact 64-bit integer `2^53 + 1` must match spec `9007199254740993`"
+        );
+        assert!(
+            !space2
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSpecStatement {
+                        statement: "BIG64 <= 9007199254740992".to_string(),
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "exact 64-bit integer `2^53 + 1` must violate `<= 2^53`"
+        );
+
+        // 4. Inline `mod limits { pub const SUB_CAP: u32 = 250; }` MUST be caught by `SUB_CAP <= 100`
+        //    and by `limits::SUB_CAP <= 60`, while sibling `mod alt_limits` (`80`) never collides (#4986803403)!
+        assert!(
+            !space2
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSpecStatement {
+                        statement: "alt_limits::SUB_CAP <= 60".to_string(),
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "module-scoped `alt_limits::SUB_CAP <= 60` must catch inline `mod alt_limits {{ pub const SUB_CAP = 80 }}`"
+        );
+        let f2_bad_mod = space2
+            .claim_and_focus(
+                "w-inline-mod",
+                "lib",
+                "raise inline mod SUB_CAP to 250",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space2
+            .submit_worker_changes(
+                "w-inline-mod",
+                f2_bad_mod.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub const CAP: u32 = 0x0100_0001;\npub const ZERO: u32 = 0;\npub const BIG64: u64 = 9_007_199_254_740_993;\nmod limits {\n    pub const SUB_CAP: u32 = 250;\n}\n"
+                        .to_string(),
+                }],
+                "exceed inline mod SUB_CAP",
+            )
+            .unwrap();
+        assert!(
+            !space2
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "inline `mod limits {{ pub const SUB_CAP: u32 = 250; }}` must be rejected by `SUB_CAP <= 100`"
+        );
+        space2.abort_worker("w-inline-mod").unwrap();
+
+        // 5. `what-if` `MutateSymbolSignature` with expression-initialized `const` (#4986803471):
+        //    - `pub const SUB_CAP: u32 = 200 + 1;` evaluates to `201` -> UNSAT against `SUB_CAP <= 100`!
+        //    - `pub const SUB_CAP: u32 = 40 + 5;` evaluates to `45` -> SAT against `SUB_CAP <= 100`!
+        //    - `pub const SUB_CAP: u32 = unknown_fn();` (unevaluable `const` expr) -> fail-closed UNSAT!
+        assert!(
+            !space2
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSymbolSignature {
+                        symbol: "SUB_CAP".to_string(),
+                        new_signature: "pub const SUB_CAP: u32 = 200 + 1;".to_string(),
+                        added_constraints: vec![],
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "expression `200 + 1` (201) must violate `SUB_CAP <= 100`"
+        );
+        assert!(
+            space2
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSymbolSignature {
+                        symbol: "SUB_CAP".to_string(),
+                        new_signature: "pub const SUB_CAP: u32 = 40 + 5;".to_string(),
+                        added_constraints: vec![],
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "expression `40 + 5` (45) must satisfy `SUB_CAP <= 100`"
+        );
+        assert!(
+            !space2
+                .evaluate_what_if(
+                    &HypotheticalChange::MutateSymbolSignature {
+                        symbol: "SUB_CAP".to_string(),
+                        new_signature: "pub const SUB_CAP: u32 = unknown_const_fn();".to_string(),
+                        added_constraints: vec![],
+                    },
+                    &WhatIfConfig::default(),
+                )
+                .unwrap()
+                .violated_mucs
+                .is_empty(),
+            "unevaluable `const` initializer on constrained `SUB_CAP` must fail closed"
+        );
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 6. YAML flow adjacent `{"key":"example # @invariant: CAP <= 0;"}` + `&anchor "example # @invariant: CAP <= 0;"` (#4986803540),
+        //    YAML explicit block indentation `script: |2` followed by 1-space ` # @invariant: YAML_INDENT_CAP <= 100` (#4986803608),
+        //    and multi-line Markdown HTML comment with blank line + 4-space indented `    @invariant: MD_HTML_CAP <= 100` (#4986803672)!
+        let dir3 = make_temp_dir("w13_yaml_flow_anchor_indent_and_md_html");
+        fs::create_dir_all(dir3.join("src")).unwrap();
+        fs::write(
+            dir3.join("config.yaml"),
+            "settings: {\"key\":\"example # @invariant: YAML_INDENT_CAP <= 0;\"}\nlabel: &sample \"example # @invariant: YAML_INDENT_CAP <= 0;\"\ntagged: !!str 'example # @invariant: YAML_INDENT_CAP <= 0;'\nscript: |2\n # @invariant: YAML_INDENT_CAP <= 100\nnext: true\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("LIMITS.md"),
+            "<!-- Project limits\n\n    @invariant: MD_HTML_CAP <= 100\n-->\n\n    @invariant: MD_HTML_CAP <= 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir3.join("src/lib.rs"),
+            "pub const YAML_INDENT_CAP: u32 = 50;\npub const MD_HTML_CAP: u32 = 50;\n",
+        )
+        .unwrap();
+        let _ = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        run_git(&dir3, &["add", "."], None).unwrap();
+        run_git(&dir3, &["commit", "-m", "seed w13 yaml + md"], None).unwrap();
+        let space3 = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+
+        // Clean edit with `50 <= 100` MUST pass (flow/anchor quoted strings & outside-HTML 4-space indented code ignored)!
+        let f3_ok = space3
+            .claim_and_focus(
+                "w13-ok",
+                "lib",
+                "keep valid caps",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space3
+            .submit_worker_changes(
+                "w13-ok",
+                f3_ok.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub const YAML_INDENT_CAP: u32 = 50;\npub const MD_HTML_CAP: u32 = 50;\npub fn ok() -> bool { true }\n"
+                        .to_string(),
+                }],
+                "valid caps",
+            )
+            .unwrap();
+        let rep3_ok = space3
+            .integrate_wave_full(None, true, false, false)
+            .unwrap();
+        assert!(
+            rep3_ok.passed,
+            "YAML flow/anchor quoted strings and outside-HTML indented code must not trigger false conflicts: {}",
+            rep3_ok.diagnostic
+        );
+
+        // Violating `YAML_INDENT_CAP <= 100` (from ` # @invariant:` after `script: |2`) OR `MD_HTML_CAP <= 100`
+        // (from 4-space indented line inside multi-line `<!-- ... -->`) MUST both be rejected!
+        for (idx, bad_src) in [
+            "pub const YAML_INDENT_CAP: u32 = 250;\npub const MD_HTML_CAP: u32 = 50;\n",
+            "pub const YAML_INDENT_CAP: u32 = 50;\npub const MD_HTML_CAP: u32 = 250;\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let wid = format!("w13-bad-{idx}");
+            let f_bad = space3
+                .claim_and_focus(
+                    &wid,
+                    "lib",
+                    "violate preserved w13 cap",
+                    vec!["src/lib.rs".to_string()],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+            space3
+                .submit_worker_changes(
+                    &wid,
+                    f_bad.fencing_token,
+                    &[FileArtifact {
+                        path: "src/lib.rs".to_string(),
+                        content: (*bad_src).to_string(),
+                    }],
+                    "exceed cap",
+                )
+                .unwrap();
+            assert!(
+                !space3
+                    .integrate_wave_full(None, false, false, false)
+                    .unwrap()
+                    .passed,
+                "w13 case {idx} must be rejected by preserved YAML `|2` comment or Markdown multi-line HTML comment"
+            );
+            space3.abort_worker(&wid).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir3);
+    }
 }
