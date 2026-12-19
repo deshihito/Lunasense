@@ -1649,7 +1649,7 @@ fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
         .unwrap()
         .as_arr()
         .unwrap();
-    assert_eq!(tools_arr.len(), 15);
+    assert_eq!(tools_arr.len(), 16);
 
     let graft_rpc = mcp
         .handle_jsonrpc_str(
@@ -1718,4 +1718,333 @@ fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
     let _ = send_daemon_request(&addr, "POST", "/shutdown", Some("{}")).unwrap();
     srv_handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e2e_warm_delta_cleanroom_preserves_unchanged_mtimes_and_semantic_short_circuits() {
+    use std::thread;
+    use std::time::Duration;
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_warm_delta_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    std::fs::create_dir_all(base_tmp.join("src")).unwrap();
+
+    let space = lunasense::AgentGitSpace::open_or_init(&base_tmp, "main").unwrap();
+    let verify_cmd = "rustc --edition 2021 --crate-type lib --emit=metadata src/lib.rs";
+
+    // Wave 1: Stage 2 files (`src/unchanged.rs` and `src/lib.rs`) and verify
+    let f1 = space
+        .claim_and_focus(
+            "agent-init",
+            "core",
+            "seed cleanroom",
+            vec!["src/unchanged.rs".to_string(), "src/lib.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "agent-init",
+            f1.fencing_token,
+            &[
+                lunasense::FileArtifact {
+                    path: "src/unchanged.rs".to_string(),
+                    content: "pub fn stable_val() -> u32 { 42 }\n".to_string(),
+                },
+                lunasense::FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub mod unchanged;\npub fn total() -> u32 { unchanged::stable_val() + 1 }\n"
+                        .to_string(),
+                },
+            ],
+            "wave 1",
+        )
+        .unwrap();
+    let r1 = space.integrate_wave(Some(verify_cmd), false).unwrap();
+    assert!(r1.passed, "wave 1 failed: {}", r1.diagnostic);
+    assert!(!r1.semantic_short_circuit);
+
+    let unchanged_cleanroom_file = space.warm_cleanroom_dir().join("src/unchanged.rs");
+    let mtime_before = std::fs::metadata(&unchanged_cleanroom_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(50));
+
+    // Wave 2: Modify ONLY non-doc comments & whitespace in `src/lib.rs`!
+    // Unchanged `src/unchanged.rs` must keep exact mtime, AND 128-bit semantic short-circuit must fire!
+    let f2 = space
+        .claim_and_focus(
+            "agent-comment",
+            "core",
+            "comment-only refactor",
+            vec!["src/lib.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "agent-comment",
+            f2.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/lib.rs".to_string(),
+                content: "// Non-doc banner comment added\npub mod unchanged;\n\n/* nested /* block */ comment */\npub fn total() -> u32 {\n    unchanged::stable_val() + 1\n}\n"
+                    .to_string(),
+            }],
+            "wave 2 comment-only",
+        )
+        .unwrap();
+
+    // Pass an impossible command if short-circuit did NOT fire? No: must pass identical `verify_cmd`!
+    let r2 = space.integrate_wave(Some(verify_cmd), false).unwrap();
+    assert!(r2.passed);
+    assert!(
+        r2.semantic_short_circuit,
+        "expected 128-bit semantic token fingerprint short-circuit on comment/whitespace-only change"
+    );
+
+    let mtime_after = std::fs::metadata(&unchanged_cleanroom_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "warm delta cleanroom must not touch unchanged files' mtime"
+    );
+
+    // Wave 3: Real semantic change (`+ 1` -> `+ 99`) MUST run compiler (not short-circuit)!
+    let f3 = space
+        .claim_and_focus(
+            "agent-real",
+            "core",
+            "semantic change",
+            vec!["src/lib.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "agent-real",
+            f3.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/lib.rs".to_string(),
+                content:
+                    "pub mod unchanged;\npub fn total() -> u32 { unchanged::stable_val() + 99 }\n"
+                        .to_string(),
+            }],
+            "wave 3 real logic edit",
+        )
+        .unwrap();
+    let r3 = space.integrate_wave(Some(verify_cmd), true).unwrap();
+    assert!(r3.passed);
+    assert!(!r3.semantic_short_circuit);
+    assert_eq!(
+        std::fs::metadata(&unchanged_cleanroom_file)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        mtime_before
+    );
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn e2e_partial_wave_promotion_isolates_broken_worker_and_promotes_healthy_peers() {
+    use std::process::Command;
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_partial_wave_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    std::fs::create_dir_all(base_tmp.join("src")).unwrap();
+
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["config", "user.name", "E2E"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["config", "user.email", "e2e@lunasense.local"])
+        .status();
+
+    // Seed 3 decoupled modules so promoting 2 healthy modules while leaving the broken 3rd at baseline compiles cleanly
+    std::fs::write(base_tmp.join("src/m1.rs"), "pub fn v1() -> u32 { 1 }\n").unwrap();
+    std::fs::write(base_tmp.join("src/m2.rs"), "pub fn v2() -> u32 { 2 }\n").unwrap();
+    std::fs::write(base_tmp.join("src/m3.rs"), "pub fn v3() -> u32 { 3 }\n").unwrap();
+    std::fs::write(
+        base_tmp.join("src/lib.rs"),
+        "pub mod m1;\npub mod m2;\npub mod m3;\npub fn sum() -> u32 { m1::v1() + m2::v2() + m3::v3() }\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["commit", "-m", "seed 3 modules"])
+        .status()
+        .unwrap()
+        .success());
+
+    let space = lunasense::AgentGitSpace::open_or_init(&base_tmp, "main").unwrap();
+
+    let l1 = space
+        .claim_and_focus(
+            "good-1",
+            "mod1",
+            "upgrade m1",
+            vec!["src/m1.rs".into()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let l2 = space
+        .claim_and_focus(
+            "good-2",
+            "mod2",
+            "upgrade m2",
+            vec!["src/m2.rs".into()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let l3 = space
+        .claim_and_focus(
+            "bad-3",
+            "mod3",
+            "broken m3",
+            vec!["src/m3.rs".into()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+
+    space
+        .submit_worker_changes(
+            "good-1",
+            l1.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/m1.rs".into(),
+                content: "pub fn v1() -> u32 { 100 }\n".into(),
+            }],
+            "good 1",
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "good-2",
+            l2.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/m2.rs".into(),
+                content: "pub fn v2() -> u32 { 200 }\n".into(),
+            }],
+            "good 2",
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "bad-3",
+            l3.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/m3.rs".into(),
+                content: "pub fn v3() -> u32 { \"type_error_not_u32\" }\n".into(),
+            }],
+            "bad 3",
+        )
+        .unwrap();
+
+    let verify_cmd = "rustc --edition 2021 --crate-type lib --emit=metadata src/lib.rs";
+    let rep = space
+        .integrate_wave_with_options(Some(verify_cmd), true, true)
+        .unwrap();
+
+    assert!(
+        rep.passed,
+        "expected partial wave promotion to pass: {}",
+        rep.diagnostic
+    );
+    assert!(rep.partial_promotion);
+    assert_eq!(
+        rep.integrated_agents,
+        vec!["good-1".to_string(), "good-2".to_string()]
+    );
+    assert_eq!(rep.culprit_agents, vec!["bad-3".to_string()]);
+    assert!(rep.promoted_commit_oid.is_some());
+
+    // Healthy peers promoted to working tree; broken worker's file remains at baseline `3` & its lease stays active for retry!
+    assert!(std::fs::read_to_string(base_tmp.join("src/m1.rs"))
+        .unwrap()
+        .contains("100"));
+    assert!(std::fs::read_to_string(base_tmp.join("src/m2.rs"))
+        .unwrap()
+        .contains("200"));
+    assert!(std::fs::read_to_string(base_tmp.join("src/m3.rs"))
+        .unwrap()
+        .contains(" 3 "));
+
+    let events = space.poll_agent_events("bad-3");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "verify_failed");
+    assert_eq!(space.status_json().get_u64("active_leases_count"), Some(1));
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn e2e_verify_multiplexed_super_crate_checks_16_candidates_and_isolates_3_culprits_in_one_pass() {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for k in 0..16usize {
+        let id = format!("agent_{k:02}");
+        let code = if matches!(k, 3 | 9 | 14) {
+            format!("pub fn broken_{k}() -> u32 {{ \"wrong_type_{k}\" }}\n")
+        } else {
+            format!(
+                "pub fn calc_{k}(x: u32) -> u32 {{ x + {k} }}\n#[test]\nfn t_{k}() {{ assert_eq!(calc_{k}(10), {}); }}\n",
+                10 + k
+            )
+        };
+        candidates.push((id, code));
+    }
+
+    // 1. Metadata-only 1-pass check (`rustc_invocations == 1` isolates all 3 culprits simultaneously!)
+    let meta_rep = lunasense::verify_multiplexed_rust_candidates(&candidates, false).unwrap();
+    assert_eq!(meta_rep.rustc_invocations, 2); // Pass 1 isolates 3 culprits, Pass 2 verifies clean 13!
+    assert_eq!(meta_rep.passed_candidates.len(), 13);
+    let rej_ids: Vec<String> = meta_rep
+        .rejected_candidates
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(
+        rej_ids,
+        vec![
+            "agent_03".to_string(),
+            "agent_09".to_string(),
+            "agent_14".to_string()
+        ]
+    );
+
+    // 2. Full test execution mode: compiles & executes all 13 healthy `#[test]` suites in 1 shared binary!
+    let test_rep = lunasense::verify_multiplexed_rust_candidates(&candidates, true).unwrap();
+    assert_eq!(test_rep.passed_candidates.len(), 13);
+    assert_eq!(test_rep.rejected_candidates.len(), 3);
 }

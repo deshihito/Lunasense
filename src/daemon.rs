@@ -11,6 +11,7 @@ use crate::oracle::EpochFilter;
 use crate::space::{AgentGitSpace, FileArtifact};
 use crate::suffix::crc32_ieee;
 use crate::tokenizer::{SubwordTokenizer, Tokenizer};
+use crate::verify::verify_multiplexed_rust_candidates;
 use crate::LunasenseEngine;
 
 /// 4-byte request magic for zero-JSON binary loopback grafting (`POST /graft-bin`).
@@ -669,10 +670,19 @@ fn handle_space_route(
         ("POST", "/space/integrate") => (|| {
             let verify_cmd = parsed.get_str("verify_cmd");
             let sync_wt = parsed.get_bool("sync_worktree").unwrap_or(false);
-            let rep = space.integrate_wave(verify_cmd, sync_wt)?;
+            let partial = parsed.get_bool("partial").unwrap_or(false);
+            let rep = space.integrate_wave_with_options(verify_cmd, sync_wt, partial)?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(rep.passed)),
                 ("passed".to_string(), JsonVal::Bool(rep.passed)),
+                (
+                    "partial_promotion".to_string(),
+                    JsonVal::Bool(rep.partial_promotion),
+                ),
+                (
+                    "semantic_short_circuit".to_string(),
+                    JsonVal::Bool(rep.semantic_short_circuit),
+                ),
                 ("wave_id".to_string(), JsonVal::Num(rep.wave_id as f64)),
                 (
                     "promoted_commit_oid".to_string(),
@@ -682,10 +692,70 @@ fn handle_space_route(
                     },
                 ),
                 (
+                    "integrated_agents".to_string(),
+                    JsonVal::Arr(
+                        rep.integrated_agents
+                            .into_iter()
+                            .map(JsonVal::Str)
+                            .collect(),
+                    ),
+                ),
+                (
                     "culprit_agents".to_string(),
                     JsonVal::Arr(rep.culprit_agents.into_iter().map(JsonVal::Str).collect()),
                 ),
                 ("diagnostic".to_string(), JsonVal::Str(rep.diagnostic)),
+            ]))
+        })(),
+        ("POST", "/space/verify-mux") => (|| {
+            let run_tests = !parsed.get_bool("metadata_only").unwrap_or(false);
+            let arr = parsed
+                .get("candidates")
+                .and_then(JsonVal::as_arr)
+                .ok_or("missing `candidates` array")?;
+            let mut cands = Vec::with_capacity(arr.len());
+            for item in arr {
+                let id = item.get_str("id").ok_or("missing `id`")?.to_string();
+                let code = if let Some(c) = item.get_str("content") {
+                    c.to_string()
+                } else if let Some(sp) = item.get_str("src_path") {
+                    fs::read_to_string(sp).map_err(|e| format!("failed to read `{sp}`: {e}"))?
+                } else {
+                    return Err("each candidate requires `content` or `src_path`".to_string());
+                };
+                cands.push((id, code));
+            }
+            let rep = verify_multiplexed_rust_candidates(&cands, run_tests)?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                (
+                    "rustc_invocations".to_string(),
+                    JsonVal::Num(rep.rustc_invocations as f64),
+                ),
+                ("elapsed_ms".to_string(), JsonVal::Num(rep.elapsed_ms)),
+                (
+                    "passed_candidates".to_string(),
+                    JsonVal::Arr(
+                        rep.passed_candidates
+                            .into_iter()
+                            .map(JsonVal::Str)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "rejected_candidates".to_string(),
+                    JsonVal::Arr(
+                        rep.rejected_candidates
+                            .into_iter()
+                            .map(|(id, diag)| {
+                                JsonVal::Obj(vec![
+                                    ("id".to_string(), JsonVal::Str(id)),
+                                    ("diagnostic".to_string(), JsonVal::Str(diag)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ]))
         })(),
         ("POST", "/space/register-oracle") => (|| {

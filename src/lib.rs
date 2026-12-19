@@ -24,6 +24,7 @@ pub mod space;
 pub mod suffix;
 pub mod swarm;
 pub mod tokenizer;
+pub mod verify;
 
 pub use blast::{
     analyze_counterfactual_what_if, check_neighborhood_satisfiability,
@@ -76,6 +77,11 @@ pub use swarm::{
     SwarmWorkerAssignment,
 };
 pub use tokenizer::{SubwordTokenizer, TokenId, Tokenizer};
+pub use verify::{
+    read_git_blobs_batch, rust_semantic_fingerprint_hex, save_cleanroom_manifest,
+    sync_warm_delta_cleanroom, verify_multiplexed_rust_candidates, DeltaCleanroomSync,
+    MultiplexVerifyReport,
+};
 
 /// High-level standalone Push-MTP & Tree-Grafting engine bundling a [`Tokenizer`], [`SuffixIndex`], and [`SafetyGate`].
 #[derive(Debug)]
