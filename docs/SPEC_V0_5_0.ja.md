@@ -2,7 +2,7 @@
 
 **Babelea 融合エディション：`MTP × Lunasense` BPE修復付き先読み木接ぎ木（Tree Grafting）・`25,000B` 契約ビットマスク DFA・サブ150µs 反事実 What-If 影響範囲防壁**
 
-- **ステータス**: Wave-0 並列実装向け仕様確定・契約結晶化済み（`v0.4.0 → v0.5.0`）
+- **ステータス**: `v0.5.0` 実装・検証完了（`22/22` E2E テストスイート＋Ring-1 FFI 全通過）
 - **対象クレート**: `lunasense`（`edition = "2021"`, `rust-version = "1.80"`）
 - **英語版仕様書**: [`docs/SPEC_V0_5_0.md`](./SPEC_V0_5_0.md)
 

@@ -20,6 +20,14 @@ pub struct GateConfig {
     pub enable_bpe_healing: bool,
 }
 
+impl GateConfig {
+    /// Whether grafted suffix subtrees should truncate to balanced syntactic boundaries.
+    #[inline]
+    pub const fn require_syntactic_boundary_in_graft(&self) -> bool {
+        self.require_syntactic_closure
+    }
+}
+
 impl Default for GateConfig {
     fn default() -> Self {
         Self {

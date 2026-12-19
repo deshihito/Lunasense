@@ -2,9 +2,11 @@
 
 use lunasense::{
     benchmark_space_vs_worktrees, escape_json, load_engine_from_file, send_daemon_request,
-    write_agent_mcp_configs, AgentGitSpace, DaemonServer, EpochFilter, FileArtifact, GateConfig,
-    GateDecision, LunasenseEngine, McpServer, SpanMeta, SwarmConfig, SwarmCoordinator,
-    VerificationTier, DEFAULT_DAEMON_ADDR,
+    write_agent_mcp_configs, AgentGitSpace, BvocabTokenizer, ContractDfaState, DaemonServer,
+    EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree, HypotheticalChange,
+    LunasenseEngine, McpServer, MtpGraftConfig, MtpLookaheadBranch, SpanMeta, SubwordTokenizer,
+    SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k, WhatIfConfig,
+    DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -24,6 +26,8 @@ fn print_usage() {
          Usage:\n  \
            lunasense index <path>... [-o <out.lsidx>] [--epoch N] [--tier verified|corroborated|quarantined]\n  \
            lunasense draft --index <in.lsidx> --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--json]\n  \
+           lunasense graft --index <in.lsidx> --prefix <code_prefix> [--mtp <t1,t2:prob> ...] [--prompt <txt>] [--epoch N] [--json]\n  \
+           lunasense dfa-mask --agent <id> [--state free|owned|neighbor|literal] [--recent <txt>] [--index <in.lsidx>] [--repo <git_dir>]\n  \
            lunasense serve --index <in.lsidx> [--repo <git_dir>] [--addr 127.0.0.1:18765]\n  \
            lunasense query --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--addr 127.0.0.1:18765]\n  \
            lunasense augment --prompt <user_prompt> --prefix <p1> [--prefix <p2> ...] [--epoch N] [--addr 127.0.0.1:18765]\n  \
@@ -35,6 +39,8 @@ fn print_usage() {
            lunasense space register-oracle --slot <id> --module <mod> --path <rel_path> [--placeholder <tok>] [--repo <git_dir>]\n  \
            lunasense space bind-oracle --slot <id> [--value <val>] [--from-file <src_file>] [--repo <git_dir>]\n  \
            lunasense space abort [--agent <id> | --slot <id>] [--repo <git_dir>]\n  \
+           lunasense space what-if --change <sig:sym=new_sig|expr> [--budget N] [--repo <git_dir>]\n  \
+           lunasense space add-constraint --statement <expr> [--module <mod>] [--repo <git_dir>]\n  \
            lunasense space integrate [--verify <cmd>] [--sync-worktree] [--repo <git_dir>]\n  \
            lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
@@ -424,7 +430,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
 fn cmd_space(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "missing `space` action (init|status|setup|crystallize|claim|submit|register-oracle|bind-oracle|abort|integrate)"
+            "missing `space` action (init|status|setup|crystallize|claim|submit|register-oracle|bind-oracle|abort|what-if|add-constraint|integrate)"
                 .to_string(),
         );
     };
@@ -448,6 +454,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
     let mut placeholder = String::from("DEFERRED_ORACLE_SLOT");
     let mut oracle_value: Option<String> = None;
     let mut from_file: Option<PathBuf> = None;
+    let mut change_spec: Option<String> = None;
+    let mut constraint_stmt: Option<String> = None;
+    let mut budget_tokens: usize = 250;
 
     let mut i = 0usize;
     while i < rest.len() {
@@ -506,6 +515,22 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
             "--from-file" => {
                 i += 1;
                 from_file = Some(PathBuf::from(rest.get(i).ok_or("missing --from-file")?));
+            }
+            "--change" => {
+                i += 1;
+                change_spec = Some(rest.get(i).ok_or("missing --change")?.clone());
+            }
+            "--statement" | "--constraint" => {
+                i += 1;
+                constraint_stmt = Some(rest.get(i).ok_or("missing --statement")?.clone());
+            }
+            "--budget" => {
+                i += 1;
+                budget_tokens = rest
+                    .get(i)
+                    .ok_or("missing --budget")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --budget")?;
             }
             "--import" => {
                 i += 1;
@@ -684,6 +709,27 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
             };
             space.flush_state()?;
             println!("{{\"ok\":true,\"aborted\":{aborted}}}");
+            Ok(())
+        }
+        "what-if" => {
+            let raw_change = change_spec.ok_or("missing `--change <sig:sym=new_sig|expr>`")?;
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let cfg = WhatIfConfig {
+                budget_tokens,
+                ..WhatIfConfig::default()
+            };
+            let change = HypotheticalChange::parse_cli_change(&raw_change);
+            let report = space.evaluate_what_if(&change, &cfg)?;
+            println!("{}", report.to_json_val().to_json_string());
+            Ok(())
+        }
+        "add-constraint" => {
+            let stmt = constraint_stmt.ok_or("missing `--statement <expr>`")?;
+            let mid = module_id.unwrap_or_else(|| "global".to_string());
+            let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+            let count = space.register_spec_constraint(&mid, &stmt)?;
+            space.flush_state()?;
+            println!("{{\"ok\":true,\"constraints_count\":{count}}}");
             Ok(())
         }
         "integrate" => {
@@ -997,6 +1043,224 @@ fn cmd_swarm_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_graft(args: &[String]) -> Result<(), String> {
+    let mut index_path: Option<PathBuf> = None;
+    let mut bvocab_path: Option<PathBuf> = None;
+    let mut prefix: Option<String> = None;
+    let mut prompt = String::new();
+    let mut epoch: i64 = 0;
+    let mut mtp_specs: Vec<String> = Vec::new();
+    let mut as_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--index" | "-i" => {
+                i += 1;
+                index_path = Some(PathBuf::from(args.get(i).ok_or("missing --index value")?));
+            }
+            "--bvocab" => {
+                i += 1;
+                bvocab_path = Some(PathBuf::from(args.get(i).ok_or("missing --bvocab value")?));
+            }
+            "--prefix" => {
+                i += 1;
+                prefix = Some(args.get(i).ok_or("missing --prefix value")?.clone());
+            }
+            "--prompt" => {
+                i += 1;
+                prompt = args.get(i).ok_or("missing --prompt value")?.clone();
+            }
+            "--mtp" => {
+                i += 1;
+                mtp_specs.push(args.get(i).ok_or("missing --mtp value")?.clone());
+            }
+            "--epoch" => {
+                i += 1;
+                epoch = args
+                    .get(i)
+                    .ok_or("missing --epoch value")?
+                    .parse::<i64>()
+                    .map_err(|_| "invalid --epoch integer")?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let idx_file = index_path.unwrap_or_else(default_index_path);
+    let pfx = prefix.ok_or("missing `--prefix <code_prefix>`")?;
+    if let Some(bv_file) = bvocab_path {
+        let bv_bytes =
+            fs::read(&bv_file).map_err(|e| format!("failed to read {}: {e}", bv_file.display()))?;
+        let _ = BvocabTokenizer::from_bvocab_bytes(&bv_bytes)
+            .map_err(|e| format!("invalid .bvocab {}: {e}", bv_file.display()))?;
+    }
+
+    let engine = load_engine_from_file(&idx_file)?;
+    let prefix_tokens = engine.tokenizer().encode(&pfx);
+    let mut mtp_branches = Vec::with_capacity(mtp_specs.len());
+    for spec in &mtp_specs {
+        mtp_branches.push(MtpLookaheadBranch::parse_cli_spec(spec)?);
+    }
+
+    let t0 = Instant::now();
+    let filter = EpochFilter::new(epoch);
+    let mut tree = GraftedDraftTree::empty();
+    engine.graft_for_prefix(
+        &prompt,
+        &prefix_tokens,
+        &mtp_branches,
+        &filter,
+        None,
+        &MtpGraftConfig::default(),
+        &mut tree,
+    );
+    let us = t0.elapsed().as_nanos() as f64 / 1000.0;
+
+    let out = lunasense::JsonVal::Obj(vec![
+        ("ok".to_string(), lunasense::JsonVal::Bool(true)),
+        ("latency_us".to_string(), lunasense::JsonVal::Num(us)),
+        ("tree".to_string(), tree.to_json_val()),
+    ]);
+    if as_json {
+        println!("{}", out.to_json_string());
+    } else {
+        println!(
+            "[GRAFT {us:.2} µs | nodes={} | max_depth={} | direct_sfx={} | mtp_seed={} | healed_graft={}]",
+            tree.len(),
+            tree.max_depth_reached,
+            tree.direct_matched_suffix_len,
+            tree.mtp_seed_nodes,
+            tree.grafted_lookahead_nodes
+        );
+    }
+    Ok(())
+}
+
+fn cmd_dfa_mask(args: &[String]) -> Result<(), String> {
+    let mut repo_dir = PathBuf::from(".");
+    let mut branch = String::from("main");
+    let mut index_path: Option<PathBuf> = None;
+    let mut bvocab_path: Option<PathBuf> = None;
+    let mut agent_id: Option<String> = None;
+    let mut state = ContractDfaState::FreeBody;
+    let mut recent = String::new();
+    let mut prompt = String::new();
+    let mut epoch: i64 = 0;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => {
+                i += 1;
+                repo_dir = PathBuf::from(args.get(i).ok_or("missing --repo")?);
+            }
+            "--branch" => {
+                i += 1;
+                branch = args.get(i).ok_or("missing --branch")?.clone();
+            }
+            "--index" | "-i" => {
+                i += 1;
+                index_path = Some(PathBuf::from(args.get(i).ok_or("missing --index")?));
+            }
+            "--bvocab" => {
+                i += 1;
+                bvocab_path = Some(PathBuf::from(args.get(i).ok_or("missing --bvocab")?));
+            }
+            "--agent" => {
+                i += 1;
+                agent_id = Some(args.get(i).ok_or("missing --agent")?.clone());
+            }
+            "--state" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --state")?;
+                state = ContractDfaState::from_label(s)
+                    .ok_or("invalid --state (use free|owned|neighbor|literal)")?;
+            }
+            "--recent" => {
+                i += 1;
+                recent = args.get(i).ok_or("missing --recent")?.clone();
+            }
+            "--prompt" => {
+                i += 1;
+                prompt = args.get(i).ok_or("missing --prompt")?.clone();
+            }
+            "--epoch" => {
+                i += 1;
+                epoch = args
+                    .get(i)
+                    .ok_or("missing --epoch")?
+                    .parse::<i64>()
+                    .map_err(|_| "invalid --epoch")?;
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let aid = agent_id.ok_or("missing `--agent <id>`")?;
+    let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
+    let t0 = Instant::now();
+
+    let (allowed, quarantined) = if let Some(bv_file) = bvocab_path {
+        let bv_bytes =
+            fs::read(&bv_file).map_err(|e| format!("failed to read {}: {e}", bv_file.display()))?;
+        let bvocab = BvocabTokenizer::from_bvocab_bytes(&bv_bytes)
+            .map_err(|e| format!("invalid .bvocab {}: {e}", bv_file.display()))?;
+        let recent_toks = if recent.is_empty() {
+            Vec::new()
+        } else {
+            bvocab.encode(&recent)
+        };
+        let dfa = space.compile_agent_dfa(
+            &aid,
+            &bvocab,
+            bvocab.vocab_size().clamp(256, VOCAB_200K_SIZE),
+            None,
+            epoch,
+        )?;
+        let mut mask = VocabBitmask200k::new_empty();
+        dfa.compute_allowed_vocab_bitmask(&prompt, state, &recent_toks, &mut mask);
+        (mask.count_allowed(), dfa.quarantined_token_count())
+    } else if let Some(idx_file) = index_path {
+        let engine = load_engine_from_file(&idx_file)?;
+        let recent_toks = if recent.is_empty() {
+            Vec::new()
+        } else {
+            engine.tokenizer().encode(&recent)
+        };
+        let dfa = space.compile_agent_dfa(
+            &aid,
+            engine.tokenizer(),
+            engine.tokenizer().vocab_size().clamp(256, VOCAB_200K_SIZE),
+            Some(&engine),
+            epoch,
+        )?;
+        let mut mask = VocabBitmask200k::new_empty();
+        dfa.compute_allowed_vocab_bitmask(&prompt, state, &recent_toks, &mut mask);
+        (mask.count_allowed(), dfa.quarantined_token_count())
+    } else {
+        let tok = SubwordTokenizer::new();
+        let recent_toks = if recent.is_empty() {
+            Vec::new()
+        } else {
+            tok.encode(&recent)
+        };
+        let dfa = space.compile_agent_dfa(&aid, &tok, tok.vocab_size().max(512), None, epoch)?;
+        let mut mask = VocabBitmask200k::new_empty();
+        dfa.compute_allowed_vocab_bitmask(&prompt, state, &recent_toks, &mut mask);
+        (mask.count_allowed(), dfa.quarantined_token_count())
+    };
+
+    let us = t0.elapsed().as_nanos() as f64 / 1000.0;
+    println!(
+        "{{\"ok\":true,\"latency_us\":{us:.2},\"allowed_count\":{allowed},\"quarantined_count\":{quarantined}}}"
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -1014,6 +1278,8 @@ fn main() {
         "augment" => cmd_augment(&args[1..]),
         "reload" => cmd_reload(&args[1..]),
         "draft" => cmd_draft(&args[1..]),
+        "graft" => cmd_graft(&args[1..]),
+        "dfa-mask" => cmd_dfa_mask(&args[1..]),
         "space" => cmd_space(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "bench" => cmd_bench(&args[1..]),

@@ -91,6 +91,8 @@ pub struct RawDraftResult {
     pub healed_utf8: Option<String>,
     /// Ranked root candidates (`<= 8`) for BPE healing inspection.
     pub root_candidates: Vec<RootCandidate>,
+    /// `span_id` of the primary active corpus match (`0` when no match).
+    pub primary_span_id: u64,
 }
 
 /// Packed `u24` Reversed-Context Suffix Array (`RSA`) index (`~8.1 B/token`).
@@ -197,6 +199,18 @@ impl SuffixIndex {
     #[inline]
     pub fn num_spans(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Collect all stored [`SpanMeta`] records in span order.
+    pub fn span_metas(&self) -> Vec<SpanMeta> {
+        self.spans.iter().map(|s| s.meta).collect()
+    }
+
+    /// Token offset range `(start_tok, end_tok)` for `span_idx`.
+    #[inline]
+    pub fn span_token_range(&self, span_idx: usize) -> Option<(usize, usize)> {
+        let s = self.spans.get(span_idx)?;
+        Some((s.start_tok as usize, s.end_tok as usize))
     }
 
     /// Read a `u24` token at `pos`.
@@ -501,6 +515,10 @@ impl SuffixIndex {
             .map(|c| c.chain.clone())
             .unwrap_or_default();
 
+        let primary_span_id = candidate_positions.first().map_or(0, |&p| {
+            self.spans[self.pos_to_span[p] as usize].meta.span_id
+        });
+
         RawDraftResult {
             matched_suffix_len: best_len,
             active_match_count: total_active,
@@ -509,6 +527,7 @@ impl SuffixIndex {
             tokens: top_chain,
             healed_utf8: None,
             root_candidates,
+            primary_span_id,
         }
     }
 
@@ -591,6 +610,94 @@ impl SuffixIndex {
             tokens: reencoded,
             healed_utf8: Some(stripped.to_string()),
             root_candidates: healed_probe.root_candidates,
+            primary_span_id: healed_probe.primary_span_id,
+        }
+    }
+
+    /// Multi-branch token-slice BPE Subword Boundary Healing probe used by `MTP × Lunasense`
+    /// Lookahead Tree Grafting (`0` redundant re-tokenization on the direct fast path).
+    pub fn propose_tokens_healed<T: Tokenizer, O: ValidityOracle>(
+        &self,
+        tokenizer: &T,
+        pfx_tokens: &[TokenId],
+        oracle: &O,
+        min_direct_suffix_len: usize,
+        min_direct_prob_q16: u32,
+    ) -> RawDraftResult {
+        if pfx_tokens.len() < 2 {
+            return RawDraftResult::default();
+        }
+        let direct = self.propose(pfx_tokens, oracle);
+        if direct.matched_suffix_len >= min_direct_suffix_len
+            && direct.root_top_prob_q16 >= min_direct_prob_q16
+        {
+            return direct;
+        }
+        if pfx_tokens.len() < 3 {
+            return direct;
+        }
+
+        let backoff = &pfx_tokens[..pfx_tokens.len() - 1];
+        let tail_piece = tokenizer.decode(&pfx_tokens[pfx_tokens.len() - 1..]);
+        if tail_piece.is_empty() {
+            return direct;
+        }
+
+        let healed_probe = self.propose(backoff, oracle);
+        if healed_probe.matched_suffix_len + 1 < min_direct_suffix_len {
+            return direct;
+        }
+
+        let mut matching_support: u32 = 0;
+        let mut healed_roots: Vec<(RootCandidate, String)> = Vec::new();
+        for cand in &healed_probe.root_candidates {
+            let first_str = tokenizer.decode(&[cand.first_token]);
+            if first_str.starts_with(&tail_piece) {
+                let full_decoded = tokenizer.decode(&cand.chain);
+                if let Some(stripped) = full_decoded.strip_prefix(&tail_piece) {
+                    if !stripped.is_empty() {
+                        let re_chain = tokenizer.encode(stripped);
+                        if let Some(&first_re) = re_chain.first() {
+                            matching_support = matching_support.saturating_add(cand.support_count);
+                            healed_roots.push((
+                                RootCandidate {
+                                    first_token: first_re,
+                                    support_count: cand.support_count,
+                                    prob_q16: cand.prob_q16,
+                                    chain: re_chain,
+                                },
+                                stripped.to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if healed_roots.is_empty() || matching_support == 0 {
+            return direct;
+        }
+
+        let mut final_candidates = Vec::with_capacity(healed_roots.len());
+        for (mut rc, _) in healed_roots.iter().cloned() {
+            rc.prob_q16 = (((rc.support_count as u64) * (Q16_ONE as u64))
+                / (matching_support as u64))
+                .min(Q16_ONE as u64) as u32;
+            final_candidates.push(rc);
+        }
+        let top_prob = final_candidates[0].prob_q16;
+        let top_tokens = final_candidates[0].chain.clone();
+        let top_utf8 = healed_roots[0].1.clone();
+
+        RawDraftResult {
+            matched_suffix_len: healed_probe.matched_suffix_len + 1,
+            active_match_count: matching_support,
+            root_top_prob_q16: top_prob,
+            used_bpe_healing: true,
+            tokens: top_tokens,
+            healed_utf8: Some(top_utf8),
+            root_candidates: final_candidates,
+            primary_span_id: healed_probe.primary_span_id,
         }
     }
 

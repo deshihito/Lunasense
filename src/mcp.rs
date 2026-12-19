@@ -5,11 +5,14 @@
 //! and `Content-Length` framed JSON-RPC automatically, enabling Claude Code, Gemini CLI, Cursor,
 //! and OpenAI Codex CLI agents to coordinate simultaneously on one shared Stigmergic Space.
 
+use crate::blast::{HypotheticalChange, WhatIfConfig};
+use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::GateDecision;
+use crate::graft::{GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
 use crate::json::JsonVal;
 use crate::oracle::EpochFilter;
 use crate::space::{AgentGitSpace, FileArtifact};
-use crate::tokenizer::SubwordTokenizer;
+use crate::tokenizer::{SubwordTokenizer, Tokenizer};
 use crate::LunasenseEngine;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -528,6 +531,145 @@ impl McpServer {
                     ])),
                 }
             }
+            "lunasense_graft" => {
+                let Some(ref eng_lock) = self.engine else {
+                    return Err("no `.lsidx` Push-MTP index loaded into MCP server".to_string());
+                };
+                let prompt = args.get_str("prompt").unwrap_or("");
+                let epoch = args.get_i64("epoch").unwrap_or(0);
+                let filter = EpochFilter::new(epoch);
+
+                let g = eng_lock.read().expect("engine read");
+                let prefix_tokens: Vec<u32> =
+                    if let Some(arr) = args.get("prefix_tokens").and_then(JsonVal::as_arr) {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64().map(|x| x as u32))
+                            .collect()
+                    } else if let Some(pfx) = args.get_str("prefix") {
+                        g.tokenizer().encode(pfx)
+                    } else {
+                        return Err("provide `prefix` or `prefix_tokens`".to_string());
+                    };
+
+                let mut mtp_branches = Vec::new();
+                if let Some(marr) = args.get("mtp_branches").and_then(JsonVal::as_arr) {
+                    for item in marr {
+                        if let Some(tarr) = item.get("tokens").and_then(JsonVal::as_arr) {
+                            let toks: Vec<u32> = tarr
+                                .iter()
+                                .filter_map(|v| v.as_u64().map(|x| x as u32))
+                                .collect();
+                            let conf_q16 = item.get_u64("confidence_q16").unwrap_or(49_152) as u32;
+                            if !toks.is_empty() {
+                                mtp_branches.push(MtpLookaheadBranch::new(&toks, conf_q16));
+                            }
+                        }
+                    }
+                }
+
+                let mut tree = GraftedDraftTree::empty();
+                g.graft_for_prefix(
+                    prompt,
+                    &prefix_tokens,
+                    &mtp_branches,
+                    &filter,
+                    None,
+                    &MtpGraftConfig::default(),
+                    &mut tree,
+                );
+                Ok(JsonVal::Obj(vec![
+                    ("ok".to_string(), JsonVal::Bool(true)),
+                    ("tree".to_string(), tree.to_json_val()),
+                ]))
+            }
+            "lunasense_dfa_mask" => {
+                let agent_id = args.get_str("agent_id").ok_or("missing `agent_id`")?;
+                let state = args
+                    .get_str("state")
+                    .and_then(ContractDfaState::from_label)
+                    .unwrap_or(ContractDfaState::FreeBody);
+                let prompt = args.get_str("prompt").unwrap_or("");
+                let recent = args.get_str("recent").unwrap_or("");
+                let epoch = args.get_i64("epoch").unwrap_or(0);
+
+                if let Some(ref eng_lock) = self.engine {
+                    let g = eng_lock.read().expect("engine read");
+                    let recent_toks = if recent.is_empty() {
+                        Vec::new()
+                    } else {
+                        g.tokenizer().encode(recent)
+                    };
+                    let dfa = self.space.compile_agent_dfa(
+                        agent_id,
+                        g.tokenizer(),
+                        g.tokenizer().vocab_size().clamp(256, VOCAB_200K_SIZE),
+                        Some(&*g),
+                        epoch,
+                    )?;
+                    let mut mask = VocabBitmask200k::new_empty();
+                    dfa.compute_allowed_vocab_bitmask(prompt, state, &recent_toks, &mut mask);
+                    Ok(JsonVal::Obj(vec![
+                        ("ok".to_string(), JsonVal::Bool(true)),
+                        (
+                            "allowed_count".to_string(),
+                            JsonVal::Num(mask.count_allowed() as f64),
+                        ),
+                        (
+                            "quarantined_count".to_string(),
+                            JsonVal::Num(dfa.quarantined_token_count() as f64),
+                        ),
+                        (
+                            "sample_allowed_ids".to_string(),
+                            JsonVal::Arr(
+                                mask.sample_allowed_ids(16)
+                                    .into_iter()
+                                    .map(|t| JsonVal::Num(t as f64))
+                                    .collect(),
+                            ),
+                        ),
+                    ]))
+                } else {
+                    let fallback_tok = SubwordTokenizer::new();
+                    let dfa = self.space.compile_agent_dfa(
+                        agent_id,
+                        &fallback_tok,
+                        fallback_tok.vocab_size().max(512),
+                        None,
+                        epoch,
+                    )?;
+                    let recent_toks = if recent.is_empty() {
+                        Vec::new()
+                    } else {
+                        fallback_tok.encode(recent)
+                    };
+                    let mut mask = VocabBitmask200k::new_empty();
+                    dfa.compute_allowed_vocab_bitmask(prompt, state, &recent_toks, &mut mask);
+                    Ok(JsonVal::Obj(vec![
+                        ("ok".to_string(), JsonVal::Bool(true)),
+                        (
+                            "allowed_count".to_string(),
+                            JsonVal::Num(mask.count_allowed() as f64),
+                        ),
+                        (
+                            "quarantined_count".to_string(),
+                            JsonVal::Num(dfa.quarantined_token_count() as f64),
+                        ),
+                    ]))
+                }
+            }
+            "space_what_if" => {
+                let change_str = args.get_str("change").ok_or("missing `change`")?;
+                let budget = args.get_u64("budget_tokens").unwrap_or(250) as usize;
+                let max_hops = args.get_u64("max_caller_hops").unwrap_or(3) as usize;
+                let cfg = WhatIfConfig {
+                    budget_tokens: budget,
+                    max_caller_hops: max_hops,
+                    include_direct_callees: true,
+                };
+                let change = HypotheticalChange::parse_cli_change(change_str);
+                let report = self.space.evaluate_what_if(&change, &cfg)?;
+                Ok(report.to_json_val())
+            }
             other => Err(format!("unknown MCP tool `{other}`")),
         }
     }
@@ -708,6 +850,21 @@ fn build_tools_list() -> JsonVal {
                 "lunasense_draft",
                 "Query < 5us G4 safety-gated Epistemic Push-MTP continuation from the loaded .lsidx index.",
                 &["prefix"],
+            ),
+            tool_descriptor(
+                "lunasense_graft",
+                "Synthesize a <= 128-node MTP x Lunasense Healed Lookahead GraftedDraftTree with 128-bit causal tree-attention masks in < 20us.",
+                &[],
+            ),
+            tool_descriptor(
+                "lunasense_dfa_mask",
+                "Evaluate the < 15us 25,000-byte ContractDecodingDfa allowed-vocabulary bitmask and negative anti-pheromone quarantine for an active agent lease.",
+                &["agent_id"],
+            ),
+            tool_descriptor(
+                "space_what_if",
+                "Run a non-destructive < 150us counterfactual What-If caller blast-radius & < 10us Minimal Unsatisfiable Core (MUC) analysis.",
+                &["change"],
             ),
         ]),
     )])

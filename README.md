@@ -1,8 +1,8 @@
 # Lunasense
 
-**Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm, and Integrated AgentGit Native Shared Space (`AgentGithub` unified) engine (`v0.4.0`, `#![forbid(unsafe_code)]`).**
+**Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm, and Integrated AgentGit Native Shared Space (`AgentGithub` unified) engine (`v0.5.0`, `#![forbid(unsafe_code)]`).**
 
-Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Claude Code, Gemini CLI, OpenAI Codex CLI, Cursor). Built in `0`-dependency Pure Rust (`edition = "2021"`, `rust-version = "1.80"`), Lunasense unifies three deterministic acceleration layers in a single binary:
+Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Claude Code, Gemini CLI, OpenAI Codex CLI, Cursor). Built in `0`-dependency Pure Rust (`edition = "2021"`, `rust-version = "1.80"`), Lunasense unifies four deterministic acceleration layers in a single binary:
 
 1. **Epistemic Push-MTP Engine (`src/oracle.rs`, `src/suffix.rs`, `src/gate.rs`)**:
    - Packed `u24` Reversed-Context Suffix Index (`~8.13 B/token`) + **1-Token BPE Subword Boundary Healing** (`21.9% → 92.1%` arbitrary-cursor hit rate = **`4.21×`**).
@@ -17,6 +17,11 @@ Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Clau
    - **1-Hop Receptive-Field Focus & Targeted Delta Events**: Delivers only owned contracts + 1-hop neighbor contracts (`~86.4%` prompt context reduction per agent) and routes mid-flight `propose_contract_delta` notifications strictly to 1-hop dependent workers.
    - **Zero-Worktree Git Object Staging + Single-Pass Wave Synthesis**: Writes parallel agent artifacts directly to Git's content-addressable object store (`git hash-object -w`, `refs/lunasense/space/*` & `refs/agh/swarm/state` mirror), synthesizes all $N$ workers in memory via `git update-index --index-info` + `git merge-tree --write-tree` (**`9.43×–42.50×` faster** than `git worktree` + sequential PR merges), runs fail-closed clean-room verification, and pinpoints culprit agents on compile failure with automatic ACO anti-pheromone deposition.
    - **Native MCP JSON-RPC 2.0 Server (`lunasense mcp serve`) & HTTP `/space/*` Daemon**: Connects multiple Claude Code, Gemini CLI, Cursor, and Codex sessions simultaneously (`lunasense space setup` writes `.mcp.json` and `.gemini/settings.json`).
+4. **Babelea-Fusion Decoder & Pre-Gate Layer (`v0.5.0`, `src/bvocab.rs`, `src/graft.rs`, `src/dfa.rs`, `src/blast.rs`, `crates/lunasense-ffi`)**:
+   - **`.bvocab` Shared-BPE Codec & `VocabBridge`**: Format-compatible Babelea `.bvocab` v1 (`BVOC\x00\x01\x00\x00`) Byte-Level BPE reader/builder enabling `0 ns` shared-token-space indexing and dynamic cross-vocabulary bridging.
+   - **`MTP × Lunasense` Healed Lookahead Tree Grafting (`< 20 µs`)**: Grafts short-horizon neural MTP branches (`1..=4` tokens) with BPE-healed `u24` suffix continuations into a `<= 128`-node `GraftedDraftTree` + `128`-bit causal tree-attention mask (`POST /graft-bin` binary IPC, `lunasense graft`, MCP `lunasense_graft`, & opt-in C-ABI `crates/lunasense-ffi`).
+   - **`25,000B` Contract Bitmask DFA & Negative Anti-Pheromone Quarantine (`< 15 µs`)**: Precompiles active `AgentFocusPacket` contracts into `[u64; 3125]` (`VocabBitmask200k`) while bit-clearing superseded and ACO anti-pheromone-penalized tokens (`lunasense dfa-mask`, MCP `lunasense_dfa_mask`).
+   - **Sub-150 µs `SymbolMaskBank` Counterfactual What-If & Sub-10 µs UNSAT Pre-Gate**: Rejects MUC-violating contract deltas fail-closed before sibling mailbox pollution, propagates `1..=3`-hop blast-radius alerts (`SymbolMaskBank::Inline512` / `Tiled`), auto-spawns repair `SpaceIntent`s for unleased files, and blocks conflicting wave merges before cleanroom `rustc` (`lunasense space what-if`, MCP `space_what_if`).
 
 ## Empirical Benchmark Summary
 
@@ -48,7 +53,7 @@ Lunasense sits in front of commercial cloud LLM APIs and MCP coding agents (Clau
 ## Quick Start
 
 ```bash
-# Verify zero external dependencies & run all 12 E2E integration suites
+# Verify zero external dependencies & run all 22 E2E integration suites
 cargo tree --prefix none
 cargo test --all-targets
 

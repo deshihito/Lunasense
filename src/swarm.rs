@@ -215,6 +215,12 @@ impl StigmergicBlackboard {
         }
     }
 
+    /// Inspect raw [`PheromoneEntry`] (`tau` and `anti_eta`) for `span_id`, if tracked.
+    #[inline]
+    pub fn pheromone_entry(&self, span_id: u64) -> Option<PheromoneEntry> {
+        self.pheromones.get(&span_id).copied()
+    }
+
     /// Effective pheromone weight for `span_id`.
     #[inline]
     pub fn span_weight(&self, span_id: u64) -> f64 {

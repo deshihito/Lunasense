@@ -4,8 +4,15 @@
 //! synthesis, atomic `git update-ref --stdin` transactions, and fail-closed clean-room verification
 //! gates) directly into `Lunasense`'s Stigmergic Epistemic Swarm Engine.
 
+use crate::blast::{
+    analyze_counterfactual_what_if, extract_constraints_from_source, extract_minimal_unsat_core,
+    BlastRadiusReport, CounterfactualWorkspace, HypotheticalChange, WhatIfConfig,
+};
+use crate::dfa::{ContractDecodingDfa, DEFAULT_BAN_ANTI_ETA};
 use crate::json::JsonVal;
 use crate::swarm::{extract_primary_symbol, ContractCrystal, SwarmCoordinator, SwarmModuleSpec};
+use crate::tokenizer::Tokenizer;
+use crate::LunasenseEngine;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -232,6 +239,27 @@ pub struct WaveIntegrationReport {
     pub elapsed_ms: f64,
 }
 
+/// Outcome of [`AgentGitSpace::propose_contract_delta_checked`] (`SPEC_V0_5_0` §6.3).
+#[derive(Clone, Debug)]
+pub enum DeltaDisposition {
+    /// Rejected fail-closed in `< 10 µs` due to a Minimal Unsatisfiable Core violation (`0` sibling pollution).
+    RejectedUnsat {
+        /// Canonical `[UNSAT #cA vs #cB]` proof traces.
+        muc_traces: Vec<String>,
+        /// Elapsed verification latency in microseconds.
+        elapsed_micros: u64,
+    },
+    /// Contract updated, `1..=3`-hop leased workers alerted, and unleased impacted files queued as `SpaceIntent`s.
+    Applied {
+        /// Sorted list of notified leased worker agent IDs (`1..=3` hops).
+        notified_agents: Vec<String>,
+        /// Newly spawned `SpaceIntent` IDs for unleased impacted files.
+        spawned_repair_intents: Vec<u64>,
+        /// Computed counterfactual blast-radius report.
+        blast_report: BlastRadiusReport,
+    },
+}
+
 /// Benchmark metrics comparing N-agent `git worktree` sequential merges vs [`AgentGitSpace`].
 #[derive(Clone, Debug)]
 pub struct SpaceBenchReport {
@@ -263,6 +291,7 @@ struct SpaceInner {
     oracle_slots: HashMap<String, DeferredOracleSlot>,
     intents: Vec<SpaceIntent>,
     agent_mailboxes: HashMap<String, Vec<SpaceEvent>>,
+    spec_constraints: Vec<(String, String)>,
     hook_audit_log: Vec<String>,
     completed_waves: u64,
 }
@@ -879,6 +908,323 @@ impl AgentGitSpace {
         Ok(notified_agents)
     }
 
+    /// Pin a formal workspace specification constraint (e.g. `"MAX_TIMEOUT_MS <= 500"`,
+    /// `"RETRY_LIMIT in 1..=5"`, or `"DEADLINE_B - DEADLINE_A >= 10"`) enforced across deltas & wave merges.
+    pub fn register_spec_constraint(
+        &self,
+        module_id: &str,
+        statement: &str,
+    ) -> Result<usize, String> {
+        let clean = statement.trim();
+        if clean.is_empty() {
+            return Err("constraint statement cannot be empty".to_string());
+        }
+        let (atoms, diffs, _) = extract_constraints_from_source(clean, 1, 0, i16::MAX);
+        if atoms.is_empty() && diffs.is_empty() {
+            return Err(format!(
+                "could not parse algebraic or range constraint from `{clean}`"
+            ));
+        }
+        let count = {
+            let mut g = self.inner.write().expect("space write");
+            g.spec_constraints
+                .push((module_id.trim().to_string(), clean.to_string()));
+            g.spec_constraints.len()
+        };
+        self.dispatch_hook("on_constraint_registered", module_id, clean);
+        Ok(count)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn collect_workspace_sources_for_blast(
+        &self,
+    ) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let mut file_map: HashMap<String, String> = HashMap::new();
+        collect_tracked_rust_sources(&self.repo_root, &self.repo_root, &mut file_map);
+
+        let (staged_overlays, contract_decls, extra_specs) = {
+            let g = self.inner.read().expect("space read");
+            let mut overlays = Vec::new();
+            for lease in g.leases_by_agent.values() {
+                for (rel_path, blob_oid) in &lease.staged_blobs {
+                    overlays.push((rel_path.clone(), blob_oid.clone()));
+                }
+            }
+            let mut cdecls = String::new();
+            for c in g.contracts_by_symbol.values() {
+                cdecls.push_str(&c.signature);
+                if !c.signature.trim_end().ends_with(';') && !c.signature.contains('{') {
+                    cdecls.push(';');
+                }
+                cdecls.push('\n');
+            }
+            (overlays, cdecls, g.spec_constraints.clone())
+        };
+
+        for (rel_path, blob_oid) in staged_overlays {
+            if let Ok(raw) = run_git(&self.repo_root, &["cat-file", "-p", &blob_oid], None) {
+                file_map.insert(rel_path, raw);
+            }
+        }
+        if !contract_decls.is_empty() {
+            file_map
+                .entry("__crystallized_contracts__.rs".to_string())
+                .or_insert(contract_decls);
+        }
+
+        let mut files: Vec<(String, String)> = file_map.into_iter().collect();
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        (files, extra_specs)
+    }
+
+    /// Run a non-destructive `< 150 µs` counterfactual What-If blast-radius & `< 10 µs` MUC analysis
+    /// over tracked repository sources, staged worker blobs, and pinned `AgentGitSpace` constraints.
+    pub fn evaluate_what_if(
+        &self,
+        change: &HypotheticalChange,
+        cfg: &WhatIfConfig,
+    ) -> Result<BlastRadiusReport, String> {
+        let (files, extra_specs) = self.collect_workspace_sources_for_blast();
+        let ws = CounterfactualWorkspace::from_source_files(&files, &extra_specs);
+        Ok(analyze_counterfactual_what_if(&ws, change, cfg))
+    }
+
+    /// Pre-flight MUC & multi-hop What-If gated variant of [`Self::propose_contract_delta`]:
+    /// - Rejects fail-closed (`DeltaDisposition::RejectedUnsat`) in `< 10 µs` if any MUC is violated.
+    /// - Alerts `1..=3`-hop transitively affected leased workers with a packed `BlastRadiusReport`.
+    /// - Automatically spawns `IntentStatus::Open` `SpaceIntent`s for unleased impacted files.
+    pub fn propose_contract_delta_checked(
+        &self,
+        agent_id: &str,
+        symbol: &str,
+        new_signature: &str,
+        added_constraints: Vec<String>,
+        cfg: &WhatIfConfig,
+        auto_spawn_repair_intents: bool,
+    ) -> Result<DeltaDisposition, String> {
+        {
+            let g = self.inner.read().expect("space read");
+            let Some(lease) = g.leases_by_agent.get(agent_id) else {
+                return Err(format!("agent `{agent_id}` does not hold an active lease"));
+            };
+            if !lease.owned_symbols.is_empty() && !lease.owned_symbols.iter().any(|s| s == symbol) {
+                return Err(format!(
+                    "agent `{agent_id}` (module `{}`) does not own symbol `{symbol}`",
+                    lease.module_id
+                ));
+            }
+        }
+
+        let change = HypotheticalChange::MutateSymbolSignature {
+            symbol: symbol.to_string(),
+            new_signature: new_signature.trim().to_string(),
+            added_constraints,
+        };
+        let blast_report = self.evaluate_what_if(&change, cfg)?;
+        if blast_report.has_violations() {
+            let muc_traces: Vec<String> = blast_report
+                .violated_mucs
+                .iter()
+                .map(|m| m.trace.clone())
+                .collect();
+            self.penalize_conflicts(&[agent_id.to_string()], &muc_traces.join("; "));
+            return Ok(DeltaDisposition::RejectedUnsat {
+                muc_traces,
+                elapsed_micros: blast_report.elapsed_micros,
+            });
+        }
+
+        let mut notified_set: HashSet<String> = self
+            .propose_contract_delta(agent_id, symbol, new_signature)?
+            .into_iter()
+            .collect();
+        let mut spawned_repair_intents = Vec::new();
+
+        {
+            let mut g = self.inner.write().expect("space write");
+            let mut leased_path_owners: HashMap<String, String> = HashMap::new();
+            for (aid, l) in &g.leases_by_agent {
+                for fp in &l.file_paths {
+                    leased_path_owners.insert(fp.clone(), aid.clone());
+                }
+            }
+
+            let mut unleased_files = Vec::new();
+            for fp in &blast_report.affected_files {
+                if fp == "__crystallized_contracts__.rs" {
+                    continue;
+                }
+                if let Some(holder) = leased_path_owners.get(fp) {
+                    if holder != agent_id && notified_set.insert(holder.clone()) {
+                        let seq = g.next_event_seq;
+                        g.next_event_seq += 1;
+                        g.agent_mailboxes
+                            .entry(holder.clone())
+                            .or_default()
+                            .push(SpaceEvent {
+                                seq,
+                                kind: "blast_radius_alert".to_string(),
+                                source: agent_id.to_string(),
+                                subject: symbol.to_string(),
+                                detail: blast_report.packed_impact_summary.clone(),
+                            });
+                    }
+                } else if auto_spawn_repair_intents && !unleased_files.contains(fp) {
+                    unleased_files.push(fp.clone());
+                }
+            }
+
+            for fp in unleased_files {
+                let already_open = g
+                    .intents
+                    .iter()
+                    .any(|it| it.status == IntentStatus::Open && it.target_paths.contains(&fp));
+                if !already_open {
+                    let iid = g.next_intent_id;
+                    g.next_intent_id += 1;
+                    g.intents.push(SpaceIntent {
+                        intent_id: iid,
+                        title: format!("Adapt `{fp}` to `{symbol}` signature delta"),
+                        module_id: format!("repair_{iid}"),
+                        target_paths: vec![fp],
+                        owned_symbols: Vec::new(),
+                        status: IntentStatus::Open,
+                        assignee: None,
+                    });
+                    spawned_repair_intents.push(iid);
+                }
+            }
+        }
+
+        let mut notified_agents: Vec<String> = notified_set.into_iter().collect();
+        notified_agents.sort_unstable();
+        Ok(DeltaDisposition::Applied {
+            notified_agents,
+            spawned_repair_intents,
+            blast_report,
+        })
+    }
+
+    /// Compile a zero-allocation `25,000`-byte [`ContractDecodingDfa`] tailored to `agent_id`'s
+    /// active lease (`owned_contracts` + `1`-hop `neighbor_contracts` + ACO negative quarantine).
+    pub fn compile_agent_dfa<T: Tokenizer>(
+        &self,
+        agent_id: &str,
+        tokenizer: &T,
+        decoder_vocab_size: usize,
+        engine: Option<&LunasenseEngine<T>>,
+        current_epoch: i64,
+    ) -> Result<ContractDecodingDfa, String> {
+        let (owned_sigs, neighbor_sigs, literals) = {
+            let g = self.inner.read().expect("space read");
+            let Some(lease) = g.leases_by_agent.get(agent_id) else {
+                return Err(format!("no active lease for agent `{agent_id}`"));
+            };
+            let mut owned = Vec::new();
+            let mut ref_idents: HashSet<String> = HashSet::new();
+            for sym in &lease.owned_symbols {
+                if let Some(c) = g.contracts_by_symbol.get(sym) {
+                    for id in scan_identifiers(&c.signature) {
+                        if id != c.symbol {
+                            ref_idents.insert(id);
+                        }
+                    }
+                    owned.push(c.signature.clone());
+                }
+            }
+            for imp in &lease.subscribed_imports {
+                ref_idents.insert(imp.clone());
+                for id in scan_identifiers(imp) {
+                    ref_idents.insert(id);
+                }
+            }
+            let mut neighbors = Vec::new();
+            for (sym, cand) in &g.contracts_by_symbol {
+                if cand.module_id != lease.module_id
+                    && (ref_idents.contains(sym)
+                        || lease.subscribed_imports.contains(&cand.module_id))
+                {
+                    neighbors.push(cand.signature.clone());
+                }
+            }
+            let mut lits = Vec::new();
+            for (_, stmt) in &g.spec_constraints {
+                for tok in stmt.split_whitespace() {
+                    let clean =
+                        tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-');
+                    if !clean.is_empty() && clean.chars().any(|c| c.is_ascii_digit()) {
+                        lits.push(clean.to_string());
+                    }
+                }
+            }
+            (owned, neighbors, lits)
+        };
+
+        let focus_stub = AgentFocusPacket {
+            fencing_token: 0,
+            wave_id: 0,
+            base_commit: String::new(),
+            module_id: String::new(),
+            file_paths: Vec::new(),
+            owned_contracts: owned_sigs
+                .into_iter()
+                .map(|sig| ContractCrystal {
+                    crystal_id: 0,
+                    symbol: extract_primary_symbol(&sig),
+                    module_id: String::new(),
+                    probe_prefix: sig.clone(),
+                    continuation: String::new(),
+                    signature: sig,
+                    quorum_posterior: 1.0,
+                    pheromone_mass: 4.0,
+                    matched_suffix_len: 8,
+                })
+                .collect(),
+            neighbor_contracts: neighbor_sigs
+                .into_iter()
+                .map(|sig| ContractCrystal {
+                    crystal_id: 0,
+                    symbol: extract_primary_symbol(&sig),
+                    module_id: "neighbor".to_string(),
+                    probe_prefix: sig.clone(),
+                    continuation: String::new(),
+                    signature: sig,
+                    quorum_posterior: 1.0,
+                    pheromone_mass: 4.0,
+                    matched_suffix_len: 8,
+                })
+                .collect(),
+            neighbor_modules: Vec::new(),
+            rendered_prompt: String::new(),
+        };
+
+        let sw_opt = self.swarm.read().expect("swarm read").clone();
+        if let Some(sw) = sw_opt {
+            let bb = sw.blackboard().read().expect("bb read");
+            Ok(ContractDecodingDfa::from_focus_and_engine(
+                tokenizer,
+                decoder_vocab_size,
+                &focus_stub,
+                &literals,
+                engine,
+                Some(&*bb),
+                current_epoch,
+                DEFAULT_BAN_ANTI_ETA,
+            ))
+        } else {
+            Ok(ContractDecodingDfa::from_focus_and_engine(
+                tokenizer,
+                decoder_vocab_size,
+                &focus_stub,
+                &literals,
+                engine,
+                None,
+                current_epoch,
+                DEFAULT_BAN_ANTI_ETA,
+            ))
+        }
+    }
+
     /// Drain pending 1-hop events for `agent_id`.
     pub fn poll_agent_events(&self, agent_id: &str) -> Vec<SpaceEvent> {
         let mut g = self.inner.write().expect("space write");
@@ -1128,6 +1474,75 @@ impl AgentGitSpace {
                 .ok_or("empty merge-tree output")?
                 .trim()
                 .to_string();
+        }
+
+        // Sub-50 µs Epistemic UNSAT Pre-Gate across staged worker blobs & pinned workspace invariants
+        {
+            let pinned_specs = self
+                .inner
+                .read()
+                .expect("space read")
+                .spec_constraints
+                .clone();
+            let mut wave_atoms = Vec::new();
+            let mut wave_diffs = Vec::new();
+            let mut atom_owner: HashMap<u32, String> = HashMap::new();
+            let mut next_aid = 1u32;
+
+            for (_, stmt) in &pinned_specs {
+                let (a, d, nxt) = extract_constraints_from_source(stmt, next_aid, 0, i16::MAX);
+                next_aid = nxt;
+                wave_atoms.extend(a);
+                wave_diffs.extend(d);
+            }
+            for (agent_id, _, blobs) in &staged_workers {
+                for (_, blob_oid) in blobs {
+                    if let Ok(src) = run_git(&self.repo_root, &["cat-file", "-p", blob_oid], None) {
+                        let start_id = next_aid;
+                        let (a, d, nxt) =
+                            extract_constraints_from_source(&src, next_aid, 0, i16::MAX);
+                        for id in start_id..nxt {
+                            atom_owner.insert(id, agent_id.clone());
+                        }
+                        next_aid = nxt;
+                        wave_atoms.extend(a);
+                        wave_diffs.extend(d);
+                    }
+                }
+            }
+            if (!wave_atoms.is_empty() || !wave_diffs.is_empty())
+                && (!pinned_specs.is_empty() || staged_workers.len() >= 2)
+            {
+                if let Some(muc) = extract_minimal_unsat_core(&wave_atoms, &wave_diffs) {
+                    let mut culprits = Vec::new();
+                    for cid in &muc.atom_ids {
+                        if let Some(owner) = atom_owner.get(cid) {
+                            if !culprits.contains(owner) {
+                                culprits.push(owner.clone());
+                            }
+                        }
+                    }
+                    if culprits.is_empty() {
+                        culprits.clone_from(&integrated_agents);
+                    }
+                    culprits.sort_unstable();
+                    let diag = format!("epistemic UNSAT pre-gate failed: {}", muc.trace);
+                    self.penalize_conflicts(&culprits, &diag);
+                    self.record_lineage_ref(wave_id, false, &final_tree, &diag)?;
+                    return Ok(WaveIntegrationReport {
+                        wave_id,
+                        passed: false,
+                        target_ref,
+                        base_commit: live_head,
+                        merged_tree_oid: Some(final_tree),
+                        promoted_commit_oid: None,
+                        integrated_agents,
+                        culprit_agents: culprits,
+                        diagnostic: diag,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+            }
         }
 
         let mut verify_output = String::from("verification skipped (no verify_cmd)");
@@ -1688,6 +2103,20 @@ impl AgentGitSpace {
                             .collect(),
                     ),
                 ),
+                (
+                    "spec_constraints".to_string(),
+                    JsonVal::Arr(
+                        g.spec_constraints
+                            .iter()
+                            .map(|(m, s)| {
+                                JsonVal::Obj(vec![
+                                    ("module_id".to_string(), JsonVal::Str(m.clone())),
+                                    ("statement".to_string(), JsonVal::Str(s.clone())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ])
             .to_json_string()
         };
@@ -1830,7 +2259,38 @@ impl AgentGitSpace {
                 );
             }
         }
+        if let Some(sarr) = parsed.get("spec_constraints").and_then(JsonVal::as_arr) {
+            g.spec_constraints.clear();
+            for item in sarr {
+                let m = item.get_str("module_id").unwrap_or_default().to_string();
+                let s = item.get_str("statement").unwrap_or_default().to_string();
+                if !s.is_empty() {
+                    g.spec_constraints.push((m, s));
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+fn collect_tracked_rust_sources(root: &Path, cur: &Path, out: &mut HashMap<String, String>) {
+    let Ok(rd) = fs::read_dir(cur) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for ep in entries {
+        let name = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if ep.is_dir() {
+            collect_tracked_rust_sources(root, &ep, out);
+        } else if ep.extension().and_then(|s| s.to_str()) == Some("rs") {
+            if let (Ok(rel), Ok(txt)) = (ep.strip_prefix(root), fs::read_to_string(&ep)) {
+                out.insert(rel.to_string_lossy().replace('\\', "/"), txt);
+            }
+        }
     }
 }
 

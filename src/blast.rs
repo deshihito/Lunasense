@@ -1,0 +1,1659 @@
+//! Sub-10 µs Difference-Logic / Allen-Interval UNSAT & Minimal Unsatisfiable Core (MUC) Solver
+//! paired with a Sub-150 µs Tiled Bit-Parallel (`SymbolMaskBank`) Counterfactual What-If
+//! Blast-Radius Calculator (`SPEC_V0_5_0` §6).
+
+use crate::bvocab::fnv1a_64_raw;
+use crate::json::JsonVal;
+use crate::swarm::extract_primary_symbol;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+/// Maximum distinct variables per neighborhood Bellman-Ford difference-logic solve (`0` heap allocs).
+pub const MAX_NEIGHBORHOOD_VARS: usize = 256;
+
+/// Inline stack fast-path bitset capacity (`8 * 64 = 512` symbols).
+pub const INLINE_BITSET_SYMBOLS: usize = 512;
+
+/// Minimum clamped output token budget for [`BlastRadiusReport::packed_impact_summary`].
+pub const MIN_WHAT_IF_BUDGET_TOKENS: usize = 100;
+
+/// Maximum clamped output token budget for [`BlastRadiusReport::packed_impact_summary`].
+pub const MAX_WHAT_IF_BUDGET_TOKENS: usize = 500;
+
+/// Built-in property ID representing a public function's parameter arity.
+pub const PROP_SIGNATURE_ARITY: u16 = 0xFF01;
+
+const FLAG_MIN_EXCLUSIVE: u8 = 1 << 0;
+const FLAG_MAX_EXCLUSIVE: u8 = 1 << 1;
+
+#[inline]
+fn fnv1a_32(s: &str) -> u32 {
+    let h = fnv1a_64_raw(s.trim().as_bytes());
+    ((h >> 32) as u32) ^ (h as u32)
+}
+
+/// Comparison operator encoded inside a 24-byte [`TypedConstraintAtom`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintOp {
+    /// Exact equality (`x == v`).
+    Eq = 0,
+    /// Point inequality exclusion (`x != v`).
+    Ne = 1,
+    /// Inclusive upper bound (`x <= v`).
+    Le = 2,
+    /// Strict upper bound (`x < v`).
+    Lt = 3,
+    /// Inclusive lower bound (`x >= v`).
+    Ge = 4,
+    /// Strict lower bound (`x > v`).
+    Gt = 5,
+    /// Bounded interval (`val_min <= x <= val_max`).
+    InRange = 6,
+}
+
+/// 24-byte fixed-width typed constraint atom (`#[repr(C)]`) active on `[valid_from_epoch, valid_to_epoch)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypedConstraintAtom {
+    /// Monotonic atom / clause identifier (`#c<atom_id>`).
+    pub atom_id: u32,
+    /// 32-bit FNV-1a hash of normalized subject identifier.
+    pub subj_hash32: u32,
+    /// 16-bit property identifier (`0` for scalar constant/variable, or hashed attribute).
+    pub prop_id: u16,
+    /// Relational operator.
+    pub op: ConstraintOp,
+    /// Exclusivity bitflags (`FLAG_MIN_EXCLUSIVE | FLAG_MAX_EXCLUSIVE`).
+    pub flags: u8,
+    /// Lower numeric bound (`f32::NEG_INFINITY` when unbounded below).
+    pub val_min: f32,
+    /// Upper numeric bound (`f32::INFINITY` when unbounded above).
+    pub val_max: f32,
+    /// Inclusive start epoch (`i16::MIN` = unbounded past).
+    pub valid_from_epoch: i16,
+    /// Exclusive end epoch (`i16::MAX` = currently active).
+    pub valid_to_epoch: i16,
+}
+
+impl TypedConstraintAtom {
+    /// Construct an always-active scalar constraint on `subject` (`[i16::MIN, i16::MAX)`).
+    pub fn active_scalar(atom_id: u32, subject: &str, op: ConstraintOp, a: f32, b: f32) -> Self {
+        Self::with_epochs(atom_id, fnv1a_32(subject), 0, op, a, b, i16::MIN, i16::MAX)
+    }
+
+    /// Construct a constraint atom with explicit subject hash, property ID, and epoch window.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn with_epochs(
+        atom_id: u32,
+        subj_hash32: u32,
+        prop_id: u16,
+        op: ConstraintOp,
+        a: f32,
+        b: f32,
+        valid_from_epoch: i16,
+        valid_to_epoch: i16,
+    ) -> Self {
+        let (val_min, val_max, flags) = match op {
+            ConstraintOp::Eq | ConstraintOp::Ne => (a, a, 0),
+            ConstraintOp::Le => (f32::NEG_INFINITY, a, 0),
+            ConstraintOp::Lt => (f32::NEG_INFINITY, a, FLAG_MAX_EXCLUSIVE),
+            ConstraintOp::Ge => (a, f32::INFINITY, 0),
+            ConstraintOp::Gt => (a, f32::INFINITY, FLAG_MIN_EXCLUSIVE),
+            ConstraintOp::InRange => (a, b, 0),
+        };
+        Self {
+            atom_id,
+            subj_hash32,
+            prop_id,
+            op,
+            flags,
+            val_min,
+            val_max,
+            valid_from_epoch,
+            valid_to_epoch,
+        }
+    }
+}
+
+/// Difference-logic edge `x_u - x_v <= max_diff` active on `[valid_from_epoch, valid_to_epoch)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DifferenceConstraint {
+    /// Monotonic atom / clause identifier (`#c<atom_id>`).
+    pub atom_id: u32,
+    /// Left variable hash `u` in `x_u - x_v <= max_diff`.
+    pub var_u: u32,
+    /// Right variable hash `v` in `x_u - x_v <= max_diff`.
+    pub var_v: u32,
+    /// Maximum permitted difference `c`.
+    pub max_diff: f32,
+    /// Inclusive start epoch.
+    pub valid_from_epoch: i16,
+    /// Exclusive end epoch.
+    pub valid_to_epoch: i16,
+}
+
+impl DifferenceConstraint {
+    /// Construct an always-active difference constraint `var_u - var_v <= max_diff`.
+    pub fn active(atom_id: u32, var_u_name: &str, var_v_name: &str, max_diff: f32) -> Self {
+        Self {
+            atom_id,
+            var_u: fnv1a_32(var_u_name),
+            var_v: fnv1a_32(var_v_name),
+            max_diff,
+            valid_from_epoch: i16::MIN,
+            valid_to_epoch: i16::MAX,
+        }
+    }
+}
+
+/// Classification of an unsatisfiability witness.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnsatKind {
+    /// Single-valued functional attribute has disjoint numeric bounds or an `Ne` point clash
+    /// on an overlapping Allen temporal window `[overlap_from_epoch, overlap_to_epoch)`.
+    DisjointValueInterval {
+        /// Subject hash.
+        subj_hash32: u32,
+        /// Property ID.
+        prop_id: u16,
+        /// Inclusive overlap start epoch.
+        overlap_from_epoch: i16,
+        /// Exclusive overlap end epoch.
+        overlap_to_epoch: i16,
+    },
+    /// Difference-logic graph (`x_u - x_v <= c`) contains a negative-weight directed cycle.
+    NegativeDifferenceCycle {
+        /// Total negative weight around the elementary cycle.
+        cycle_weight: f64,
+        /// Inclusive overlap start epoch.
+        overlap_from_epoch: i16,
+        /// Exclusive overlap end epoch.
+        overlap_to_epoch: i16,
+    },
+}
+
+/// Witness returned when [`check_neighborhood_satisfiability`] detects an inconsistency.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsatWitness {
+    /// Algebraic cause of unsatisfiability.
+    pub kind: UnsatKind,
+    /// Conflicting `atom_id`s witnessing unsatisfiability.
+    pub witness_atom_ids: Vec<u32>,
+}
+
+/// Outcome of `< 10 µs` neighborhood satisfiability checking.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SatResult {
+    /// All constraints are mutually satisfiable across every epoch.
+    Sat,
+    /// Unsatisfiable; carries witness atoms and overlap metadata.
+    Unsat(UnsatWitness),
+}
+
+impl SatResult {
+    /// Returns `true` iff satisfiable.
+    #[inline]
+    pub const fn is_sat(&self) -> bool {
+        matches!(self, Self::Sat)
+    }
+
+    /// Returns `true` iff unsatisfiable.
+    #[inline]
+    pub const fn is_unsat(&self) -> bool {
+        matches!(self, Self::Unsat(_))
+    }
+}
+
+/// Irreducible Minimal Unsatisfiable Core (`[UNSAT #c14 vs #c88]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MinimalUnsatCore {
+    /// Irreducible conflicting `atom_id`s in ascending order.
+    pub atom_ids: Vec<u32>,
+    /// Algebraic contradiction category.
+    pub kind: UnsatKind,
+    /// Canonical proof trace (`[UNSAT #c14 vs #c88]`).
+    pub trace: String,
+}
+
+fn intervals_conflict(a: &TypedConstraintAtom, b: &TypedConstraintAtom) -> Option<(i16, i16)> {
+    if a.subj_hash32 != b.subj_hash32 || a.prop_id != b.prop_id {
+        return None;
+    }
+    let ov_from = a.valid_from_epoch.max(b.valid_from_epoch);
+    let ov_to = a.valid_to_epoch.min(b.valid_to_epoch);
+    if ov_from >= ov_to {
+        return None;
+    }
+
+    match (a.op, b.op) {
+        (ConstraintOp::Ne, ConstraintOp::Ne) => None,
+        (ConstraintOp::Ne, _) => {
+            if a.val_min == b.val_min
+                && a.val_min == b.val_max
+                && (b.flags & (FLAG_MIN_EXCLUSIVE | FLAG_MAX_EXCLUSIVE)) == 0
+            {
+                Some((ov_from, ov_to))
+            } else {
+                None
+            }
+        }
+        (_, ConstraintOp::Ne) => {
+            if b.val_min == a.val_min
+                && b.val_min == a.val_max
+                && (a.flags & (FLAG_MIN_EXCLUSIVE | FLAG_MAX_EXCLUSIVE)) == 0
+            {
+                Some((ov_from, ov_to))
+            } else {
+                None
+            }
+        }
+        _ => {
+            let (lo, lo_excl) = if a.val_min > b.val_min {
+                (a.val_min, (a.flags & FLAG_MIN_EXCLUSIVE) != 0)
+            } else if b.val_min > a.val_min {
+                (b.val_min, (b.flags & FLAG_MIN_EXCLUSIVE) != 0)
+            } else {
+                (a.val_min, ((a.flags | b.flags) & FLAG_MIN_EXCLUSIVE) != 0)
+            };
+
+            let (hi, hi_excl) = if a.val_max < b.val_max {
+                (a.val_max, (a.flags & FLAG_MAX_EXCLUSIVE) != 0)
+            } else if b.val_max < a.val_max {
+                (b.val_max, (b.flags & FLAG_MAX_EXCLUSIVE) != 0)
+            } else {
+                (a.val_max, ((a.flags | b.flags) & FLAG_MAX_EXCLUSIVE) != 0)
+            };
+
+            if lo > hi || (lo == hi && (lo_excl || hi_excl)) {
+                Some((ov_from, ov_to))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Sub-10 µs stack-friendly Allen-Interval & Difference-Logic satisfiability checker.
+pub fn check_neighborhood_satisfiability(
+    atoms: &[TypedConstraintAtom],
+    diff_edges: &[DifferenceConstraint],
+) -> SatResult {
+    // 1. Pairwise & multi-way Allen temporal + numeric value-interval intersection check
+    for i in 0..atoms.len() {
+        for j in (i + 1)..atoms.len() {
+            if let Some((ov_from, ov_to)) = intervals_conflict(&atoms[i], &atoms[j]) {
+                return SatResult::Unsat(UnsatWitness {
+                    kind: UnsatKind::DisjointValueInterval {
+                        subj_hash32: atoms[i].subj_hash32,
+                        prop_id: atoms[i].prop_id,
+                        overlap_from_epoch: ov_from,
+                        overlap_to_epoch: ov_to,
+                    },
+                    witness_atom_ids: vec![atoms[i].atom_id, atoms[j].atom_id],
+                });
+            }
+        }
+    }
+
+    // Multi-way `Ne` exclusion against a pinched `[c, c]` bound formed by `x >= c` and `x <= c`
+    if atoms.len() >= 3 {
+        for ne_atom in atoms.iter().filter(|a| a.op == ConstraintOp::Ne) {
+            let target = ne_atom.val_min;
+            let mut lb_witness: Option<(&TypedConstraintAtom, i16, i16)> = None;
+            let mut ub_witness: Option<(&TypedConstraintAtom, i16, i16)> = None;
+            for other in atoms {
+                if other.op == ConstraintOp::Ne
+                    || other.subj_hash32 != ne_atom.subj_hash32
+                    || other.prop_id != ne_atom.prop_id
+                {
+                    continue;
+                }
+                let f = ne_atom.valid_from_epoch.max(other.valid_from_epoch);
+                let t = ne_atom.valid_to_epoch.min(other.valid_to_epoch);
+                if f >= t {
+                    continue;
+                }
+                if other.val_min == target && (other.flags & FLAG_MIN_EXCLUSIVE) == 0 {
+                    lb_witness = Some((other, f, t));
+                }
+                if other.val_max == target && (other.flags & FLAG_MAX_EXCLUSIVE) == 0 {
+                    ub_witness = Some((other, f, t));
+                }
+            }
+            if let (Some((lb, f1, t1)), Some((ub, f2, t2))) = (lb_witness, ub_witness) {
+                let ov_f = f1.max(f2);
+                let ov_t = t1.min(t2);
+                if ov_f < ov_t {
+                    let mut w = vec![lb.atom_id, ub.atom_id, ne_atom.atom_id];
+                    w.dedup();
+                    return SatResult::Unsat(UnsatWitness {
+                        kind: UnsatKind::DisjointValueInterval {
+                            subj_hash32: ne_atom.subj_hash32,
+                            prop_id: ne_atom.prop_id,
+                            overlap_from_epoch: ov_f,
+                            overlap_to_epoch: ov_t,
+                        },
+                        witness_atom_ids: w,
+                    });
+                }
+            }
+        }
+    }
+
+    if diff_edges.is_empty() {
+        return SatResult::Sat;
+    }
+
+    // 2. Stack-allocated Bellman-Ford negative-cycle check on active epoch cutpoints
+    let mut cutpoints: [i16; 64] = [0; 64];
+    let mut cp_len = 0usize;
+    for e in diff_edges {
+        if e.valid_from_epoch < e.valid_to_epoch
+            && cp_len < 64
+            && !cutpoints[..cp_len].contains(&e.valid_from_epoch)
+        {
+            cutpoints[cp_len] = e.valid_from_epoch;
+            cp_len += 1;
+        }
+    }
+
+    let mut var_ids = [0u32; MAX_NEIGHBORHOOD_VARS];
+    let mut dist = [0.0_f64; MAX_NEIGHBORHOOD_VARS];
+    let mut pred_var = [usize::MAX; MAX_NEIGHBORHOOD_VARS];
+    let mut pred_edge = [usize::MAX; MAX_NEIGHBORHOOD_VARS];
+
+    for &probe_epoch in &cutpoints[..cp_len] {
+        let mut v_cnt = 0usize;
+        let mut map_var = |raw_v: u32| -> Option<usize> {
+            if let Some(pos) = var_ids[..v_cnt].iter().position(|&x| x == raw_v) {
+                return Some(pos);
+            }
+            if v_cnt >= MAX_NEIGHBORHOOD_VARS {
+                return None;
+            }
+            var_ids[v_cnt] = raw_v;
+            v_cnt += 1;
+            Some(v_cnt - 1)
+        };
+
+        // Collect active edges at `probe_epoch`: `x_u - x_v <= c` => edge `v -> u` with weight `c`
+        let mut active_indices: [usize; MAX_NEIGHBORHOOD_VARS] = [0; MAX_NEIGHBORHOOD_VARS];
+        let mut e_cnt = 0usize;
+        for (ei, e) in diff_edges.iter().enumerate() {
+            if e.valid_from_epoch <= probe_epoch
+                && probe_epoch < e.valid_to_epoch
+                && e_cnt < MAX_NEIGHBORHOOD_VARS
+                && map_var(e.var_u).is_some()
+                && map_var(e.var_v).is_some()
+            {
+                active_indices[e_cnt] = ei;
+                e_cnt += 1;
+            }
+        }
+        if v_cnt < 2 || e_cnt < 2 {
+            continue;
+        }
+
+        for i in 0..v_cnt {
+            dist[i] = 0.0;
+            pred_var[i] = usize::MAX;
+            pred_edge[i] = usize::MAX;
+        }
+
+        let mut last_updated = usize::MAX;
+        for _round in 0..v_cnt {
+            last_updated = usize::MAX;
+            for &ei in &active_indices[..e_cnt] {
+                let e = &diff_edges[ei];
+                let u = var_ids[..v_cnt].iter().position(|&x| x == e.var_u).unwrap();
+                let v = var_ids[..v_cnt].iter().position(|&x| x == e.var_v).unwrap();
+                let cand = dist[v] + (e.max_diff as f64);
+                if cand + 1e-9 < dist[u] {
+                    dist[u] = cand;
+                    pred_var[u] = v;
+                    pred_edge[u] = ei;
+                    last_updated = u;
+                }
+            }
+            if last_updated == usize::MAX {
+                break;
+            }
+        }
+
+        if last_updated != usize::MAX {
+            let mut enter = last_updated;
+            for _ in 0..v_cnt {
+                enter = pred_var[enter];
+            }
+            let mut cycle_atoms = Vec::new();
+            let mut cycle_w = 0.0_f64;
+            let mut ov_from = i16::MIN;
+            let mut ov_to = i16::MAX;
+            let mut cur = enter;
+            loop {
+                let ei = pred_edge[cur];
+                let e = &diff_edges[ei];
+                if !cycle_atoms.contains(&e.atom_id) {
+                    cycle_atoms.push(e.atom_id);
+                }
+                cycle_w += e.max_diff as f64;
+                ov_from = ov_from.max(e.valid_from_epoch);
+                ov_to = ov_to.min(e.valid_to_epoch);
+                cur = pred_var[cur];
+                if cur == enter || cycle_atoms.len() > v_cnt {
+                    break;
+                }
+            }
+            cycle_atoms.reverse();
+            return SatResult::Unsat(UnsatWitness {
+                kind: UnsatKind::NegativeDifferenceCycle {
+                    cycle_weight: cycle_w,
+                    overlap_from_epoch: ov_from,
+                    overlap_to_epoch: ov_to,
+                },
+                witness_atom_ids: cycle_atoms,
+            });
+        }
+    }
+
+    SatResult::Sat
+}
+
+/// Extract an irreducible [`MinimalUnsatCore`] (`[UNSAT #c14 vs #c88]`) via deletion minimization.
+pub fn extract_minimal_unsat_core(
+    atoms: &[TypedConstraintAtom],
+    diff_edges: &[DifferenceConstraint],
+) -> Option<MinimalUnsatCore> {
+    let SatResult::Unsat(initial) = check_neighborhood_satisfiability(atoms, diff_edges) else {
+        return None;
+    };
+
+    let mut active_ids: Vec<u32> = initial.witness_atom_ids;
+    active_ids.sort_unstable();
+    active_ids.dedup();
+
+    let mut idx = 0usize;
+    while idx < active_ids.len() && active_ids.len() > 1 {
+        let candidate_drop = active_ids[idx];
+        let sub_atoms: Vec<TypedConstraintAtom> = atoms
+            .iter()
+            .copied()
+            .filter(|a| active_ids.contains(&a.atom_id) && a.atom_id != candidate_drop)
+            .collect();
+        let sub_diffs: Vec<DifferenceConstraint> = diff_edges
+            .iter()
+            .copied()
+            .filter(|d| active_ids.contains(&d.atom_id) && d.atom_id != candidate_drop)
+            .collect();
+        if check_neighborhood_satisfiability(&sub_atoms, &sub_diffs).is_unsat() {
+            active_ids.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+
+    let formatted_ids: Vec<String> = active_ids.iter().map(|id| format!("#c{id}")).collect();
+    let trace = format!("[UNSAT {}]", formatted_ids.join(" vs "));
+    Some(MinimalUnsatCore {
+        atom_ids: active_ids,
+        kind: initial.kind,
+        trace,
+    })
+}
+
+/// Deterministic extractor parsing `const` bounds, `@invariant:` / `@constraint:` annotations, and
+/// algebraic inequalities (`A <= 100`, `A == 64`, `A != 0`, `A in 10..=50`, `X - Y <= 5`) from code or specs.
+pub fn extract_constraints_from_source(
+    source_text: &str,
+    mut next_atom_id: u32,
+    valid_from_epoch: i16,
+    valid_to_epoch: i16,
+) -> (Vec<TypedConstraintAtom>, Vec<DifferenceConstraint>, u32) {
+    let mut atoms = Vec::new();
+    let mut diffs = Vec::new();
+
+    for raw_line in source_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // 1. Explicit `@invariant:` or `@constraint:` lines (in comments or standalone spec statements)
+        let maybe_expr = if let Some(pos) = trimmed.find("@invariant:") {
+            Some(trimmed[pos + 11..].trim())
+        } else if let Some(pos) = trimmed.find("@constraint:") {
+            Some(trimmed[pos + 12..].trim())
+        } else if !trimmed.starts_with("//")
+            && !trimmed.starts_with("fn ")
+            && !trimmed.starts_with("pub fn ")
+            && !trimmed.starts_with("let ")
+            && !trimmed.starts_with("if ")
+            && !trimmed.starts_with("while ")
+            && !trimmed.starts_with("for ")
+            && !trimmed.contains('{')
+        {
+            // Direct standalone specification expression (e.g. `MAX_AGENTS <= 64`)
+            Some(trimmed.trim_end_matches(';').trim())
+        } else {
+            None
+        };
+
+        // 2. Rust `const IDENT: <num_ty> = <number>;`
+        if let Some(rest) = trimmed
+            .strip_prefix("pub const ")
+            .or_else(|| trimmed.strip_prefix("const "))
+        {
+            if let Some((lhs, rhs)) = rest.trim_end_matches(';').split_once('=') {
+                let ident = lhs.split(':').next().unwrap_or("").trim();
+                let val_clean = rhs.trim().replace('_', "");
+                if !ident.is_empty() {
+                    if let Ok(v) = val_clean.parse::<f32>() {
+                        atoms.push(TypedConstraintAtom::with_epochs(
+                            next_atom_id,
+                            fnv1a_32(ident),
+                            0,
+                            ConstraintOp::Eq,
+                            v,
+                            v,
+                            valid_from_epoch,
+                            valid_to_epoch,
+                        ));
+                        next_atom_id += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(expr) = maybe_expr else {
+            continue;
+        };
+        parse_single_constraint_expr(
+            expr,
+            &mut next_atom_id,
+            valid_from_epoch,
+            valid_to_epoch,
+            &mut atoms,
+            &mut diffs,
+        );
+    }
+
+    (atoms, diffs, next_atom_id)
+}
+
+fn parse_single_constraint_expr(
+    expr: &str,
+    next_atom_id: &mut u32,
+    valid_from: i16,
+    valid_to: i16,
+    atoms: &mut Vec<TypedConstraintAtom>,
+    diffs: &mut Vec<DifferenceConstraint>,
+) {
+    let clean = expr.trim().trim_end_matches(';').trim();
+    if clean.is_empty() {
+        return;
+    }
+
+    // Range syntax: `IDENT in A..=B`
+    if let Some((lhs, rhs)) = clean.split_once(" in ") {
+        if let Some((lo_s, hi_s)) = rhs.split_once("..=") {
+            if let (Ok(lo), Ok(hi)) = (
+                lo_s.trim().replace('_', "").parse::<f32>(),
+                hi_s.trim().replace('_', "").parse::<f32>(),
+            ) {
+                let (subj, prop) = split_subj_prop(lhs.trim());
+                atoms.push(TypedConstraintAtom::with_epochs(
+                    *next_atom_id,
+                    subj,
+                    prop,
+                    ConstraintOp::InRange,
+                    lo,
+                    hi,
+                    valid_from,
+                    valid_to,
+                ));
+                *next_atom_id += 1;
+                return;
+            }
+        }
+    }
+
+    let ops: &[(&str, ConstraintOp)] = &[
+        ("<=", ConstraintOp::Le),
+        (">=", ConstraintOp::Ge),
+        ("!=", ConstraintOp::Ne),
+        ("==", ConstraintOp::Eq),
+        ("<", ConstraintOp::Lt),
+        (">", ConstraintOp::Gt),
+        ("=", ConstraintOp::Eq),
+    ];
+
+    for &(sym, op) in ops {
+        if let Some((lhs_raw, rhs_raw)) = clean.split_once(sym) {
+            let lhs = lhs_raw.trim();
+            let rhs_num = rhs_raw.trim().replace('_', "");
+            let Ok(val) = rhs_num.parse::<f32>() else {
+                continue;
+            };
+
+            // Difference-logic form: `VAR_U - VAR_V <= C` or `VAR_U - VAR_V >= C`
+            if let Some((u_raw, v_raw)) = lhs.split_once('-') {
+                let u = u_raw.trim();
+                let v = v_raw.trim();
+                if is_ident_like(u) && is_ident_like(v) {
+                    match op {
+                        ConstraintOp::Le => {
+                            diffs.push(DifferenceConstraint {
+                                atom_id: *next_atom_id,
+                                var_u: fnv1a_32(u),
+                                var_v: fnv1a_32(v),
+                                max_diff: val,
+                                valid_from_epoch: valid_from,
+                                valid_to_epoch: valid_to,
+                            });
+                            *next_atom_id += 1;
+                        }
+                        ConstraintOp::Ge => {
+                            // `u - v >= val` <=> `v - u <= -val`
+                            diffs.push(DifferenceConstraint {
+                                atom_id: *next_atom_id,
+                                var_u: fnv1a_32(v),
+                                var_v: fnv1a_32(u),
+                                max_diff: -val,
+                                valid_from_epoch: valid_from,
+                                valid_to_epoch: valid_to,
+                            });
+                            *next_atom_id += 1;
+                        }
+                        ConstraintOp::Eq => {
+                            diffs.push(DifferenceConstraint {
+                                atom_id: *next_atom_id,
+                                var_u: fnv1a_32(u),
+                                var_v: fnv1a_32(v),
+                                max_diff: val,
+                                valid_from_epoch: valid_from,
+                                valid_to_epoch: valid_to,
+                            });
+                            *next_atom_id += 1;
+                            diffs.push(DifferenceConstraint {
+                                atom_id: *next_atom_id,
+                                var_u: fnv1a_32(v),
+                                var_v: fnv1a_32(u),
+                                max_diff: -val,
+                                valid_from_epoch: valid_from,
+                                valid_to_epoch: valid_to,
+                            });
+                            *next_atom_id += 1;
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+
+            if is_ident_or_prop(lhs) {
+                let (subj, prop) = split_subj_prop(lhs);
+                atoms.push(TypedConstraintAtom::with_epochs(
+                    *next_atom_id,
+                    subj,
+                    prop,
+                    op,
+                    val,
+                    val,
+                    valid_from,
+                    valid_to,
+                ));
+                *next_atom_id += 1;
+                return;
+            }
+        }
+    }
+}
+
+fn is_ident_like(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().next().unwrap_or('0').is_ascii_digit()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_ident_or_prop(s: &str) -> bool {
+    if let Some((a, b)) = s.split_once('.') {
+        is_ident_like(a.trim()) && is_ident_like(b.trim())
+    } else {
+        is_ident_like(s)
+    }
+}
+
+fn split_subj_prop(s: &str) -> (u32, u16) {
+    if let Some((subj, prop)) = s.split_once('.') {
+        let ph = (fnv1a_32(prop.trim()) & 0xFFFE) as u16;
+        (fnv1a_32(subj.trim()), ph.max(1))
+    } else {
+        (fnv1a_32(s.trim()), 0)
+    }
+}
+
+/// Bit-parallel symbol adjacency mask scaling seamlessly from stack-resident `Inline512([u64; 8])`
+/// (`0` heap allocations for `<= 512` symbols) to multi-slab `Tiled(Vec<[u64; 8]>)` (`> 512` symbols).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SymbolMaskBank {
+    /// Zero-allocation stack fast-path covering `0..512` symbols.
+    Inline512([u64; 8]),
+    /// Tiled 512-bit slabs covering `513..=65,536` symbols.
+    Tiled(Vec<[u64; 8]>),
+}
+
+impl Default for SymbolMaskBank {
+    fn default() -> Self {
+        Self::Inline512([0u64; 8])
+    }
+}
+
+impl SymbolMaskBank {
+    /// Construct an empty bitset sized for `num_symbols`.
+    pub fn with_capacity(num_symbols: usize) -> Self {
+        if num_symbols <= INLINE_BITSET_SYMBOLS {
+            Self::Inline512([0u64; 8])
+        } else {
+            let slabs = num_symbols.div_ceil(INLINE_BITSET_SYMBOLS);
+            Self::Tiled(vec![[0u64; 8]; slabs])
+        }
+    }
+
+    fn ensure_index(&mut self, idx: usize) {
+        if idx < INLINE_BITSET_SYMBOLS {
+            return;
+        }
+        let needed_slabs = (idx / INLINE_BITSET_SYMBOLS) + 1;
+        match self {
+            Self::Inline512(inline) => {
+                let mut slabs = vec![[0u64; 8]; needed_slabs];
+                slabs[0] = *inline;
+                *self = Self::Tiled(slabs);
+            }
+            Self::Tiled(slabs) => {
+                if slabs.len() < needed_slabs {
+                    slabs.resize(needed_slabs, [0u64; 8]);
+                }
+            }
+        }
+    }
+
+    /// Set bit `idx` to `1`.
+    #[inline]
+    pub fn set(&mut self, idx: usize) {
+        self.ensure_index(idx);
+        let slab_idx = idx / INLINE_BITSET_SYMBOLS;
+        let rem = idx % INLINE_BITSET_SYMBOLS;
+        match self {
+            Self::Inline512(w) => w[rem >> 6] |= 1u64 << (rem & 63),
+            Self::Tiled(slabs) => slabs[slab_idx][rem >> 6] |= 1u64 << (rem & 63),
+        }
+    }
+
+    /// Test whether bit `idx` is `1`.
+    #[inline]
+    pub fn contains(&self, idx: usize) -> bool {
+        let slab_idx = idx / INLINE_BITSET_SYMBOLS;
+        let rem = idx % INLINE_BITSET_SYMBOLS;
+        match self {
+            Self::Inline512(w) => slab_idx == 0 && (w[rem >> 6] & (1u64 << (rem & 63))) != 0,
+            Self::Tiled(slabs) => slabs
+                .get(slab_idx)
+                .is_some_and(|w| (w[rem >> 6] & (1u64 << (rem & 63))) != 0),
+        }
+    }
+
+    /// Returns `true` iff all bits are `0`.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline512(w) => *w == [0u64; 8],
+            Self::Tiled(slabs) => slabs.iter().all(|w| *w == [0u64; 8]),
+        }
+    }
+
+    /// Total number of set bits.
+    pub fn count_ones(&self) -> u32 {
+        match self {
+            Self::Inline512(w) => w.iter().map(|x| x.count_ones()).sum(),
+            Self::Tiled(slabs) => slabs
+                .iter()
+                .flat_map(|w| w.iter())
+                .map(|x| x.count_ones())
+                .sum(),
+        }
+    }
+
+    fn as_slabs(&self) -> &[[u64; 8]] {
+        match self {
+            Self::Inline512(w) => std::slice::from_ref(w),
+            Self::Tiled(slabs) => slabs.as_slice(),
+        }
+    }
+
+    /// In-place bitwise OR (`self |= other`).
+    pub fn union_assign(&mut self, other: &Self) {
+        let o_slabs = other.as_slabs();
+        if o_slabs.len() > 1 {
+            self.ensure_index(o_slabs.len() * INLINE_BITSET_SYMBOLS - 1);
+        }
+        match self {
+            Self::Inline512(dst) => {
+                let src = &o_slabs[0];
+                for i in 0..8 {
+                    dst[i] |= src[i];
+                }
+            }
+            Self::Tiled(dst_slabs) => {
+                for (dst, src) in dst_slabs.iter_mut().zip(o_slabs.iter()) {
+                    for i in 0..8 {
+                        dst[i] |= src[i];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return `self & !mask`.
+    pub fn and_not(&self, mask: &Self) -> Self {
+        let a = self.as_slabs();
+        let b = mask.as_slabs();
+        if a.len() == 1 {
+            let mut out = a[0];
+            if let Some(m0) = b.first() {
+                for i in 0..8 {
+                    out[i] &= !m0[i];
+                }
+            }
+            Self::Inline512(out)
+        } else {
+            let mut out_slabs = a.to_vec();
+            for (dst, m) in out_slabs.iter_mut().zip(b.iter()) {
+                for i in 0..8 {
+                    dst[i] &= !m[i];
+                }
+            }
+            Self::Tiled(out_slabs)
+        }
+    }
+
+    /// Invoke `f(symbol_idx)` for every set bit in ascending order.
+    pub fn for_each_one(&self, mut f: impl FnMut(usize)) {
+        for (si, slab) in self.as_slabs().iter().enumerate() {
+            for (wi, &word) in slab.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    f(si * INLINE_BITSET_SYMBOLS + wi * 64 + tz);
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+}
+
+/// Indexed code symbol inside [`CounterfactualWorkspace`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSymbol {
+    /// 0-based dense symbol index.
+    pub symbol_index: usize,
+    /// Bare symbol identifier (e.g. `propose_contract_delta`).
+    pub name: String,
+    /// Repo-relative file path (e.g. `src/space.rs`).
+    pub file: String,
+    /// 1-based declaration line number.
+    pub line: usize,
+    /// Extracted declaration signature line.
+    pub signature: String,
+    /// Whether declared inside a `tests/` file or `#[cfg(test)]` block.
+    pub is_test: bool,
+}
+
+/// Pinned specification or code-level constraint record inside [`CounterfactualWorkspace`].
+#[derive(Clone, Debug)]
+pub struct SpecConstraintRecord {
+    /// Owning file or module label.
+    pub doc_title: String,
+    /// Verbatim statement text.
+    pub verbatim_text: String,
+    /// Compiled typed constraint atoms.
+    pub atoms: Vec<TypedConstraintAtom>,
+    /// Compiled difference-logic edges.
+    pub diff_edges: Vec<DifferenceConstraint>,
+}
+
+/// Counterfactual mutation tested against [`CounterfactualWorkspace`].
+#[derive(Clone, Debug)]
+pub enum HypotheticalChange {
+    /// Counterfactual mutation of a numeric, range, or difference-logic specification statement.
+    MutateSpecStatement {
+        /// Statement expression (e.g. `"MAX_TREE_NODES == 256"` or `"A - B <= -5"`).
+        statement: String,
+    },
+    /// Counterfactual mutation of a code symbol's public signature (plus optional spec statements).
+    MutateSymbolSignature {
+        /// Target symbol name.
+        symbol: String,
+        /// Proposed replacement signature.
+        new_signature: String,
+        /// Optional accompanying constraint expressions.
+        added_constraints: Vec<String>,
+    },
+}
+
+impl HypotheticalChange {
+    /// Parse CLI / MCP shorthand:
+    /// - `"sig:<symbol>=<new_signature>"` (or `"signature:<symbol>=<new_signature>"`)
+    /// - Otherwise treated as [`Self::MutateSpecStatement`].
+    pub fn parse_cli_change(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("sig:")
+            .or_else(|| trimmed.strip_prefix("signature:"))
+        {
+            if let Some((sym, new_sig)) = rest.split_once('=') {
+                return Self::MutateSymbolSignature {
+                    symbol: sym.trim().to_string(),
+                    new_signature: new_sig.trim().to_string(),
+                    added_constraints: Vec::new(),
+                };
+            }
+            let sym = extract_primary_symbol(rest);
+            return Self::MutateSymbolSignature {
+                symbol: sym,
+                new_signature: rest.trim().to_string(),
+                added_constraints: Vec::new(),
+            };
+        }
+        Self::MutateSpecStatement {
+            statement: trimmed.to_string(),
+        }
+    }
+}
+
+/// Configuration for [`analyze_counterfactual_what_if`].
+#[derive(Clone, Copy, Debug)]
+pub struct WhatIfConfig {
+    /// Fixed output summary token budget (automatically clamped to `100..=500`).
+    pub budget_tokens: usize,
+    /// Maximum transitive caller hops (`default = 3`).
+    pub max_caller_hops: usize,
+    /// Include direct 1-hop callees of a mutated symbol.
+    pub include_direct_callees: bool,
+}
+
+impl Default for WhatIfConfig {
+    fn default() -> Self {
+        Self {
+            budget_tokens: 250,
+            max_caller_hops: 3,
+            include_direct_callees: true,
+        }
+    }
+}
+
+impl WhatIfConfig {
+    /// Clamped token budget (`100..=500`).
+    #[inline]
+    pub fn effective_budget(&self) -> usize {
+        self.budget_tokens
+            .clamp(MIN_WHAT_IF_BUDGET_TOKENS, MAX_WHAT_IF_BUDGET_TOKENS)
+    }
+}
+
+/// Transitively impacted symbol record reported by [`BlastRadiusReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImpactedSymbolSpan {
+    /// Dense index in [`CounterfactualWorkspace`].
+    pub symbol_index: usize,
+    /// Symbol name.
+    pub symbol: String,
+    /// Repo-relative file path.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// Declaration signature.
+    pub signature: String,
+    /// Shortest caller hop distance (`1..=max_caller_hops`).
+    pub hop_distance: usize,
+    /// Whether this symbol is in test code.
+    pub is_test: bool,
+}
+
+/// Violated specification record paired with its Minimal Unsatisfiable Core trace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImpactedSpecSpan {
+    /// Source document or file path.
+    pub doc_title: String,
+    /// Verbatim violated constraint statement.
+    pub verbatim_text: String,
+    /// Proof trace (`[UNSAT #c1 vs #c9]`).
+    pub muc_trace: String,
+}
+
+/// Complete counterfactual blast-radius & MUC analysis output (`< 150 µs`).
+#[derive(Clone, Debug)]
+pub struct BlastRadiusReport {
+    /// Minimal Unsatisfiable Cores triggered by the change (empty when satisfiable).
+    pub violated_mucs: Vec<MinimalUnsatCore>,
+    /// Violated specification spans.
+    pub violated_spec_spans: Vec<ImpactedSpecSpan>,
+    /// Hop-ranked transitively affected callers (and optional 1-hop callees).
+    pub affected_symbols: Vec<ImpactedSymbolSpan>,
+    /// Deduplicated repo-relative files containing affected symbols.
+    pub affected_files: Vec<String>,
+    /// Budget-clamped (`100..=500` tokens) verbatim impact summary ready for agent injection.
+    pub packed_impact_summary: String,
+    /// Estimated token count of `packed_impact_summary`.
+    pub summary_tokens: usize,
+    /// Effective token budget (`100..=500`).
+    pub budget_tokens: usize,
+    /// True if a symbol's parameter arity or signature changed incompatibly.
+    pub signature_breaking_change: bool,
+    /// Execution latency in microseconds.
+    pub elapsed_micros: u64,
+}
+
+impl BlastRadiusReport {
+    /// Returns `true` iff at least one Minimal Unsatisfiable Core was violated.
+    #[inline]
+    pub fn has_violations(&self) -> bool {
+        !self.violated_mucs.is_empty()
+    }
+
+    /// Serialize into a structured [`JsonVal`] for CLI, HTTP daemon, and MCP responses.
+    pub fn to_json_val(&self) -> JsonVal {
+        let mucs: Vec<JsonVal> = self
+            .violated_mucs
+            .iter()
+            .map(|m| {
+                JsonVal::Obj(vec![
+                    ("trace".to_string(), JsonVal::Str(m.trace.clone())),
+                    (
+                        "atom_ids".to_string(),
+                        JsonVal::Arr(
+                            m.atom_ids
+                                .iter()
+                                .map(|&id| JsonVal::Num(id as f64))
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let syms: Vec<JsonVal> = self
+            .affected_symbols
+            .iter()
+            .map(|s| {
+                JsonVal::Obj(vec![
+                    ("symbol".to_string(), JsonVal::Str(s.symbol.clone())),
+                    ("file".to_string(), JsonVal::Str(s.file.clone())),
+                    ("line".to_string(), JsonVal::Num(s.line as f64)),
+                    (
+                        "hop_distance".to_string(),
+                        JsonVal::Num(s.hop_distance as f64),
+                    ),
+                    ("signature".to_string(), JsonVal::Str(s.signature.clone())),
+                ])
+            })
+            .collect();
+        JsonVal::Obj(vec![
+            ("ok".to_string(), JsonVal::Bool(true)),
+            (
+                "has_violations".to_string(),
+                JsonVal::Bool(self.has_violations()),
+            ),
+            (
+                "signature_breaking_change".to_string(),
+                JsonVal::Bool(self.signature_breaking_change),
+            ),
+            (
+                "elapsed_micros".to_string(),
+                JsonVal::Num(self.elapsed_micros as f64),
+            ),
+            (
+                "summary_tokens".to_string(),
+                JsonVal::Num(self.summary_tokens as f64),
+            ),
+            (
+                "budget_tokens".to_string(),
+                JsonVal::Num(self.budget_tokens as f64),
+            ),
+            ("violated_mucs".to_string(), JsonVal::Arr(mucs)),
+            ("affected_symbols".to_string(), JsonVal::Arr(syms)),
+            (
+                "affected_files".to_string(),
+                JsonVal::Arr(
+                    self.affected_files
+                        .iter()
+                        .cloned()
+                        .map(JsonVal::Str)
+                        .collect(),
+                ),
+            ),
+            (
+                "packed_impact_summary".to_string(),
+                JsonVal::Str(self.packed_impact_summary.clone()),
+            ),
+        ])
+    }
+}
+
+/// Pre-indexed bit-parallel call-graph & specification constraint workspace.
+#[derive(Clone, Debug, Default)]
+pub struct CounterfactualWorkspace {
+    symbols: Vec<WorkspaceSymbol>,
+    name_to_indices: HashMap<String, Vec<usize>>,
+    caller_adj: Vec<SymbolMaskBank>,
+    callee_adj: Vec<SymbolMaskBank>,
+    specs: Vec<SpecConstraintRecord>,
+    atom_to_spec_idx: HashMap<u32, usize>,
+    next_atom_id: u32,
+}
+
+impl CounterfactualWorkspace {
+    /// Index `(repo_rel_path, source_content)` pairs and explicit spec statements into a
+    /// bit-parallel [`CounterfactualWorkspace`].
+    pub fn from_source_files(
+        files: &[(String, String)],
+        extra_spec_statements: &[(String, String)],
+    ) -> Self {
+        let mut symbols = Vec::new();
+        let mut symbol_bodies: Vec<String> = Vec::new();
+        let mut name_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut specs = Vec::new();
+        let mut atom_to_spec_idx = HashMap::new();
+        let mut next_atom_id = 1u32;
+
+        for (path, content) in files {
+            let is_test_file = path.starts_with("tests/") || path.contains("/tests/");
+            let (f_atoms, f_diffs, next_id) =
+                extract_constraints_from_source(content, next_atom_id, 0, i16::MAX);
+            next_atom_id = next_id;
+            if !f_atoms.is_empty() || !f_diffs.is_empty() {
+                let sidx = specs.len();
+                for a in &f_atoms {
+                    atom_to_spec_idx.insert(a.atom_id, sidx);
+                }
+                for d in &f_diffs {
+                    atom_to_spec_idx.insert(d.atom_id, sidx);
+                }
+                specs.push(SpecConstraintRecord {
+                    doc_title: path.clone(),
+                    verbatim_text: format!("constraints in `{path}`"),
+                    atoms: f_atoms,
+                    diff_edges: f_diffs,
+                });
+            }
+
+            let lines: Vec<&str> = content.lines().collect();
+            let mut in_test_mod = is_test_file;
+            let mut i = 0usize;
+            while i < lines.len() {
+                let trimmed = lines[i].trim();
+                if trimmed.starts_with("#[cfg(test)]") {
+                    in_test_mod = true;
+                }
+                if let Some((sym_name, sig_line)) = parse_decl_header(trimmed) {
+                    let sym_idx = symbols.len();
+                    let mut body = String::from(trimmed);
+                    body.push('\n');
+                    let header_opened_brace = trimmed.contains('{');
+                    let mut brace_depth =
+                        count_char(trimmed, '{') as i32 - count_char(trimmed, '}') as i32;
+                    let mut j = i + 1;
+                    while j < lines.len()
+                        && (brace_depth > 0
+                            || (!header_opened_brace && j == i + 1 && lines[j].contains('{')))
+                    {
+                        body.push_str(lines[j]);
+                        body.push('\n');
+                        brace_depth += count_char(lines[j], '{') as i32;
+                        brace_depth -= count_char(lines[j], '}') as i32;
+                        j += 1;
+                        if brace_depth <= 0 {
+                            break;
+                        }
+                    }
+
+                    // Pin `@pinned_arity` functions as formal arity constraints
+                    if i > 0 && lines[i - 1].contains("@pinned_arity") {
+                        if let Some(arity) = extract_fn_arity(&sig_line) {
+                            let sidx = specs.len();
+                            let atom = TypedConstraintAtom::with_epochs(
+                                next_atom_id,
+                                fnv1a_32(&sym_name),
+                                PROP_SIGNATURE_ARITY,
+                                ConstraintOp::Eq,
+                                arity as f32,
+                                arity as f32,
+                                0,
+                                i16::MAX,
+                            );
+                            atom_to_spec_idx.insert(next_atom_id, sidx);
+                            next_atom_id += 1;
+                            specs.push(SpecConstraintRecord {
+                                doc_title: path.clone(),
+                                verbatim_text: format!("@pinned_arity {sig_line}"),
+                                atoms: vec![atom],
+                                diff_edges: Vec::new(),
+                            });
+                        }
+                    }
+
+                    name_to_indices
+                        .entry(sym_name.clone())
+                        .or_default()
+                        .push(sym_idx);
+                    symbols.push(WorkspaceSymbol {
+                        symbol_index: sym_idx,
+                        name: sym_name,
+                        file: path.clone(),
+                        line: i + 1,
+                        signature: sig_line,
+                        is_test: in_test_mod,
+                    });
+                    symbol_bodies.push(body);
+                    i = j.max(i + 1);
+                    continue;
+                }
+                i += 1;
+            }
+        }
+
+        for (title, stmt) in extra_spec_statements {
+            let (s_atoms, s_diffs, next_id) =
+                extract_constraints_from_source(stmt, next_atom_id, 0, i16::MAX);
+            next_atom_id = next_id;
+            if !s_atoms.is_empty() || !s_diffs.is_empty() {
+                let sidx = specs.len();
+                for a in &s_atoms {
+                    atom_to_spec_idx.insert(a.atom_id, sidx);
+                }
+                for d in &s_diffs {
+                    atom_to_spec_idx.insert(d.atom_id, sidx);
+                }
+                specs.push(SpecConstraintRecord {
+                    doc_title: title.clone(),
+                    verbatim_text: stmt.clone(),
+                    atoms: s_atoms,
+                    diff_edges: s_diffs,
+                });
+            }
+        }
+
+        let n_syms = symbols.len();
+        let mut caller_adj = vec![SymbolMaskBank::with_capacity(n_syms); n_syms];
+        let mut callee_adj = vec![SymbolMaskBank::with_capacity(n_syms); n_syms];
+
+        for (caller_idx, body) in symbol_bodies.iter().enumerate() {
+            for ident in scan_body_identifiers(body) {
+                if let Some(targets) = name_to_indices.get(&ident) {
+                    for &callee_idx in targets {
+                        if callee_idx != caller_idx {
+                            caller_adj[callee_idx].set(caller_idx);
+                            callee_adj[caller_idx].set(callee_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            symbols,
+            name_to_indices,
+            caller_adj,
+            callee_adj,
+            specs,
+            atom_to_spec_idx,
+            next_atom_id,
+        }
+    }
+
+    /// Number of indexed symbols.
+    #[inline]
+    pub fn symbol_count(&self) -> usize {
+        self.symbols.len()
+    }
+
+    /// Borrow all indexed symbols.
+    #[inline]
+    pub fn symbols(&self) -> &[WorkspaceSymbol] {
+        &self.symbols
+    }
+
+    /// Collect all baseline [`TypedConstraintAtom`]s and [`DifferenceConstraint`]s.
+    pub fn all_constraints(&self) -> (Vec<TypedConstraintAtom>, Vec<DifferenceConstraint>) {
+        let mut atoms = Vec::new();
+        let mut diffs = Vec::new();
+        for sp in &self.specs {
+            atoms.extend_from_slice(&sp.atoms);
+            diffs.extend_from_slice(&sp.diff_edges);
+        }
+        (atoms, diffs)
+    }
+}
+
+/// Execute a `< 150 µs` counterfactual What-If blast-radius & `< 10 µs` MUC analysis.
+pub fn analyze_counterfactual_what_if(
+    workspace: &CounterfactualWorkspace,
+    change: &HypotheticalChange,
+    cfg: &WhatIfConfig,
+) -> BlastRadiusReport {
+    let t0 = Instant::now();
+    let budget = cfg.effective_budget();
+    let (mut all_atoms, mut all_diffs) = workspace.all_constraints();
+    let mut hyp_id = workspace.next_atom_id.max(10_000);
+
+    let mut seed_mask = SymbolMaskBank::with_capacity(workspace.symbols.len());
+    let mut signature_breaking_change = false;
+
+    match change {
+        HypotheticalChange::MutateSpecStatement { statement } => {
+            let (new_a, new_d, _) = extract_constraints_from_source(statement, hyp_id, 0, i16::MAX);
+            all_atoms.extend(new_a);
+            all_diffs.extend(new_d);
+            for ident in scan_body_identifiers(statement) {
+                if let Some(indices) = workspace.name_to_indices.get(&ident) {
+                    for &idx in indices {
+                        seed_mask.set(idx);
+                    }
+                }
+            }
+        }
+        HypotheticalChange::MutateSymbolSignature {
+            symbol,
+            new_signature,
+            added_constraints,
+        } => {
+            if let Some(indices) = workspace.name_to_indices.get(symbol) {
+                for &idx in indices {
+                    seed_mask.set(idx);
+                    let old_sig = &workspace.symbols[idx].signature;
+                    if normalize_ws(old_sig) != normalize_ws(new_signature) {
+                        signature_breaking_change = true;
+                    }
+                }
+            } else {
+                signature_breaking_change = true;
+            }
+            if let Some(new_arity) = extract_fn_arity(new_signature) {
+                all_atoms.push(TypedConstraintAtom::with_epochs(
+                    hyp_id,
+                    fnv1a_32(symbol),
+                    PROP_SIGNATURE_ARITY,
+                    ConstraintOp::Eq,
+                    new_arity as f32,
+                    new_arity as f32,
+                    0,
+                    i16::MAX,
+                ));
+                hyp_id += 1;
+            }
+            let (sig_a, sig_d, nxt) =
+                extract_constraints_from_source(new_signature, hyp_id, 0, i16::MAX);
+            hyp_id = nxt;
+            all_atoms.extend(sig_a);
+            all_diffs.extend(sig_d);
+            for stmt in added_constraints {
+                let (ca, cd, n2) = extract_constraints_from_source(stmt, hyp_id, 0, i16::MAX);
+                hyp_id = n2;
+                all_atoms.extend(ca);
+                all_diffs.extend(cd);
+            }
+        }
+    }
+
+    let mut violated_mucs = Vec::new();
+    let mut violated_spec_spans = Vec::new();
+    if let Some(muc) = extract_minimal_unsat_core(&all_atoms, &all_diffs) {
+        let mut seen_specs = HashSet::new();
+        for &aid in &muc.atom_ids {
+            if let Some(&sidx) = workspace.atom_to_spec_idx.get(&aid) {
+                if seen_specs.insert(sidx) {
+                    let sp = &workspace.specs[sidx];
+                    violated_spec_spans.push(ImpactedSpecSpan {
+                        doc_title: sp.doc_title.clone(),
+                        verbatim_text: sp.verbatim_text.clone(),
+                        muc_trace: muc.trace.clone(),
+                    });
+                }
+            }
+        }
+        violated_mucs.push(muc);
+    }
+
+    // 64-way bit-parallel multi-hop caller BFS (`1..=max_caller_hops`)
+    let mut visited = seed_mask.clone();
+    let mut frontier = seed_mask.clone();
+    let mut affected_symbols = Vec::new();
+
+    for hop in 1..=cfg.max_caller_hops {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_ring = SymbolMaskBank::with_capacity(workspace.symbols.len());
+        frontier.for_each_one(|sym_idx| {
+            if let Some(callers) = workspace.caller_adj.get(sym_idx) {
+                next_ring.union_assign(callers);
+            }
+        });
+        let fresh = next_ring.and_not(&visited);
+        if fresh.is_empty() {
+            break;
+        }
+        fresh.for_each_one(|caller_idx| {
+            let sym = &workspace.symbols[caller_idx];
+            affected_symbols.push(ImpactedSymbolSpan {
+                symbol_index: caller_idx,
+                symbol: sym.name.clone(),
+                file: sym.file.clone(),
+                line: sym.line,
+                signature: sym.signature.clone(),
+                hop_distance: hop,
+                is_test: sym.is_test,
+            });
+        });
+        visited.union_assign(&fresh);
+        frontier = fresh;
+    }
+
+    if cfg.include_direct_callees && !seed_mask.is_empty() {
+        let mut direct_callees = SymbolMaskBank::with_capacity(workspace.symbols.len());
+        seed_mask.for_each_one(|sym_idx| {
+            if let Some(callees) = workspace.callee_adj.get(sym_idx) {
+                direct_callees.union_assign(callees);
+            }
+        });
+        let fresh_callees = direct_callees.and_not(&visited);
+        fresh_callees.for_each_one(|callee_idx| {
+            let sym = &workspace.symbols[callee_idx];
+            affected_symbols.push(ImpactedSymbolSpan {
+                symbol_index: callee_idx,
+                symbol: sym.name.clone(),
+                file: sym.file.clone(),
+                line: sym.line,
+                signature: sym.signature.clone(),
+                hop_distance: 1,
+                is_test: sym.is_test,
+            });
+        });
+    }
+
+    affected_symbols.sort_unstable_by(|a, b| {
+        a.hop_distance
+            .cmp(&b.hop_distance)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    let mut affected_files = Vec::new();
+    for s in &affected_symbols {
+        if !affected_files.contains(&s.file) {
+            affected_files.push(s.file.clone());
+        }
+    }
+
+    let (packed_impact_summary, summary_tokens) = build_budgeted_summary(
+        &violated_mucs,
+        &affected_symbols,
+        signature_breaking_change,
+        budget,
+    );
+
+    let elapsed_micros = (t0.elapsed().as_nanos() / 1_000) as u64;
+    BlastRadiusReport {
+        violated_mucs,
+        violated_spec_spans,
+        affected_symbols,
+        affected_files,
+        packed_impact_summary,
+        summary_tokens,
+        budget_tokens: budget,
+        signature_breaking_change,
+        elapsed_micros,
+    }
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    // Fast deterministic BPE token upper-bound estimator (~3.6 chars/token + punctuation)
+    let punct = text
+        .bytes()
+        .filter(|b| b.is_ascii_punctuation() || *b == b'\n')
+        .count();
+    (text.len() / 4) + (punct / 2) + 1
+}
+
+fn build_budgeted_summary(
+    mucs: &[MinimalUnsatCore],
+    affected: &[ImpactedSymbolSpan],
+    breaking: bool,
+    budget_tokens: usize,
+) -> (String, usize) {
+    let mut summary = format!(
+        "[What-If Blast Radius | breaking={breaking} | mucs={} | callers={}]\n",
+        mucs.len(),
+        affected.len()
+    );
+    for m in mucs {
+        let line = format!("- MUC: {}\n", m.trace);
+        if estimate_tokens(&summary) + estimate_tokens(&line) <= budget_tokens {
+            summary.push_str(&line);
+        }
+    }
+    for s in affected {
+        let line = format!(
+            "- [hop {}] `{}:{}` `{}`\n",
+            s.hop_distance, s.file, s.line, s.signature
+        );
+        if estimate_tokens(&summary) + estimate_tokens(&line) <= budget_tokens {
+            summary.push_str(&line);
+        } else {
+            break;
+        }
+    }
+    let toks = estimate_tokens(&summary).min(budget_tokens);
+    (summary, toks)
+}
+
+fn count_char(s: &str, target: char) -> usize {
+    s.chars().filter(|&c| c == target).count()
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_decl_header(trimmed: &str) -> Option<(String, String)> {
+    let prefixes = [
+        "pub const fn ",
+        "pub fn ",
+        "const fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+    ];
+    for p in prefixes {
+        if trimmed.starts_with(p) {
+            let header = trimmed
+                .split('{')
+                .next()
+                .unwrap_or(trimmed)
+                .trim_end_matches(';')
+                .trim()
+                .to_string();
+            let sym = extract_primary_symbol(&header);
+            if sym.len() >= 2 {
+                return Some((sym, header));
+            }
+        }
+    }
+    None
+}
+
+fn extract_fn_arity(sig: &str) -> Option<usize> {
+    if !sig.contains("fn ") {
+        return None;
+    }
+    let open = sig.find('(')?;
+    let close = sig[open + 1..].find(')')? + open + 1;
+    let inner = sig[open + 1..close].trim();
+    if inner.is_empty() {
+        return Some(0);
+    }
+    let mut depth = 0i32;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                parts.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    let count = parts
+        .into_iter()
+        .filter(|p| !matches!(*p, "self" | "&self" | "&mut self" | "mut self"))
+        .count();
+    Some(count)
+}
+
+fn scan_body_identifiers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            let tok = std::mem::take(&mut cur);
+            if tok.len() >= 2
+                && !tok.chars().next().unwrap_or('0').is_ascii_digit()
+                && seen.insert(tok.clone())
+            {
+                out.push(tok);
+            }
+        }
+    }
+    if cur.len() >= 2
+        && !cur.chars().next().unwrap_or('0').is_ascii_digit()
+        && seen.insert(cur.clone())
+    {
+        out.push(cur);
+    }
+    out
+}

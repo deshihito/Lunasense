@@ -2,7 +2,7 @@
 
 **Babelea Fusion Edition: `MTP × Lunasense` Healed Lookahead Tree Grafting, `25,000B` Contract Bitmask DFA, and `< 150 µs` Counterfactual What-If Blast-Radius Gate**
 
-- **Status**: Crystallized Specification for Wave-0 Implementation (`v0.4.0 → v0.5.0`)
+- **Status**: Implemented & Verified in `v0.5.0` (`22/22` E2E suites + Ring-1 FFI green)
 - **Target Crate**: `lunasense` (`edition = "2021"`, `rust-version = "1.80"`)
 - **Companion Japanese Specification**: [`docs/SPEC_V0_5_0.ja.md`](./SPEC_V0_5_0.ja.md)
 

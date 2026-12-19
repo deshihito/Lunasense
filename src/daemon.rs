@@ -2,12 +2,23 @@
 //! [`LunasenseEngine`] AND [`AgentGitSpace`] hot in RAM (`0` disk I/O per query, shared
 //! multi-process Stigmergic Space across concurrent coding agents).
 
+use crate::blast::{HypotheticalChange, WhatIfConfig};
+use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::{GateConfig, GateDecision};
+use crate::graft::{GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
 use crate::json::JsonVal;
 use crate::oracle::EpochFilter;
 use crate::space::{AgentGitSpace, FileArtifact};
-use crate::tokenizer::SubwordTokenizer;
+use crate::suffix::crc32_ieee;
+use crate::tokenizer::{SubwordTokenizer, Tokenizer};
 use crate::LunasenseEngine;
+
+/// 4-byte request magic for zero-JSON binary loopback grafting (`POST /graft-bin`).
+pub const GRAFT_BIN_REQ_MAGIC: [u8; 4] = *b"LGBQ";
+/// 4-byte response magic for zero-JSON binary loopback grafting (`POST /graft-bin`).
+pub const GRAFT_BIN_RESP_MAGIC: [u8; 4] = *b"LGBR";
+/// Request flag (`bit 0`) requesting the `25,000`-byte [`VocabBitmask200k`] alongside [`GraftedDraftTree`].
+pub const GRAFT_BIN_FLAG_INCLUDE_BITMASK: u8 = 0x01;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -156,10 +167,25 @@ pub fn escape_json(s: &str) -> String {
 }
 
 fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
-    let Some((method, path, body)) = read_http_request(stream) else {
+    let Some((method, path, raw_body)) = read_http_request_bytes(stream) else {
         let _ = write_json_response(stream, 400, "{\"ok\":false,\"error\":\"malformed_http\"}");
         return;
     };
+
+    if method == "POST" && path == "/graft-bin" {
+        handle_graft_bin_route(stream, state, &raw_body);
+        return;
+    }
+
+    let Ok(body) = std::str::from_utf8(&raw_body) else {
+        let _ = write_json_response(
+            stream,
+            400,
+            "{\"ok\":false,\"error\":\"invalid_utf8_body\"}",
+        );
+        return;
+    };
+    let body = body.to_string();
 
     if path.starts_with("/space/") {
         handle_space_route(stream, state, &method, &path, &body);
@@ -299,6 +325,178 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 Err(e) => {
                     let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
                     let _ = write_json_response(stream, 400, &resp);
+                }
+            }
+        }
+        ("POST", "/graft") => {
+            let parsed = match JsonVal::parse(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":\"invalid_json: {}\"}}",
+                        escape_json(&e)
+                    );
+                    let _ = write_json_response(stream, 400, &msg);
+                    return;
+                }
+            };
+            let prompt = parsed.get_str("prompt").unwrap_or_default();
+            let epoch = parsed.get_i64("epoch").unwrap_or(0);
+            let filter = EpochFilter::new(epoch);
+
+            let prefix_tokens: Vec<u32> = if let Some(arr) =
+                parsed.get("prefix_tokens").and_then(JsonVal::as_arr)
+            {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().map(|x| x as u32))
+                    .collect()
+            } else if let Some(pfx) = parsed.get_str("prefix") {
+                state
+                    .engine
+                    .read()
+                    .expect("engine read")
+                    .tokenizer()
+                    .encode(pfx)
+            } else {
+                let _ =
+                    write_json_response(stream, 400, "{\"ok\":false,\"error\":\"missing_prefix\"}");
+                return;
+            };
+
+            let mut mtp_branches = Vec::new();
+            if let Some(marr) = parsed.get("mtp_branches").and_then(JsonVal::as_arr) {
+                for item in marr {
+                    if let Some(tarr) = item.get("tokens").and_then(JsonVal::as_arr) {
+                        let toks: Vec<u32> = tarr
+                            .iter()
+                            .filter_map(|v| v.as_u64().map(|x| x as u32))
+                            .collect();
+                        let conf_q16 = item.get_u64("confidence_q16").unwrap_or(49_152) as u32;
+                        if !toks.is_empty() {
+                            mtp_branches.push(MtpLookaheadBranch::new(&toks, conf_q16));
+                        }
+                    }
+                }
+            }
+
+            let t0 = Instant::now();
+            let mut tree = GraftedDraftTree::empty();
+            {
+                let g = state.engine.read().expect("engine read");
+                g.graft_for_prefix(
+                    prompt,
+                    &prefix_tokens,
+                    &mtp_branches,
+                    &filter,
+                    None,
+                    &MtpGraftConfig::default(),
+                    &mut tree,
+                );
+            }
+            let engine_us = t0.elapsed().as_nanos() as f64 / 1000.0;
+            state.queries_served.fetch_add(1, Ordering::Relaxed);
+            if !tree.is_empty() {
+                state.fires_total.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let out = JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("engine_latency_us".to_string(), JsonVal::Num(engine_us)),
+                ("tree".to_string(), tree.to_json_val()),
+            ]);
+            let _ = write_json_response(stream, 200, &out.to_json_string());
+        }
+        ("POST", "/dfa-mask") => {
+            let parsed = match JsonVal::parse(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":\"invalid_json: {}\"}}",
+                        escape_json(&e)
+                    );
+                    let _ = write_json_response(stream, 400, &msg);
+                    return;
+                }
+            };
+            let Some(space) = state.space.read().expect("space read").clone() else {
+                let _ = write_json_response(
+                    stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"no_space_attached\"}",
+                );
+                return;
+            };
+            let Some(agent_id) = parsed.get_str("agent_id") else {
+                let _ = write_json_response(
+                    stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"missing_agent_id\"}",
+                );
+                return;
+            };
+            let dfa_state = parsed
+                .get_str("state")
+                .and_then(ContractDfaState::from_label)
+                .unwrap_or(ContractDfaState::FreeBody);
+            let prompt = parsed.get_str("prompt").unwrap_or_default();
+            let epoch = parsed.get_i64("epoch").unwrap_or(0);
+
+            let t0 = Instant::now();
+            let res = {
+                let g = state.engine.read().expect("engine read");
+                let recent_toks = match parsed.get_str("recent") {
+                    Some(r) if !r.is_empty() => g.tokenizer().encode(r),
+                    _ => Vec::new(),
+                };
+                space
+                    .compile_agent_dfa(
+                        agent_id,
+                        g.tokenizer(),
+                        g.tokenizer().vocab_size().clamp(256, VOCAB_200K_SIZE),
+                        Some(&*g),
+                        epoch,
+                    )
+                    .map(|dfa| {
+                        let mut mask = VocabBitmask200k::new_empty();
+                        dfa.compute_allowed_vocab_bitmask(
+                            prompt,
+                            dfa_state,
+                            &recent_toks,
+                            &mut mask,
+                        );
+                        (
+                            mask.count_allowed(),
+                            dfa.quarantined_token_count(),
+                            mask.sample_allowed_ids(16),
+                        )
+                    })
+            };
+            let engine_us = t0.elapsed().as_nanos() as f64 / 1000.0;
+            match res {
+                Ok((allowed_cnt, quarantined_cnt, sample)) => {
+                    let out = JsonVal::Obj(vec![
+                        ("ok".to_string(), JsonVal::Bool(true)),
+                        ("engine_latency_us".to_string(), JsonVal::Num(engine_us)),
+                        (
+                            "allowed_count".to_string(),
+                            JsonVal::Num(allowed_cnt as f64),
+                        ),
+                        (
+                            "quarantined_count".to_string(),
+                            JsonVal::Num(quarantined_cnt as f64),
+                        ),
+                        (
+                            "sample_allowed_ids".to_string(),
+                            JsonVal::Arr(
+                                sample.into_iter().map(|t| JsonVal::Num(t as f64)).collect(),
+                            ),
+                        ),
+                    ]);
+                    let _ = write_json_response(stream, 200, &out.to_json_string());
+                }
+                Err(e) => {
+                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
+                    let _ = write_json_response(stream, 400, &msg);
                 }
             }
         }
@@ -526,6 +724,28 @@ fn handle_space_route(
                 ("commit_oid".to_string(), JsonVal::Str(receipt.commit_oid)),
             ]))
         })(),
+        ("POST", "/space/what-if") => (|| {
+            let change_str = parsed.get_str("change").ok_or("missing `change`")?;
+            let budget = parsed.get_u64("budget_tokens").unwrap_or(250) as usize;
+            let max_hops = parsed.get_u64("max_caller_hops").unwrap_or(3) as usize;
+            let cfg = WhatIfConfig {
+                budget_tokens: budget,
+                max_caller_hops: max_hops,
+                include_direct_callees: true,
+            };
+            let change = HypotheticalChange::parse_cli_change(change_str);
+            let report = space.evaluate_what_if(&change, &cfg)?;
+            Ok(report.to_json_val())
+        })(),
+        ("POST", "/space/add-constraint") => (|| {
+            let module_id = parsed.get_str("module_id").unwrap_or("global");
+            let statement = parsed.get_str("statement").ok_or("missing `statement`")?;
+            let total = space.register_spec_constraint(module_id, statement)?;
+            Ok(JsonVal::Obj(vec![
+                ("ok".to_string(), JsonVal::Bool(true)),
+                ("constraints_count".to_string(), JsonVal::Num(total as f64)),
+            ]))
+        })(),
         ("POST", "/space/abort") => (|| {
             let aborted = if let Some(sid) = parsed.get_str("slot_id") {
                 space.abort_oracle_slot(sid)?
@@ -604,7 +824,196 @@ pub fn send_daemon_request(
     Ok((status, payload))
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+fn handle_graft_bin_route(stream: &mut TcpStream, state: &DaemonState, raw_body: &[u8]) {
+    if raw_body.len() < 24 || raw_body[0..4] != GRAFT_BIN_REQ_MAGIC {
+        let _ = write_binary_response(stream, 400, b"ERR_BAD_LGBQ_HEADER");
+        return;
+    }
+    let version = u16::from_le_bytes([raw_body[4], raw_body[5]]);
+    if version != 1 {
+        let _ = write_binary_response(stream, 400, b"ERR_LGBQ_VERSION");
+        return;
+    }
+    let dfa_state_raw = u16::from_le_bytes([raw_body[6], raw_body[7]]) as u32;
+    let epoch = i64::from_le_bytes([
+        raw_body[8],
+        raw_body[9],
+        raw_body[10],
+        raw_body[11],
+        raw_body[12],
+        raw_body[13],
+        raw_body[14],
+        raw_body[15],
+    ]);
+    let prefix_len = u16::from_le_bytes([raw_body[16], raw_body[17]]) as usize;
+    let mtp_count = raw_body[18] as usize;
+    let flags = raw_body[19];
+    let prompt_len =
+        u32::from_le_bytes([raw_body[20], raw_body[21], raw_body[22], raw_body[23]]) as usize;
+
+    let expected_len = 24usize
+        .saturating_add(prefix_len.saturating_mul(4))
+        .saturating_add(mtp_count.saturating_mul(24))
+        .saturating_add(prompt_len);
+    if raw_body.len() != expected_len {
+        let _ = write_binary_response(stream, 400, b"ERR_LGBQ_LEN_MISMATCH");
+        return;
+    }
+
+    let mut pos = 24usize;
+    let mut prefix_tokens = Vec::with_capacity(prefix_len.min(1024));
+    for _ in 0..prefix_len {
+        prefix_tokens.push(u32::from_le_bytes([
+            raw_body[pos],
+            raw_body[pos + 1],
+            raw_body[pos + 2],
+            raw_body[pos + 3],
+        ]));
+        pos += 4;
+    }
+    let mut mtp_branches = Vec::with_capacity(mtp_count.min(8));
+    for _ in 0..mtp_count {
+        let mut toks = [0u32; 4];
+        for slot in &mut toks {
+            *slot = u32::from_le_bytes([
+                raw_body[pos],
+                raw_body[pos + 1],
+                raw_body[pos + 2],
+                raw_body[pos + 3],
+            ]);
+            pos += 4;
+        }
+        let blen = raw_body[pos] as usize;
+        pos += 4;
+        let conf_q16 = u32::from_le_bytes([
+            raw_body[pos],
+            raw_body[pos + 1],
+            raw_body[pos + 2],
+            raw_body[pos + 3],
+        ]);
+        pos += 4;
+        if (1..=4).contains(&blen) {
+            mtp_branches.push(MtpLookaheadBranch::new(&toks[..blen], conf_q16));
+        }
+    }
+    let Ok(prompt_str) = std::str::from_utf8(&raw_body[pos..pos + prompt_len]) else {
+        let _ = write_binary_response(stream, 400, b"ERR_LGBQ_UTF8");
+        return;
+    };
+
+    let t0 = Instant::now();
+    let filter = EpochFilter::new(epoch);
+    let mut tree = GraftedDraftTree::empty();
+    let include_mask = (flags & GRAFT_BIN_FLAG_INCLUDE_BITMASK) != 0;
+    let mut bitmask = VocabBitmask200k::new_all_allowed();
+
+    {
+        let g = state.engine.read().expect("engine read");
+        g.graft_for_prefix(
+            prompt_str,
+            &prefix_tokens,
+            &mtp_branches,
+            &filter,
+            None,
+            &MtpGraftConfig::default(),
+            &mut tree,
+        );
+        if include_mask {
+            let vocab_cap = g.tokenizer().vocab_size().clamp(256, VOCAB_200K_SIZE);
+            let _ = ContractDfaState::from_u32(dfa_state_raw).unwrap_or_default();
+            bitmask.clear_above(vocab_cap);
+        }
+    }
+    let latency_ns = t0.elapsed().as_nanos() as u64;
+    state.queries_served.fetch_add(1, Ordering::Relaxed);
+    if !tree.is_empty() {
+        state.fires_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut payload = Vec::with_capacity(3_592 + if include_mask { 25_000 } else { 0 });
+    tree.write_le_into(&mut payload);
+    if include_mask {
+        bitmask.write_le_into(&mut payload);
+    }
+    let payload_crc = crc32_ieee(&payload);
+
+    let mut resp = Vec::with_capacity(32 + payload.len());
+    resp.extend_from_slice(&GRAFT_BIN_RESP_MAGIC);
+    resp.extend_from_slice(&1u16.to_le_bytes());
+    resp.extend_from_slice(&(flags as u16).to_le_bytes());
+    resp.extend_from_slice(&latency_ns.to_le_bytes());
+    resp.extend_from_slice(&payload_crc.to_le_bytes());
+    resp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    resp.extend_from_slice(&0u64.to_le_bytes());
+    resp.extend_from_slice(&payload);
+
+    let _ = write_binary_response(stream, 200, &resp);
+}
+
+/// Issue a single binary HTTP/1.1 `POST` (e.g. `/graft-bin`) to a loopback daemon and return `(status_code, raw_body)`.
+pub fn send_daemon_binary_request(
+    addr: &str,
+    path: &str,
+    raw_body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let sock_addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid daemon address `{addr}`: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200))
+        .map_err(|e| format!("connect {sock_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
+
+    let hdr = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        raw_body.len()
+    );
+    stream
+        .write_all(hdr.as_bytes())
+        .map_err(|e| format!("write header {sock_addr}: {e}"))?;
+    stream
+        .write_all(raw_body)
+        .map_err(|e| format!("write body {sock_addr}: {e}"))?;
+
+    let mut resp_bytes = Vec::with_capacity(4096);
+    stream
+        .read_to_end(&mut resp_bytes)
+        .map_err(|e| format!("read {sock_addr}: {e}"))?;
+    let Some(split_idx) = find_double_crlf(&resp_bytes) else {
+        return Err("malformed HTTP response from daemon".to_string());
+    };
+    let head = String::from_utf8_lossy(&resp_bytes[..split_idx]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(500);
+    Ok((status, resp_bytes[split_idx + 4..].to_vec()))
+}
+
+fn write_binary_response(
+    stream: &mut TcpStream,
+    status: u16,
+    raw_body: &[u8],
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    let hdr = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        raw_body.len()
+    );
+    stream.write_all(hdr.as_bytes())?;
+    stream.write_all(raw_body)?;
+    stream.flush()
+}
+
+fn read_http_request_bytes(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let mut header_end: Option<usize> = None;
@@ -652,9 +1061,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
     if buf.len() < body_start + content_len {
         return None;
     }
-    let body = std::str::from_utf8(&buf[body_start..body_start + content_len])
-        .ok()?
-        .to_string();
+    let body = buf[body_start..body_start + content_len].to_vec();
     Some((method, path, body))
 }
 

@@ -1042,3 +1042,680 @@ fn e2e_speculative_abort_leaves_worktree_and_head_untouched() {
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn bvocab_v1_binary_codec_roundtrips_multilingual_bpe_and_rejects_corrupt_checksums() {
+    use lunasense::{
+        BvocabTokenizer, EpochFilter, GateConfig, GateDecision, LunasenseEngine, PreTokenizerMode,
+        SpanMeta, SubwordTokenizer, Tokenizer, VocabBridge, BVOCAB_MAGIC,
+    };
+
+    let bvocab = BvocabTokenizer::from_subword_list(
+        "code-bpe-test",
+        &[
+            b"pub",
+            b" fn",
+            b" verify",
+            b"_quorum",
+            b"_frame",
+            b"epoch",
+            b"Result",
+            "検証".as_bytes(),
+        ],
+        9_999,
+    )
+    .expect("build bvocab");
+    assert_eq!(bvocab.id(), "code-bpe-test");
+    assert_eq!(bvocab.mode(), PreTokenizerMode::O200k);
+
+    let sample = "pub fn verify_quorum_frame(epoch: i64) -> Result<bool, String> // 検証完了";
+    let ids = bvocab.encode(sample);
+    assert!(ids.len() < sample.len(), "expected multi-byte BPE merges");
+    assert_eq!(bvocab.decode(&ids), sample);
+
+    // Direct shared-BPE LunasenseEngine (`0 ns` VocabBridge::identity)
+    let eng_bv = LunasenseEngine::from_texts_with_bvocab(
+        bvocab.clone(),
+        &[(
+            "pub fn verify_quorum_frame(epoch: i64, strict_crc: bool) -> Result<u64, FrameErr>;\n",
+            SpanMeta::active_verified(1),
+        )],
+        GateConfig::default(),
+    );
+    let dec = eng_bv.draft_for_prefix(
+        "implement frame verifier caller",
+        "pub fn verify_quorum_fr",
+        &EpochFilter::new(0),
+    );
+    assert!(matches!(dec, GateDecision::Fire { .. }));
+
+    // Dynamic VocabBridge against SubwordTokenizer
+    let sub_tok = SubwordTokenizer::new();
+    let _ = sub_tok.encode(sample);
+    let bridge = VocabBridge::from_tokenizers(&bvocab, &sub_tok);
+    assert!(!bridge.is_identity());
+    let mapped_idx = bridge.map_decoder_prefix_to_index(&ids, &bvocab, &sub_tok);
+    let roundtrip_dec = bridge.map_index_chain_to_decoder(&mapped_idx);
+    assert_eq!(bvocab.decode(&roundtrip_dec), sample);
+
+    // Fail-closed FNV-1a corruption check
+    let mut raw = BvocabTokenizer::build_bvocab_bytes(
+        "tiny",
+        PreTokenizerMode::RawBytes,
+        &[(b"a", 0), (b"b", 1), (b"ab", 2)],
+        3,
+        "<|end|>",
+    )
+    .unwrap();
+    assert_eq!(&raw[0..8], &BVOCAB_MAGIC);
+    let last = raw.len() - 1;
+    raw[last] ^= 0xFF;
+    assert!(BvocabTokenizer::from_bvocab_bytes(&raw).is_err());
+}
+
+#[test]
+fn healed_lookahead_mtp_graft_attaches_long_range_subtrees_and_builds_u128_causal_masks() {
+    use lunasense::{
+        EpochFilter, GateConfig, GraftedDraftTree, LunasenseEngine, MtpGraftConfig,
+        MtpLookaheadBranch, SpanMeta, Tokenizer, GRAFTED_TREE_WIRE_BYTES,
+        GRAFT_ORIGIN_HEALED_LOOKAHEAD, GRAFT_ORIGIN_NEURAL_MTP,
+    };
+
+    let corpus = [
+        (
+            "pub fn dispatch_consensus_wave(cluster_id: u64, quorum_lcb_q16: u32, strict_fence: bool) -> Result<WaveReceipt, ConsensusErr>;\n",
+            SpanMeta::active_verified(10),
+        ),
+        (
+            "pub fn dispatch_consensus_wave(cluster_id: u64, quorum_lcb_q16: u32, strict_fence: bool) -> Result<WaveReceipt, ConsensusErr> {\n",
+            SpanMeta::active_verified(11),
+        ),
+    ];
+    let engine = LunasenseEngine::from_texts(&corpus, GateConfig::default());
+    let tok = engine.tokenizer();
+
+    // Short prefix (`pub `) misses direct suffix dominance, while neural MTP predicts `fn dispatch_cons`
+    // ending mid-identifier (`_cons`) -> Stage 3 BPE-Healed Lookahead Grafting recovers `_consensus_wave(...)`!
+    let prefix_toks = tok.encode("pub");
+    let mtp_look = tok.encode(" fn dispatch_cons");
+    assert!((1..=4).contains(&mtp_look.len()));
+    let branch = MtpLookaheadBranch::new(&mtp_look, 58_000);
+
+    let mut tree = GraftedDraftTree::empty();
+    let cfg = MtpGraftConfig {
+        max_valid_token_id: 1_000_000,
+        ..MtpGraftConfig::default()
+    };
+    engine.graft_for_prefix(
+        "Complete consensus wave signature",
+        &prefix_toks,
+        &[branch],
+        &EpochFilter::new(0),
+        None,
+        &cfg,
+        &mut tree,
+    );
+
+    assert!(tree.mtp_seed_nodes >= 2);
+    assert!(
+        tree.grafted_lookahead_nodes >= 4,
+        "expected BPE-healed lookahead subtree grafted under MTP branch, got {}",
+        tree.grafted_lookahead_nodes
+    );
+    assert!(tree
+        .active_nodes()
+        .iter()
+        .any(|n| n.origin == GRAFT_ORIGIN_NEURAL_MTP));
+    assert!(tree
+        .active_nodes()
+        .iter()
+        .any(|n| n.origin == GRAFT_ORIGIN_HEALED_LOOKAHEAD));
+
+    // Verify topological order (`parent < idx`) and reflexive/transitive 128-bit causal masks
+    for (idx, node) in tree.active_nodes().iter().enumerate() {
+        assert!((node.parent as isize) < (idx as isize));
+        assert!(tree.causal_attends(idx, idx));
+        if node.parent >= 0 {
+            let p = node.parent as usize;
+            assert!(tree.causal_attends(idx, p));
+        }
+    }
+
+    // Reconstruct deepest grafted path and confirm full signature recovery
+    let deepest_idx = (0..tree.len())
+        .max_by_key(|&i| tree.nodes[i].depth)
+        .unwrap();
+    let reconstructed = format!("pub{}", tok.decode(&tree.path_tokens(deepest_idx)));
+    assert!(
+        reconstructed.contains("dispatch_consensus_wave(cluster_id: u64"),
+        "reconstructed={reconstructed}"
+    );
+
+    // Wire roundtrip check (`3,592` bytes)
+    let mut wire = Vec::new();
+    tree.write_le_into(&mut wire);
+    assert_eq!(wire.len(), GRAFTED_TREE_WIRE_BYTES);
+    let decoded_tree = GraftedDraftTree::from_le_bytes(&wire).unwrap();
+    assert_eq!(decoded_tree.len(), tree.len());
+    assert_eq!(
+        decoded_tree.grafted_lookahead_nodes,
+        tree.grafted_lookahead_nodes
+    );
+}
+
+#[test]
+fn mtp_graft_override_intent_guard_falls_back_to_pure_neural_mtp_with_zero_stale_leaks() {
+    use lunasense::{
+        EpochFilter, GateConfig, GraftedDraftTree, LunasenseEngine, MtpGraftConfig,
+        MtpLookaheadBranch, SpanMeta, Tokenizer, GRAFT_ORIGIN_NEURAL_MTP,
+    };
+
+    let engine = LunasenseEngine::from_texts(
+        &[(
+            "pub fn legacy_payment_charge(card_v1: &str, cents: u32) -> bool;\n",
+            SpanMeta::active_verified(1),
+        )],
+        GateConfig::default(),
+    );
+    let tok = engine.tokenizer();
+    let pfx = tok.encode("pub fn legacy_payment_charge(");
+    let mtp_v3 = tok.encode("req: &ChargeV3)");
+    let branch = MtpLookaheadBranch::new(&mtp_v3[..mtp_v3.len().min(4)], 60_000);
+
+    let mut tree = GraftedDraftTree::empty();
+    engine.graft_for_prefix(
+        "破壊的シグネチャ変更: v3スキーマを新設して引数を変更",
+        &pfx,
+        &[branch],
+        &EpochFilter::new(0),
+        None,
+        &MtpGraftConfig::default(),
+        &mut tree,
+    );
+
+    assert_eq!(tree.direct_matched_suffix_len, 0);
+    assert_eq!(tree.grafted_lookahead_nodes, 0);
+    assert!(!tree.is_empty());
+    assert!(
+        tree.active_nodes()
+            .iter()
+            .all(|n| n.origin == GRAFT_ORIGIN_NEURAL_MTP),
+        "override intent must emit 100% pure neural MTP nodes with zero legacy suffix leaks"
+    );
+}
+
+#[test]
+fn contract_decoding_dfa_enforces_25kb_slot_masks_and_negative_aco_quarantine() {
+    use lunasense::{
+        ContractDecodingDfa, ContractDfaState, GateConfig, LunasenseEngine, SpanMeta,
+        StigmergicBlackboard, SwarmConfig, Tokenizer, VerificationTier, VocabBitmask200k,
+        DEFAULT_BAN_ANTI_ETA, VOCAB_200K_BYTES,
+    };
+
+    let docs = [
+        (
+            "pub fn active_router_v2(pkt: &PacketV2) -> RouteId;\n",
+            SpanMeta::new(1, 2, i64::MAX, VerificationTier::Verified),
+        ),
+        (
+            "pub fn obsolete_router_v1(raw_ptr: usize) -> i32;\n",
+            SpanMeta::new(2, 0, 2, VerificationTier::Verified),
+        ),
+        (
+            "pub fn poisoned_untrusted_hook(cmd: &str) -> bool;\n",
+            SpanMeta::quarantined(3),
+        ),
+        (
+            "pub fn conflict_flaky_helper(x: u32) -> u32;\n",
+            SpanMeta::new(4, 2, i64::MAX, VerificationTier::Corroborated),
+        ),
+    ];
+    let engine = LunasenseEngine::from_texts(&docs, GateConfig::default());
+    let mut bb = StigmergicBlackboard::new();
+    for &(_, m) in &docs {
+        bb.seed_span(&m);
+    }
+    // Deposit ACO anti-pheromone onto span 4 (`conflict_flaky_helper`)
+    bb.update_pheromone(4, false, true, &SwarmConfig::default());
+
+    let focus = lunasense::AgentFocusPacket {
+        fencing_token: 1,
+        wave_id: 1,
+        base_commit: String::new(),
+        module_id: "routing".to_string(),
+        file_paths: vec!["src/routing.rs".to_string()],
+        owned_contracts: vec![lunasense::ContractCrystal {
+            crystal_id: 0,
+            symbol: "active_router_v2".to_string(),
+            module_id: "routing".to_string(),
+            probe_prefix: String::new(),
+            continuation: String::new(),
+            signature: "pub fn active_router_v2(pkt: &PacketV2) -> RouteId;".to_string(),
+            quorum_posterior: 1.0,
+            pheromone_mass: 4.0,
+            matched_suffix_len: 8,
+        }],
+        neighbor_contracts: vec![lunasense::ContractCrystal {
+            crystal_id: 1,
+            symbol: "verify_packet_crc".to_string(),
+            module_id: "crc".to_string(),
+            probe_prefix: String::new(),
+            continuation: String::new(),
+            signature: "pub fn verify_packet_crc(pkt: &PacketV2) -> bool;".to_string(),
+            quorum_posterior: 1.0,
+            pheromone_mass: 4.0,
+            matched_suffix_len: 8,
+        }],
+        neighbor_modules: vec!["crc".to_string()],
+        rendered_prompt: String::new(),
+    };
+
+    let tok = engine.tokenizer();
+    let _ = tok.encode("verify_packet_crc 4096");
+    let vocab_sz = tok.vocab_size() + 32;
+    let dfa = ContractDecodingDfa::from_focus_and_engine(
+        tok,
+        vocab_sz,
+        &focus,
+        &["4096".to_string()],
+        Some(&engine),
+        Some(&bb),
+        2,
+        DEFAULT_BAN_ANTI_ETA,
+    );
+    assert!(dfa.quarantined_token_count() >= 3);
+
+    let mut mask = VocabBitmask200k::new_empty();
+    assert_eq!(mask.byte_len(), VOCAB_200K_BYTES);
+
+    // 1. FreeBody bans superseded, quarantined, and ACO anti-pheromone symbols while allowing active ones
+    dfa.compute_allowed_vocab_bitmask(
+        "implement router",
+        ContractDfaState::FreeBody,
+        &[],
+        &mut mask,
+    );
+    let active_tok = tok.encode(" active_router_v2")[0];
+    let stale_tok = tok.encode(" obsolete_router_v1")[0];
+    let quar_tok = tok.encode(" poisoned_untrusted_hook")[0];
+    let aco_ban_tok = tok.encode(" conflict_flaky_helper")[0];
+    assert!(mask.is_allowed(active_tok));
+    assert!(!mask.is_allowed(stale_tok));
+    assert!(!mask.is_allowed(quar_tok));
+    assert!(!mask.is_allowed(aco_ban_tok));
+
+    // 2. NeighborCallOrType restricts root slot strictly to crystallized 1-hop neighbor symbols/types
+    dfa.compute_allowed_vocab_bitmask(
+        "call neighbor crc",
+        ContractDfaState::NeighborCallOrType,
+        &[],
+        &mut mask,
+    );
+    let neighbor_tok = tok.encode(" verify_packet_crc")[0];
+    assert!(mask.is_allowed(neighbor_tok));
+    assert!(!mask.is_allowed(stale_tok));
+    assert!(mask.count_allowed() <= 16);
+
+    // 3. Explicit override intent lifts negative quarantine bans cleanly
+    dfa.compute_allowed_vocab_bitmask(
+        "breaking change: redesign router API from scratch",
+        ContractDfaState::FreeBody,
+        &[],
+        &mut mask,
+    );
+    assert!(mask.is_allowed(stale_tok));
+}
+
+#[test]
+fn unsat_solver_detects_allen_interval_clashes_negative_diff_cycles_and_minimizes_muc() {
+    use lunasense::{
+        check_neighborhood_satisfiability, extract_minimal_unsat_core, ConstraintOp,
+        DifferenceConstraint, TypedConstraintAtom,
+    };
+
+    assert_eq!(std::mem::size_of::<TypedConstraintAtom>(), 24);
+
+    // Non-overlapping Allen epochs [0, 5) vs [5, 10) -> Sat!
+    let e_early =
+        TypedConstraintAtom::with_epochs(1, 0xABCD, 0, ConstraintOp::Le, 100.0, 100.0, 0, 5);
+    let e_late =
+        TypedConstraintAtom::with_epochs(2, 0xABCD, 0, ConstraintOp::Ge, 250.0, 250.0, 5, 10);
+    assert!(check_neighborhood_satisfiability(&[e_early, e_late], &[]).is_sat());
+
+    // Overlapping disjoint bounds + irrelevant noise atoms -> MUC isolates exact 2 conflicting atoms!
+    let c10 = TypedConstraintAtom::active_scalar(10, "MAX_BATCH", ConstraintOp::Le, 64.0, 64.0);
+    let noise = TypedConstraintAtom::active_scalar(55, "OTHER_TIMEOUT", ConstraintOp::Ge, 5.0, 5.0);
+    let c88 = TypedConstraintAtom::active_scalar(88, "MAX_BATCH", ConstraintOp::Ge, 128.0, 128.0);
+    let muc = extract_minimal_unsat_core(&[c10, noise, c88], &[]).expect("expected MUC");
+    assert_eq!(muc.atom_ids, vec![10, 88]);
+    assert_eq!(muc.trace, "[UNSAT #c10 vs #c88]");
+
+    // Difference-logic negative cycle: (x - y <= 5) + (y - z <= -10) + (z - x <= 2) => 0 <= -3 (UNSAT!)
+    let d1 = DifferenceConstraint::active(101, "x", "y", 5.0);
+    let d2 = DifferenceConstraint::active(102, "y", "z", -10.0);
+    let d3 = DifferenceConstraint::active(103, "z", "x", 2.0);
+    let d_irrelevant = DifferenceConstraint::active(999, "a", "b", 50.0);
+    let diff_muc =
+        extract_minimal_unsat_core(&[], &[d1, d_irrelevant, d2, d3]).expect("expected cycle MUC");
+    assert_eq!(diff_muc.atom_ids, vec![101, 102, 103]);
+    assert_eq!(diff_muc.trace, "[UNSAT #c101 vs #c102 vs #c103]");
+}
+
+#[test]
+fn tiled_symbol_mask_bank_scales_past_1000_symbols_for_sub_150us_what_if_blast_radius() {
+    use lunasense::{
+        analyze_counterfactual_what_if, CounterfactualWorkspace, HypotheticalChange, WhatIfConfig,
+    };
+
+    // Build a 1,050-symbol multi-file workspace (> 512 inline fast-path -> exercises SymbolMaskBank::Tiled)
+    let mut files = Vec::new();
+    let mut leaf_mod = String::from("pub const PROTOCOL_CAP: usize = 128;\n");
+    leaf_mod.push_str("pub fn core_kernel_0(x: usize) -> usize { x + PROTOCOL_CAP }\n");
+    for i in 1..1045usize {
+        leaf_mod.push_str(&format!(
+            "pub fn helper_sym_{i}(v: usize) -> usize {{ v ^ {i} }}\n"
+        ));
+    }
+    files.push(("src/kernel.rs".to_string(), leaf_mod));
+    files.push((
+        "src/hop1.rs".to_string(),
+        "pub fn stage_one_caller(a: usize) -> usize { core_kernel_0(a) + helper_sym_900(a) }\n"
+            .to_string(),
+    ));
+    files.push((
+        "src/hop2.rs".to_string(),
+        "pub fn stage_two_service(b: usize) -> usize { stage_one_caller(b) }\n".to_string(),
+    ));
+    files.push((
+        "src/hop3.rs".to_string(),
+        "pub fn stage_three_gateway(c: usize) -> usize { stage_two_service(c) }\n".to_string(),
+    ));
+
+    let ws = CounterfactualWorkspace::from_source_files(&files, &[]);
+    assert!(ws.symbol_count() > 1_040);
+
+    let change = HypotheticalChange::parse_cli_change(
+        "sig:core_kernel_0=pub fn core_kernel_0(x: usize, strict: bool) -> usize",
+    );
+    let rep = analyze_counterfactual_what_if(&ws, &change, &WhatIfConfig::default());
+    assert!(rep.signature_breaking_change);
+    assert!(!rep.has_violations());
+    assert_eq!(rep.affected_symbols.len(), 3);
+    assert_eq!(rep.affected_symbols[0].symbol, "stage_one_caller");
+    assert_eq!(rep.affected_symbols[0].hop_distance, 1);
+    assert_eq!(rep.affected_symbols[1].symbol, "stage_two_service");
+    assert_eq!(rep.affected_symbols[1].hop_distance, 2);
+    assert_eq!(rep.affected_symbols[2].symbol, "stage_three_gateway");
+    assert_eq!(rep.affected_symbols[2].hop_distance, 3);
+    assert!((100..=500).contains(&rep.budget_tokens));
+}
+
+#[test]
+fn agentgit_space_pre_gates_unsat_deltas_alerts_multihop_leases_and_blocks_unsat_wave_merges() {
+    use lunasense::{AgentGitSpace, DeltaDisposition, FileArtifact, WhatIfConfig};
+
+    let tmp = std::env::temp_dir().join(format!("lunasense_v050_space_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+    // Seed baseline multi-hop files with a `@pinned_arity` function and a global invariant
+    std::fs::write(
+        tmp.join("src/codec.rs"),
+        "// @pinned_arity\npub fn decode_packet(buf: &[u8]) -> usize {\n    buf.len()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/pipeline.rs"),
+        "pub fn run_pipeline(raw: &[u8]) -> usize {\n    decode_packet(raw)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/unleased_app.rs"),
+        "pub fn entry_app(raw: &[u8]) -> usize {\n    run_pipeline(raw)\n}\n",
+    )
+    .unwrap();
+
+    let space = AgentGitSpace::open_or_init(&tmp, "main").unwrap();
+    space
+        .register_spec_constraint("codec", "MAX_FRAME_BYTES <= 1024")
+        .unwrap();
+
+    let _ = space
+        .crystallize_contract("codec", "pub fn decode_packet(buf: &[u8]) -> usize;")
+        .unwrap();
+    let _ = space
+        .crystallize_contract("pipeline", "pub fn run_pipeline(raw: &[u8]) -> usize;")
+        .unwrap();
+
+    let f_codec = space
+        .claim_and_focus(
+            "agent-codec",
+            "codec",
+            "maintain codec",
+            vec!["src/codec.rs".to_string()],
+            vec!["decode_packet".to_string()],
+            vec![],
+        )
+        .unwrap();
+    let f_pipe = space
+        .claim_and_focus(
+            "agent-pipe",
+            "pipeline",
+            "maintain pipeline",
+            vec!["src/pipeline.rs".to_string()],
+            vec!["run_pipeline".to_string()],
+            vec![],
+        )
+        .unwrap();
+
+    // 1. Arity change on `@pinned_arity` symbol violates MUC -> rejected fail-closed with 0 mailbox spam!
+    let bad_disp = space
+        .propose_contract_delta_checked(
+            "agent-codec",
+            "decode_packet",
+            "pub fn decode_packet(buf: &[u8], flags: u32) -> usize;",
+            vec![],
+            &WhatIfConfig::default(),
+            true,
+        )
+        .unwrap();
+    assert!(matches!(bad_disp, DeltaDisposition::RejectedUnsat { .. }));
+    assert!(space.poll_agent_events("agent-pipe").is_empty());
+
+    // 2. Arity-preserving return-type change passes MUC, notifies leased `agent-pipe`, and spawns an
+    //    Open repair SpaceIntent for unleased 2-hop `src/unleased_app.rs`!
+    let ok_disp = space
+        .propose_contract_delta_checked(
+            "agent-codec",
+            "decode_packet",
+            "pub fn decode_packet(buf: &[u8]) -> u64;",
+            vec![],
+            &WhatIfConfig::default(),
+            true,
+        )
+        .unwrap();
+    match ok_disp {
+        DeltaDisposition::Applied {
+            notified_agents,
+            spawned_repair_intents,
+            ..
+        } => {
+            assert!(notified_agents.contains(&"agent-pipe".to_string()));
+            assert_eq!(spawned_repair_intents.len(), 1);
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+
+    // 3. Stage conflicting `MAX_FRAME_BYTES = 4096` (> 1024 pinned invariant) -> `integrate_wave`
+    //    blocks promotion in < 50us via the UNSAT pre-gate and attributes `agent-codec`!
+    space
+        .submit_worker_changes(
+            "agent-codec",
+            f_codec.fencing_token,
+            &[FileArtifact {
+                path: "src/codec.rs".to_string(),
+                content: "pub const MAX_FRAME_BYTES: usize = 4096;\npub fn decode_packet(buf: &[u8]) -> u64 { buf.len() as u64 }\n".to_string(),
+            }],
+            "violate frame cap",
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "agent-pipe",
+            f_pipe.fencing_token,
+            &[FileArtifact {
+                path: "src/pipeline.rs".to_string(),
+                content: "pub fn run_pipeline(raw: &[u8]) -> u64 { decode_packet(raw) }\n"
+                    .to_string(),
+            }],
+            "update caller",
+        )
+        .unwrap();
+
+    let wave_rep = space.integrate_wave(None, false).unwrap();
+    assert!(!wave_rep.passed);
+    assert!(wave_rep.promoted_commit_oid.is_none());
+    assert_eq!(wave_rep.culprit_agents, vec!["agent-codec".to_string()]);
+    assert!(wave_rep.diagnostic.contains("[UNSAT"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn daemon_graft_bin_binary_ipc_and_mcp_15_tools_coordinate_v050_end_to_end() {
+    use lunasense::{
+        crc32_ieee, send_daemon_binary_request, send_daemon_request, AgentGitSpace, DaemonServer,
+        GateConfig, GraftedDraftTree, JsonVal, LunasenseEngine, McpServer, SpanMeta, Tokenizer,
+        VocabBitmask200k, GRAFTED_TREE_WIRE_BYTES, GRAFT_BIN_FLAG_INCLUDE_BITMASK,
+        GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC, VOCAB_200K_BYTES,
+    };
+    use std::sync::{Arc, RwLock};
+
+    let tmp = std::env::temp_dir().join(format!("lunasense_v050_ipc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(
+        tmp.join("src/lib.rs"),
+        "pub const MAX_SLOTS: usize = 64;\npub fn sync_ledger_epoch(epoch_id: u64, strict_sig: bool) -> Result<u64, String> { Ok(epoch_id) }\n",
+    )
+    .unwrap();
+
+    let space = Arc::new(AgentGitSpace::open_or_init(&tmp, "main").unwrap());
+    let _ = space
+        .crystallize_contract(
+            "ledger",
+            "pub fn sync_ledger_epoch(epoch_id: u64, strict_sig: bool) -> Result<u64, String>;",
+        )
+        .unwrap();
+    let _ = space
+        .claim_and_focus(
+            "mcp-agent-1",
+            "ledger",
+            "implement ledger sync",
+            vec!["src/lib.rs".to_string()],
+            vec!["sync_ledger_epoch".to_string()],
+            vec![],
+        )
+        .unwrap();
+
+    let engine = LunasenseEngine::from_texts(
+        &[(
+            "pub fn sync_ledger_epoch(epoch_id: u64, strict_sig: bool) -> Result<u64, String>;\n",
+            SpanMeta::active_verified(1),
+        )],
+        GateConfig::default(),
+    );
+    let pfx_tokens = engine.tokenizer().encode("pub fn sync_ledger_epoch(");
+
+    // 1. Verify MCP Server lists all 15 tools and executes `lunasense_graft`, `lunasense_dfa_mask`, and `space_what_if`
+    let mcp = McpServer::new(
+        Arc::clone(&space),
+        Some(Arc::new(RwLock::new(LunasenseEngine::from_texts(
+            &[(
+                "pub fn sync_ledger_epoch(epoch_id: u64, strict_sig: bool) -> Result<u64, String>;\n",
+                SpanMeta::active_verified(1),
+            )],
+            GateConfig::default(),
+        )))),
+    );
+    let list_resp = mcp
+        .handle_jsonrpc_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .unwrap();
+    let list_val = JsonVal::parse(&list_resp).unwrap();
+    let tools_arr = list_val
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    assert_eq!(tools_arr.len(), 15);
+
+    let graft_rpc = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lunasense_graft","arguments":{"prefix":"pub fn sync_ledger_epoch("}}}"#,
+        )
+        .unwrap();
+    assert!(graft_rpc.contains("\\\"node_count\\\":"));
+
+    let dfa_rpc = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lunasense_dfa_mask","arguments":{"agent_id":"mcp-agent-1","state":"owned"}}}"#,
+        )
+        .unwrap();
+    assert!(dfa_rpc.contains("\\\"allowed_count\\\":"));
+
+    let whatif_rpc = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"space_what_if","arguments":{"change":"MAX_SLOTS >= 128"}}}"#,
+        )
+        .unwrap();
+    assert!(whatif_rpc.contains("\\\"has_violations\\\":true"));
+
+    // 2. Verify zero-JSON binary loopback `POST /graft-bin` (`LGBQ` -> `LGBR` + CRC-32 + tree + 25KB bitmask)
+    let daemon = DaemonServer::bind_with_space(
+        "127.0.0.1:0",
+        engine,
+        tmp.join("test.lsidx"),
+        Arc::clone(&space),
+        false,
+    )
+    .unwrap();
+    let addr = daemon.local_addr().to_string();
+    let srv_handle = std::thread::spawn(move || daemon.run_blocking().unwrap());
+
+    let prompt_bytes = b"implement caller";
+    let mut req = Vec::new();
+    req.extend_from_slice(&GRAFT_BIN_REQ_MAGIC);
+    req.extend_from_slice(&1u16.to_le_bytes());
+    req.extend_from_slice(&0u16.to_le_bytes());
+    req.extend_from_slice(&0i64.to_le_bytes());
+    req.extend_from_slice(&(pfx_tokens.len() as u16).to_le_bytes());
+    req.push(0u8); // 0 MTP branches
+    req.push(GRAFT_BIN_FLAG_INCLUDE_BITMASK);
+    req.extend_from_slice(&(prompt_bytes.len() as u32).to_le_bytes());
+    for &t in &pfx_tokens {
+        req.extend_from_slice(&t.to_le_bytes());
+    }
+    req.extend_from_slice(prompt_bytes);
+
+    let (status, resp_bin) = send_daemon_binary_request(&addr, "/graft-bin", &req).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(&resp_bin[0..4], &GRAFT_BIN_RESP_MAGIC);
+    let expected_crc = u32::from_le_bytes([resp_bin[16], resp_bin[17], resp_bin[18], resp_bin[19]]);
+    let payload_len =
+        u32::from_le_bytes([resp_bin[20], resp_bin[21], resp_bin[22], resp_bin[23]]) as usize;
+    assert_eq!(payload_len, GRAFTED_TREE_WIRE_BYTES + VOCAB_200K_BYTES);
+    let payload = &resp_bin[32..];
+    assert_eq!(payload.len(), payload_len);
+    assert_eq!(crc32_ieee(payload), expected_crc);
+
+    let parsed_tree = GraftedDraftTree::from_le_bytes(&payload[..GRAFTED_TREE_WIRE_BYTES]).unwrap();
+    assert!(!parsed_tree.is_empty());
+    let parsed_mask = VocabBitmask200k::from_le_bytes(&payload[GRAFTED_TREE_WIRE_BYTES..]).unwrap();
+    assert!(parsed_mask.count_allowed() >= 128);
+
+    let _ = send_daemon_request(&addr, "POST", "/shutdown", Some("{}")).unwrap();
+    srv_handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

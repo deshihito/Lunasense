@@ -1,16 +1,22 @@
-//! **Lunasense (`v0.4.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
-//! and Integrated **AgentGit Native Shared Space** (`AgentGithub` unified) engine.
+//! **Lunasense (`v0.5.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
+//! Integrated **AgentGit Native Shared Space**, **`MTP × Lunasense` Healed Lookahead Tree Grafting**,
+//! **`25,000B` Contract Bitmask DFA**, and **`< 150 µs` Counterfactual What-If + `< 10 µs` UNSAT** engine.
 //!
-//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens and eliminates multi-agent
-//! text/ABI conflicts via **Stigmergic Contract Crystallization**, **Ant-Colony Pheromone Routing**,
-//! **Honeybee Quorum Consensus**, **Exclusive Multi-Granularity Symbol/File Leases**, **Zero-Worktree
-//! Git Object Staging (`refs/lunasense/space/*`)**, **N-Way In-Memory `git merge-tree` Synthesis**,
-//! and a built-in **JSON-RPC 2.0 MCP Server**.
+//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens, accelerates local LLM
+//! tree-attention speculative decoding, and eliminates multi-agent text/ABI/spec conflicts via
+//! **Stigmergic Contract Crystallization**, **Ant-Colony Pheromone Routing**, **Honeybee Quorum
+//! Consensus**, **Exclusive Multi-Granularity Symbol/File Leases**, **Zero-Worktree Git Object
+//! Staging (`refs/lunasense/space/*`)**, **N-Way In-Memory `git merge-tree` Synthesis**, and a
+//! built-in **JSON-RPC 2.0 MCP Server**.
 
 #![forbid(unsafe_code)]
 
+pub mod blast;
+pub mod bvocab;
 pub mod daemon;
+pub mod dfa;
 pub mod gate;
+pub mod graft;
 pub mod json;
 pub mod mcp;
 pub mod oracle;
@@ -19,24 +25,51 @@ pub mod suffix;
 pub mod swarm;
 pub mod tokenizer;
 
+pub use blast::{
+    analyze_counterfactual_what_if, check_neighborhood_satisfiability,
+    extract_constraints_from_source, extract_minimal_unsat_core, BlastRadiusReport, ConstraintOp,
+    CounterfactualWorkspace, DifferenceConstraint, HypotheticalChange, ImpactedSpecSpan,
+    ImpactedSymbolSpan, MinimalUnsatCore, SatResult, SpecConstraintRecord, SymbolMaskBank,
+    TypedConstraintAtom, UnsatKind, UnsatWitness, WhatIfConfig, WorkspaceSymbol,
+    INLINE_BITSET_SYMBOLS, MAX_NEIGHBORHOOD_VARS, MAX_WHAT_IF_BUDGET_TOKENS,
+    MIN_WHAT_IF_BUDGET_TOKENS, PROP_SIGNATURE_ARITY,
+};
+pub use bvocab::{
+    fnv1a_64_raw, BvocabTokenizer, PreTokenizerMode, VocabBridge, BVOCAB_MAGIC, BVOCAB_VERSION,
+};
 pub use daemon::{
-    escape_json, load_engine_from_file, send_daemon_request, DaemonServer, DaemonState,
-    DEFAULT_DAEMON_ADDR,
+    escape_json, load_engine_from_file, send_daemon_binary_request, send_daemon_request,
+    DaemonServer, DaemonState, DEFAULT_DAEMON_ADDR, GRAFT_BIN_FLAG_INCLUDE_BITMASK,
+    GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC,
+};
+pub use dfa::{
+    ContractDecodingDfa, ContractDfaState, FlatTokenTrie, VocabBitmask200k, DEFAULT_BAN_ANTI_ETA,
+    VOCAB_200K_BYTES, VOCAB_200K_SIZE, VOCAB_200K_WORDS,
 };
 pub use gate::{
     compute_bayesian_lcb, detect_override_intent, format_tail_push, truncate_to_syntactic_boundary,
     GateConfig, GateDecision, SafetyGate,
+};
+pub use graft::{
+    synthesize_healed_mtp_graft, DraftTreeNode, GraftedDraftTree, LunasenseSuffixSource,
+    MtpGraftConfig, MtpLookaheadBranch, SuffixContinuationSource, SuffixProposalBuf,
+    SuffixQueryLimits, DEFAULT_MIN_MTP_GRAFT_CONFIDENCE_Q16, DEFAULT_TAU_SCORE_Q16,
+    GRAFTED_TREE_WIRE_BYTES, GRAFT_ORIGIN_HEALED_LOOKAHEAD, GRAFT_ORIGIN_NEURAL_MTP,
+    GRAFT_ORIGIN_SUFFIX_ARENA, MAX_GRAFT_BRANCH_DEGREE, MAX_GRAFT_LOOKAHEAD_K, MAX_MTP_BRANCHES,
+    MAX_MTP_LOOKAHEAD_TOKENS, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, MTP_ONLY_SPAN_ORD,
 };
 pub use json::JsonVal;
 pub use mcp::{write_agent_mcp_configs, McpServer};
 pub use oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
 pub use space::{
     benchmark_space_vs_worktrees, AgentFocusPacket, AgentGitSpace, DeferredOracleSlot,
-    FileArtifact, IntentStatus, LeaseConflict, SpaceBenchReport, SpaceEvent, SpaceIntent,
-    SpaceLease, WaveIntegrationReport, WorkerStageReceipt, AGH_COMPAT_STATE_REF, SPACE_STATE_REF,
-    VERIFY_LINEAGE_PREFIX, WORKER_REF_PREFIX,
+    DeltaDisposition, FileArtifact, IntentStatus, LeaseConflict, SpaceBenchReport, SpaceEvent,
+    SpaceIntent, SpaceLease, WaveIntegrationReport, WorkerStageReceipt, AGH_COMPAT_STATE_REF,
+    SPACE_STATE_REF, VERIFY_LINEAGE_PREFIX, WORKER_REF_PREFIX,
 };
-pub use suffix::{crc32_ieee, InputSpan, RawDraftResult, SuffixIndex, MAX_DRAFT_DEPTH, Q16_ONE};
+pub use suffix::{
+    crc32_ieee, InputSpan, RawDraftResult, RootCandidate, SuffixIndex, MAX_DRAFT_DEPTH, Q16_ONE,
+};
 pub use swarm::{
     extract_primary_symbol, CompactForageHit, ContractCrystal, ForageHit, PheromoneEntry,
     StigmergicBlackboard, SwarmConfig, SwarmCoordinator, SwarmExecutionPlan, SwarmModuleSpec,
@@ -44,7 +77,7 @@ pub use swarm::{
 };
 pub use tokenizer::{SubwordTokenizer, TokenId, Tokenizer};
 
-/// High-level standalone Push-MTP engine bundling a [`Tokenizer`], [`SuffixIndex`], and [`SafetyGate`].
+/// High-level standalone Push-MTP & Tree-Grafting engine bundling a [`Tokenizer`], [`SuffixIndex`], and [`SafetyGate`].
 #[derive(Debug)]
 pub struct LunasenseEngine<T: Tokenizer = SubwordTokenizer> {
     tokenizer: T,
@@ -89,6 +122,30 @@ impl LunasenseEngine<SubwordTokenizer> {
     }
 }
 
+impl LunasenseEngine<BvocabTokenizer> {
+    /// Build a [`LunasenseEngine`] directly in a shared `.bvocab` BPE token space (`0 ns` ID translation).
+    pub fn from_texts_with_bvocab(
+        bvocab: BvocabTokenizer,
+        documents: &[(&str, SpanMeta)],
+        gate_cfg: GateConfig,
+    ) -> Self {
+        let encoded: Vec<(Vec<TokenId>, SpanMeta)> = documents
+            .iter()
+            .map(|(txt, meta)| (bvocab.encode(txt), *meta))
+            .collect();
+        let borrowed: Vec<InputSpan<'_>> = encoded
+            .iter()
+            .map(|(toks, meta)| InputSpan::new(toks.as_slice(), *meta))
+            .collect();
+        let index = SuffixIndex::build(&borrowed);
+        Self {
+            tokenizer: bvocab,
+            index,
+            gate: SafetyGate::new(gate_cfg),
+        }
+    }
+}
+
 impl<T: Tokenizer> LunasenseEngine<T> {
     /// Construct from custom [`Tokenizer`], [`SuffixIndex`], and [`GateConfig`].
     pub const fn new(tokenizer: T, index: SuffixIndex, gate_cfg: GateConfig) -> Self {
@@ -112,6 +169,22 @@ impl<T: Tokenizer> LunasenseEngine<T> {
     /// Borrow the underlying [`Tokenizer`].
     pub const fn tokenizer(&self) -> &T {
         &self.tokenizer
+    }
+
+    /// Borrow active [`GateConfig`].
+    pub const fn gate_config(&self) -> &GateConfig {
+        self.gate.config()
+    }
+
+    /// Decode up to `max_tokens` from the start of `span_idx` (used for symbol extraction & quarantine).
+    pub fn decode_span_preview(&self, span_idx: usize, max_tokens: usize) -> Option<String> {
+        let (start, end) = self.index.span_token_range(span_idx)?;
+        let take_end = end.min(start.saturating_add(max_tokens));
+        let mut toks = Vec::with_capacity(take_end.saturating_sub(start));
+        for pos in start..take_end {
+            toks.push(self.index.token_at(pos));
+        }
+        Some(self.tokenizer.decode(&toks))
     }
 
     /// Propose a single safety-gated Push-MTP continuation for `(user_prompt, prefix_text)`.
@@ -142,6 +215,35 @@ impl<T: Tokenizer> LunasenseEngine<T> {
         };
 
         self.gate.evaluate(user_prompt, prefix_text, &raw, &decoded)
+    }
+
+    /// Synthesize a unified `<= 128`-node [`GraftedDraftTree`] combining neural `mtp_branches`
+    /// with BPE-healed long-range `u24` suffix subtrees and `128`-bit causal tree-attention masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graft_for_prefix<O: ValidityOracle>(
+        &self,
+        user_prompt: &str,
+        prefix_tokens: &[TokenId],
+        mtp_branches: &[MtpLookaheadBranch],
+        oracle: &O,
+        blackboard: Option<&StigmergicBlackboard>,
+        cfg: &MtpGraftConfig,
+        out_tree: &mut GraftedDraftTree,
+    ) {
+        let src = LunasenseSuffixSource {
+            engine: self,
+            oracle,
+            blackboard,
+            user_prompt,
+        };
+        synthesize_healed_mtp_graft(
+            user_prompt,
+            prefix_tokens,
+            mtp_branches,
+            &src,
+            cfg,
+            out_tree,
+        );
     }
 
     /// Transform a user prompt by appending verified continuations for any probes that pass [`SafetyGate`],

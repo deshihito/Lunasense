@@ -1,0 +1,15 @@
+[package]
+name = "lunasense-ffi"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Opt-in Ring-1 zero-allocation C-ABI FFI wrapper for Lunasense v0.5.0 MTP Tree Grafting & 25KB Contract Bitmask DFA"
+license = "MIT"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+lunasense = { path = "../.." }
