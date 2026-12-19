@@ -37,12 +37,12 @@ pub use blast::{
     MIN_WHAT_IF_BUDGET_TOKENS, PROP_SIGNATURE_ARITY,
 };
 pub use blitz::{
-    blitz_report_to_json, extract_symbol_spans, find_symbol_span, format_blitz_error_json,
-    format_blitz_report_json_string, format_pack_report_json_string, pack_report_to_json,
-    parse_luna_patches, resolve_default_sync_worktree, run_blitz, run_pack,
-    validate_blitz_patch_path, validate_repo_rel_path, AgentPatch, BlitzConfig, BlitzPatchOp,
-    BlitzReport, BlitzResponseInput, LineAttribution, MicroRepairPacket, PackReport, PackTarget,
-    SymbolSpan, ZeroToolPacket,
+    blitz_report_to_json, extract_symbol_spans, find_symbol_span, find_symbol_span_in_source,
+    format_blitz_error_json, format_blitz_report_json_string, format_pack_report_json_string,
+    pack_report_to_json, parse_luna_patches, read_repo_file_no_symlink,
+    resolve_default_sync_worktree, run_blitz, run_pack, validate_blitz_patch_path,
+    validate_repo_rel_path, AgentPatch, BlitzConfig, BlitzPatchOp, BlitzReport, BlitzResponseInput,
+    LineAttribution, MicroRepairPacket, PackReport, PackTarget, SymbolSpan, ZeroToolPacket,
 };
 pub use bvocab::{
     fnv1a_64_raw, BvocabTokenizer, PreTokenizerMode, VocabBridge, BVOCAB_MAGIC, BVOCAB_VERSION,

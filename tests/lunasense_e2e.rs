@@ -4021,3 +4021,337 @@ fn blitz_regression_round2_workspace_worktree_edition_strict_and_named_branch() 
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blitz_unqualified_symbol_resolution_candidates_and_alias_collision() {
+    let base =
+        std::env::temp_dir().join(format!("lunasense_unqualified_sym_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"sym_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        r#"pub struct Alpha;
+impl Alpha {
+    pub fn unique_method(&self, x: i32) -> i32 {
+        x + 1
+    }
+    pub fn shared_name(&self) -> i32 {
+        1
+    }
+}
+
+pub struct Beta;
+impl Beta {
+    pub fn shared_name(&self) -> i32 {
+        2
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lunasense.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lunasense.local")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // 1. Unique unqualified symbol resolves cleanly to `Alpha::unique_method`
+    let pack = lunasense::run_pack(
+        &repo,
+        &[lunasense::PackTarget {
+            agent_id: "w1".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "unique_method".to_string(),
+            instruction: "add 10".to_string(),
+        }],
+    )
+    .expect("unique unqualified symbol should resolve");
+    assert_eq!(pack.packets.len(), 1);
+    assert_eq!(pack.packets[0].qualified_symbol, "Alpha::unique_method");
+
+    // 2. Ambiguous unqualified symbol returns an error listing exact candidates
+    let ambig_err = lunasense::run_pack(
+        &repo,
+        &[lunasense::PackTarget {
+            agent_id: "w2".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "shared_name".to_string(),
+            instruction: "update".to_string(),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        ambig_err.contains("Alpha::shared_name") && ambig_err.contains("Beta::shared_name"),
+        "expected candidates in error, got: {ambig_err}"
+    );
+
+    // 3. Wrong type qualifier still suggests the matching short-name candidate in-file
+    let miss_err = lunasense::run_pack(
+        &repo,
+        &[lunasense::PackTarget {
+            agent_id: "w3".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "WrongType::unique_method".to_string(),
+            instruction: "update".to_string(),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        miss_err.contains("Alpha::unique_method"),
+        "expected near-match candidate in error, got: {miss_err}"
+    );
+
+    // 4. Mixed qualified + unqualified `@replace` targeting the same span must collide fail-closed
+    let col_err = lunasense::run_blitz(
+        &repo,
+        &[
+            lunasense::BlitzResponseInput {
+                agent_id: "w_a".to_string(),
+                raw_text: "@replace src/lib.rs::Alpha::unique_method { pub fn unique_method(&self, x: i32) -> i32 { x + 2 } }".to_string(),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w_b".to_string(),
+                raw_text: "@replace src/lib.rs::unique_method { pub fn unique_method(&self, x: i32) -> i32 { x + 3 } }".to_string(),
+            },
+        ],
+        &lunasense::BlitzConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        col_err.contains("same-symbol collision"),
+        "expected same-symbol collision, got: {col_err}"
+    );
+
+    // 5. Single unqualified `@replace` promotes cleanly through blitz
+    let ok_rep = lunasense::run_blitz(
+        &repo,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_ok".to_string(),
+            raw_text: "@replace src/lib.rs::unique_method { pub fn unique_method(&self, x: i32) -> i32 { x + 10 } }".to_string(),
+        }],
+        &lunasense::BlitzConfig::default(),
+    )
+    .expect("unqualified @replace should succeed");
+    assert!(ok_rep.ok);
+    assert_eq!(ok_rep.promoted_agents, vec!["w_ok"]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn blitz_rejects_unqualified_when_inline_mod_collides_and_filters_unselectable_candidates() {
+    let base =
+        std::env::temp_dir().join(format!("lunasense_devin_pr7_guards_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"pr7_guards\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        r#"pub struct Local;
+impl Local {
+    pub fn encode(&self) -> u32 { 1 }
+}
+
+pub mod remote {
+    pub struct Remote;
+    impl Remote {
+        pub fn encode(&self) -> u32 { 2 }
+    }
+}
+
+pub trait Draw {
+    fn render(&self) -> u32;
+}
+pub struct Widget;
+impl Widget {
+    pub fn render(&self) -> u32 { 10 }
+}
+impl Draw for Widget {
+    fn render(&self) -> u32 { 20 }
+}
+"#,
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lunasense.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lunasense.local")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let head_before = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+
+    // Finding #1: Unqualified `encode` must be rejected when inline `mod remote` also defines `fn encode`
+    let err = lunasense::run_blitz(
+        &repo,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_mod".to_string(),
+            raw_text: "@replace src/lib.rs::encode { pub fn encode(&self) -> u32 { 3 } }"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("ambiguous unqualified symbol"),
+        "expected inline-mod ambiguity error, got: {err}"
+    );
+    let head_after = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        head_before, head_after,
+        "blitz must not create a commit on ambiguity"
+    );
+
+    // Finding #2: Inherent `Widget::render` + `impl Draw for Widget { fn render }` must NOT suggest unselectable `Widget::render`
+    let render_err = lunasense::run_pack(
+        &repo,
+        &[lunasense::PackTarget {
+            agent_id: "w_r".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "render".to_string(),
+            instruction: "update".to_string(),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        render_err.contains("(Draw as Widget)::render")
+            && render_err.contains("has no unique selector"),
+        "expected selectable trait impl + inherent caveat, got: {render_err}"
+    );
+
+    // Finding #3: CLI `lunasense pack` with README-style shell-unquoted `std::io` instruction & qualified no-instruction
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let out_json = base.join("pack_cli.json");
+    let st = std::process::Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--target",
+            "w1=src/lib.rs::Local::encode::Use std::io::Result here",
+            "--target",
+            "w2=src/lib.rs::Local::encode",
+            "-o",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "cli pack failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let txt = std::fs::read_to_string(&out_json).unwrap();
+    assert!(txt.contains("Use std::io::Result here"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pack_cli_preserves_mixed_target_and_targets_json_order() {
+    let base = std::env::temp_dir().join(format!("lunasense_pack_order_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"ord\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn f1() -> i32 { 1 }\npub fn f2() -> i32 { 2 }\npub fn f3() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let tjson = base.join("t.json");
+    std::fs::write(
+        &tjson,
+        r#"[{"agent_id":"w2","file_path":"src/lib.rs","symbol":"f2","instruction":"second"}]"#,
+    )
+    .unwrap();
+    let out_json = base.join("out.json");
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+    let st = std::process::Command::new(bin)
+        .args([
+            "pack",
+            "--target",
+            "w1=src/lib.rs::f1::first",
+            "--targets-json",
+            tjson.to_str().unwrap(),
+            "--target",
+            "w3=src/lib.rs::f3::third",
+            "--repo",
+            repo.to_str().unwrap(),
+            "-o",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let parsed = lunasense::JsonVal::parse(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let ids: Vec<&str> = parsed
+        .get("packets")
+        .and_then(lunasense::JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|p| p.get_str("agent_id").unwrap())
+        .collect();
+    assert_eq!(ids, vec!["w1", "w2", "w3"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
