@@ -26,19 +26,26 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Default loopback address for the resident Lunasense daemon.
 pub const DEFAULT_DAEMON_ADDR: &str = "127.0.0.1:18765";
 
 const MAX_HTTP_REQUEST_BYTES: usize = 1024 * 1024;
 
+enum AuthPolicy {
+    Disabled,
+    Required(String),
+    InvalidEmpty,
+}
+
 /// Shared hot-resident state served by [`DaemonServer`].
 pub struct DaemonState {
     engine: RwLock<LunasenseEngine<SubwordTokenizer>>,
     index_path: RwLock<PathBuf>,
     space: RwLock<Option<Arc<AgentGitSpace>>>,
-    auth_token: RwLock<Option<String>>,
+    auth_token: RwLock<AuthPolicy>,
+    non_loopback: AtomicBool,
     started_at: Instant,
     queries_served: AtomicU64,
     fires_total: AtomicU64,
@@ -52,7 +59,8 @@ impl DaemonState {
             engine: RwLock::new(engine),
             index_path: RwLock::new(index_path),
             space: RwLock::new(None),
-            auth_token: RwLock::new(None),
+            auth_token: RwLock::new(AuthPolicy::Disabled),
+            non_loopback: AtomicBool::new(false),
             started_at: Instant::now(),
             queries_served: AtomicU64::new(0),
             fires_total: AtomicU64::new(0),
@@ -65,22 +73,52 @@ impl DaemonState {
         *self.space.write().expect("space write") = Some(space);
     }
 
+    /// Configure or clear the required Bearer authentication token, failing closed on empty/control-char input.
+    pub fn try_set_auth_token(&self, token: Option<String>) -> Result<(), String> {
+        let mut guard = self.auth_token.write().expect("auth_token write");
+        match token {
+            None => {
+                *guard = AuthPolicy::Disabled;
+                Ok(())
+            }
+            Some(raw) => {
+                if self.non_loopback.load(Ordering::Acquire) {
+                    *guard = AuthPolicy::InvalidEmpty;
+                    return Err(
+                        "refusing to enable plaintext HTTP Bearer token on a non-loopback listener"
+                            .to_string(),
+                    );
+                }
+                let t = raw.trim();
+                if t.is_empty() || t.contains('\r') || t.contains('\n') {
+                    *guard = AuthPolicy::InvalidEmpty;
+                    Err(
+                        "daemon authentication token must not be empty or contain control characters"
+                            .to_string(),
+                    )
+                } else {
+                    *guard = AuthPolicy::Required(t.to_string());
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// Configure or clear the required Bearer authentication token for mutating/code-executing HTTP routes.
+    /// Empty or invalid tokens fail closed (`401 Unauthorized`) rather than disabling authentication.
     pub fn set_auth_token(&self, token: Option<String>) {
-        let cleaned = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        *self.auth_token.write().expect("auth_token write") = cleaned;
+        let _ = self.try_set_auth_token(token);
     }
 
     fn verify_bearer(&self, provided: Option<&str>) -> Result<bool, ()> {
         let guard = self.auth_token.read().expect("auth_token read");
-        match guard.as_deref() {
-            Some(expected) => match provided {
+        match &*guard {
+            AuthPolicy::Required(expected) => match provided {
                 Some(got) if ct_eq_bytes(expected.as_bytes(), got.as_bytes()) => Ok(true),
                 _ => Err(()),
             },
-            None => Ok(false),
+            AuthPolicy::InvalidEmpty => Err(()),
+            AuthPolicy::Disabled => Ok(false),
         }
     }
 }
@@ -96,36 +134,64 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Generate a 256-bit (64-hex-char) authentication token using OS entropy (`/dev/urandom`) mixed with runtime state.
-pub fn generate_daemon_auth_token() -> String {
-    let mut seed_bytes = [0u8; 32];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut seed_bytes);
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let addr_entropy = (&seed_bytes as *const _ as usize) as u64;
-    let mut s0 =
-        (nanos as u64) ^ (pid as u64).rotate_left(17) ^ addr_entropy ^ 0x9e37_79b9_7f4a_7c15;
-    let mut s1 = ((nanos >> 64) as u64) ^ addr_entropy.rotate_left(29) ^ 0xbf58_476d_1ce4_e5b9;
-    for chunk in seed_bytes.chunks_exact_mut(8) {
-        s0 ^= s0 >> 12;
-        s0 ^= s0 << 25;
-        s0 ^= s0 >> 27;
-        let mix = s0.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ s1;
-        s1 = s1.rotate_left(13) ^ mix;
-        for (b, m) in chunk.iter_mut().zip(mix.to_le_bytes()) {
-            *b ^= m;
+/// Generate a 256-bit (64-hex-char) authentication token exclusively from the OS CSPRNG.
+/// Fails closed with `Err` if OS randomness is unavailable or yields all zeros.
+pub fn try_generate_daemon_auth_token() -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        let mut seed_bytes = [0u8; 32];
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open OS CSPRNG `/dev/urandom`: {e}"))?;
+        f.read_exact(&mut seed_bytes)
+            .map_err(|e| format!("failed to read 32 bytes from `/dev/urandom`: {e}"))?;
+        if seed_bytes.iter().all(|&b| b == 0) {
+            return Err("OS CSPRNG `/dev/urandom` returned all-zero bytes".to_string());
         }
+        let mut out = String::with_capacity(64);
+        for b in seed_bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        Ok(out)
     }
-    let mut out = String::with_capacity(64);
-    for b in seed_bytes {
-        out.push_str(&format!("{b:02x}"));
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$b = New-Object byte[] 32; $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($b); $rng.Dispose(); ($b | ForEach-Object { $_.ToString('x2') }) -join ''",
+            ])
+            .output()
+            .map_err(|e| format!("failed to invoke Windows CSPRNG via powershell: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Windows CSPRNG powershell exited with status {}",
+                output.status
+            ));
+        }
+        let hex = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        if hex.len() != 64
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || hex.bytes().all(|b| b == b'0')
+        {
+            return Err("Windows CSPRNG returned invalid or all-zero hex token".to_string());
+        }
+        Ok(hex)
     }
-    out
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("OS CSPRNG unsupported on target platform".to_string())
+    }
+}
+
+/// Generate a 256-bit (64-hex-char) authentication token using the OS CSPRNG.
+/// Panics if the OS CSPRNG is unavailable rather than issuing a weak token.
+pub fn generate_daemon_auth_token() -> String {
+    try_generate_daemon_auth_token()
+        .expect("OS CSPRNG unavailable; refusing to issue weak authentication token")
 }
 
 /// Zero-dependency loopback HTTP/1.1 JSON server for resident Push-MTP & Shared Space queries.
@@ -157,10 +223,14 @@ impl DaemonServer {
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("local_addr error: {e}"))?;
+        let state = Arc::new(DaemonState::new(engine, index_path));
+        if !is_loopback_ip(local_addr.ip()) {
+            state.non_loopback.store(true, Ordering::Release);
+        }
         Ok(Self {
             listener,
             local_addr,
-            state: Arc::new(DaemonState::new(engine, index_path)),
+            state,
         })
     }
 
@@ -237,7 +307,8 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
         return;
     };
 
-    let is_authenticated = if method == "POST" {
+    let requires_auth_check = method == "POST" || (method == "GET" && path.starts_with("/space/"));
+    let is_authenticated = if requires_auth_check {
         match state.verify_bearer(bearer.as_deref()) {
             Ok(authed) => authed,
             Err(()) => {
@@ -658,19 +729,23 @@ fn handle_space_route(
     let res: Result<JsonVal, String> = match (method, path) {
         ("POST", "/space/crystallize") => (|| {
             let module_id = parsed.get_str("module_id").ok_or("missing `module_id`")?;
-            let mut count = 0usize;
-            if let Some(sig) = parsed.get_str("signature") {
-                space.crystallize_contract(module_id, sig)?;
-                count += 1;
-            }
-            for sig in parsed.get_str_vec("signatures") {
-                space.crystallize_contract(module_id, &sig)?;
-                count += 1;
-            }
-            if count == 0 {
+            let single_sig = parsed.get_str("signature").map(ToOwned::to_owned);
+            let multi_sigs = parsed.get_str_vec("signatures");
+            if single_sig.is_none() && multi_sigs.is_empty() {
                 return Err("missing `signature` or `signatures`".to_string());
             }
-            space.flush_state()?;
+            let count = space.atomic_mutate_and_flush(|sp| {
+                let mut cnt = 0usize;
+                if let Some(ref sig) = single_sig {
+                    sp.crystallize_contract(module_id, sig)?;
+                    cnt += 1;
+                }
+                for sig in &multi_sigs {
+                    sp.crystallize_contract(module_id, sig)?;
+                    cnt += 1;
+                }
+                Ok(cnt)
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("crystallized".to_string(), JsonVal::Num(count as f64)),
@@ -682,17 +757,20 @@ fn handle_space_route(
             let goal = parsed
                 .get_str("task_goal")
                 .unwrap_or("Implement leased module");
-            let focus = space
-                .claim_and_focus(
+            let file_paths = parsed.get_str_vec("file_paths");
+            let owned_symbols = parsed.get_str_vec("owned_symbols");
+            let imports = parsed.get_str_vec("imports");
+            let focus = space.atomic_mutate_and_flush(|sp| {
+                sp.claim_and_focus(
                     agent_id,
                     module_id,
                     goal,
-                    parsed.get_str_vec("file_paths"),
-                    parsed.get_str_vec("owned_symbols"),
-                    parsed.get_str_vec("imports"),
+                    file_paths,
+                    owned_symbols,
+                    imports,
                 )
-                .map_err(|c| c.to_string())?;
-            space.flush_state()?;
+                .map_err(|c| c.to_string())
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 (
@@ -713,8 +791,9 @@ fn handle_space_route(
             let new_sig = parsed
                 .get_str("new_signature")
                 .ok_or("missing `new_signature`")?;
-            let notified = space.propose_contract_delta(agent_id, symbol, new_sig)?;
-            space.flush_state()?;
+            let notified = space.atomic_mutate_and_flush(|sp| {
+                sp.propose_contract_delta(agent_id, symbol, new_sig)
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 (
@@ -767,8 +846,9 @@ fn handle_space_route(
                 };
                 files.push(FileArtifact { path: rel, content });
             }
-            let receipt = space.submit_worker_changes(agent_id, token, &files, msg)?;
-            space.flush_state()?;
+            let receipt = space.atomic_mutate_and_flush(|sp| {
+                sp.submit_worker_changes(agent_id, token, &files, msg)
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("git_ref".to_string(), JsonVal::Str(receipt.git_ref)),
@@ -878,8 +958,9 @@ fn handle_space_route(
             let placeholder = parsed
                 .get_str("placeholder")
                 .unwrap_or("DEFERRED_ORACLE_SLOT");
-            let slot = space.register_oracle_slot(slot_id, module_id, target_path, placeholder)?;
-            space.flush_state()?;
+            let slot = space.atomic_mutate_and_flush(|sp| {
+                sp.register_oracle_slot(slot_id, module_id, target_path, placeholder)
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("slot_id".to_string(), JsonVal::Str(slot.slot_id)),
@@ -902,8 +983,9 @@ fn handle_space_route(
                 }
                 None => parsed.get_str("content").map(ToOwned::to_owned),
             };
-            let receipt = space.bind_oracle_slot(slot_id, val, full_override.as_deref())?;
-            space.flush_state()?;
+            let receipt = space.atomic_mutate_and_flush(|sp| {
+                sp.bind_oracle_slot(slot_id, val, full_override.as_deref())
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("git_ref".to_string(), JsonVal::Str(receipt.git_ref)),
@@ -926,22 +1008,25 @@ fn handle_space_route(
         ("POST", "/space/add-constraint") => (|| {
             let module_id = parsed.get_str("module_id").unwrap_or("global");
             let statement = parsed.get_str("statement").ok_or("missing `statement`")?;
-            let total = space.register_spec_constraint(module_id, statement)?;
-            space.flush_state()?;
+            let total = space
+                .atomic_mutate_and_flush(|sp| sp.register_spec_constraint(module_id, statement))?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("constraints_count".to_string(), JsonVal::Num(total as f64)),
             ]))
         })(),
         ("POST", "/space/abort") => (|| {
-            let aborted = if let Some(sid) = parsed.get_str("slot_id") {
-                space.abort_oracle_slot(sid)?
-            } else if let Some(aid) = parsed.get_str("agent_id") {
-                space.abort_worker(aid)?
-            } else {
-                return Err("missing `agent_id` or `slot_id`".to_string());
-            };
-            space.flush_state()?;
+            let slot_id = parsed.get_str("slot_id").map(ToOwned::to_owned);
+            let agent_id = parsed.get_str("agent_id").map(ToOwned::to_owned);
+            let aborted = space.atomic_mutate_and_flush(|sp| {
+                if let Some(ref sid) = slot_id {
+                    sp.abort_oracle_slot(sid)
+                } else if let Some(ref aid) = agent_id {
+                    sp.abort_worker(aid)
+                } else {
+                    Err("missing `agent_id` or `slot_id`".to_string())
+                }
+            })?;
             Ok(JsonVal::Obj(vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("aborted".to_string(), JsonVal::Bool(aborted)),
@@ -986,9 +1071,33 @@ pub fn send_daemon_request_with_token(
     json_body: Option<&str>,
     bearer_token: Option<&str>,
 ) -> Result<(u16, String), String> {
+    if method.is_empty()
+        || method.bytes().any(|b| b <= b' ')
+        || addr.bytes().any(|b| b <= b' ')
+        || path.is_empty()
+        || path.bytes().any(|b| b <= b' ')
+    {
+        return Err("invalid whitespace or control character in daemon request line".to_string());
+    }
     let sock_addr: SocketAddr = addr
         .parse()
         .map_err(|e| format!("invalid daemon address `{addr}`: {e}"))?;
+    let auth_hdr = match bearer_token {
+        Some(raw_tok) => {
+            let tok = raw_tok.trim();
+            if tok.is_empty() || tok.contains('\r') || tok.contains('\n') {
+                return Err("invalid empty or control-char bearer token".to_string());
+            }
+            if !is_loopback_ip(sock_addr.ip()) {
+                return Err(format!(
+                    "refusing to transmit plaintext Bearer token over unencrypted HTTP to non-loopback address `{}`",
+                    sock_addr.ip()
+                ));
+            }
+            format!("Authorization: Bearer {tok}\r\n")
+        }
+        None => String::new(),
+    };
     let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200))
         .map_err(|e| format!("connect {sock_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -996,10 +1105,6 @@ pub fn send_daemon_request_with_token(
     let _ = stream.set_nodelay(true);
 
     let body = json_body.unwrap_or("");
-    let auth_hdr = match bearer_token {
-        Some(t) if !t.trim().is_empty() => format!("Authorization: Bearer {}\r\n", t.trim()),
-        _ => String::new(),
-    };
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -1159,9 +1264,40 @@ pub fn send_daemon_binary_request(
     path: &str,
     raw_body: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
+    send_daemon_binary_request_with_token(addr, path, raw_body, None)
+}
+
+/// Issue a single binary HTTP/1.1 `POST` (e.g. `/graft-bin`) with an optional Bearer token to a loopback daemon.
+pub fn send_daemon_binary_request_with_token(
+    addr: &str,
+    path: &str,
+    raw_body: &[u8],
+    bearer_token: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    if addr.bytes().any(|b| b <= b' ') || path.is_empty() || path.bytes().any(|b| b <= b' ') {
+        return Err(
+            "invalid whitespace or control character in daemon binary request line".to_string(),
+        );
+    }
     let sock_addr: SocketAddr = addr
         .parse()
         .map_err(|e| format!("invalid daemon address `{addr}`: {e}"))?;
+    let auth_hdr = match bearer_token {
+        Some(raw_tok) => {
+            let tok = raw_tok.trim();
+            if tok.is_empty() || tok.contains('\r') || tok.contains('\n') {
+                return Err("invalid empty or control-char bearer token".to_string());
+            }
+            if !is_loopback_ip(sock_addr.ip()) {
+                return Err(format!(
+                    "refusing to transmit plaintext Bearer token over unencrypted HTTP to non-loopback address `{}`",
+                    sock_addr.ip()
+                ));
+            }
+            format!("Authorization: Bearer {tok}\r\n")
+        }
+        None => String::new(),
+    };
     let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200))
         .map_err(|e| format!("connect {sock_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1169,7 +1305,7 @@ pub fn send_daemon_binary_request(
     let _ = stream.set_nodelay(true);
 
     let hdr = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         raw_body.len()
     );
     stream
@@ -1254,7 +1390,8 @@ fn read_http_request_bytes(
                 content_len = v.trim().parse::<usize>().ok()?;
             } else if kt.eq_ignore_ascii_case("authorization") {
                 let vt = v.trim();
-                if vt.len() >= 7 && vt[..7].eq_ignore_ascii_case("bearer ") {
+                let vb = vt.as_bytes();
+                if vb.len() >= 7 && vb[..7].eq_ignore_ascii_case(b"bearer ") {
                     let tok = vt[7..].trim();
                     if !tok.is_empty() {
                         bearer_token = Some(tok.to_string());

@@ -2898,3 +2898,295 @@ fn e2e_devin_pr2_alerts_fingerprint_fmt_guard_verify_mux_3pass_partial_3way_and_
     h.join().unwrap();
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn e2e_devin_pr5_followup_daemon_utf8_auth_binary_ipc_non_loopback_and_concurrent_cli() {
+    use lunasense::{
+        send_daemon_binary_request, send_daemon_binary_request_with_token,
+        send_daemon_request_with_token, try_generate_daemon_auth_token, AgentGitSpace,
+        DaemonServer, GateConfig, JsonVal, LunasenseEngine, SpanMeta, Tokenizer,
+        GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC,
+    };
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_devin_p5_w2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    std::fs::create_dir_all(base_tmp.join("src")).unwrap();
+    std::fs::write(base_tmp.join("src/a.rs"), "pub fn fa() -> u32 { 1 }\n").unwrap();
+    std::fs::write(base_tmp.join("src/b.rs"), "pub fn fb() -> u32 { 2 }\n").unwrap();
+
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "e2e@lunasense.local"],
+        vec!["config", "user.name", "E2E"],
+        vec!["add", "."],
+        vec!["commit", "-m", "seed"],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&base_tmp)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // 1. OS CSPRNG token generation yields 64 non-zero lowercase hex chars
+    let tok = try_generate_daemon_auth_token().expect("OS CSPRNG token");
+    assert_eq!(tok.len(), 64);
+    assert!(tok.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!tok.bytes().all(|b| b == b'0'));
+
+    // 2. Start DaemonServer with attached AgentGitSpace
+    let space = Arc::new(AgentGitSpace::open_or_init(&base_tmp, "main").unwrap());
+    let eng = LunasenseEngine::from_texts(
+        &[("pub fn fa() -> u32 { 1 }\n", SpanMeta::active_verified(1))],
+        GateConfig::default(),
+    );
+    let pfx_tokens = eng.tokenizer().encode("pub fn fa(");
+    let srv = DaemonServer::bind_with_space(
+        "127.0.0.1:0",
+        eng,
+        base_tmp.join("t.lsidx"),
+        Arc::clone(&space),
+        false,
+    )
+    .unwrap();
+    let addr = srv.local_addr().to_string();
+    let srv_state = srv.state();
+    let h = std::thread::spawn(move || srv.run_blocking().unwrap());
+
+    // 3. Empty/whitespace auth tokens fail closed (Err + 401, never disable auth)
+    assert!(srv_state
+        .try_set_auth_token(Some("   ".to_string()))
+        .is_err());
+    let (status_empty_tok, _) =
+        send_daemon_request_with_token(&addr, "GET", "/space/status", None, None).unwrap();
+    assert_eq!(status_empty_tok, 401);
+
+    srv_state.set_auth_token(Some("".to_string()));
+    let (status_set_empty, _) =
+        send_daemon_request_with_token(&addr, "POST", "/draft", Some("{\"prefix\":\"pub\"}"), None)
+            .unwrap();
+    assert_eq!(status_set_empty, 401);
+
+    // Enable real token; GET /health remains public, GET /space/status requires token
+    srv_state.try_set_auth_token(Some(tok.clone())).unwrap();
+    let (health_200, _) =
+        send_daemon_request_with_token(&addr, "GET", "/health", None, None).unwrap();
+    assert_eq!(health_200, 200);
+    let (status_401, _) =
+        send_daemon_request_with_token(&addr, "GET", "/space/status", None, None).unwrap();
+    assert_eq!(status_401, 401);
+    let (status_200, _) =
+        send_daemon_request_with_token(&addr, "GET", "/space/status", None, Some(&tok)).unwrap();
+    assert_eq!(status_200, 200);
+
+    // 4. Multi-byte UTF-8 Authorization header must NOT panic; returns 401 and daemon stays healthy
+    {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        let raw_req =
+            "GET /space/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: あああああ\r\nConnection: close\r\n\r\n";
+        s.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401"), "unexpected resp: {resp}");
+    }
+    let (health_after_utf8, _) =
+        send_daemon_request_with_token(&addr, "GET", "/health", None, None).unwrap();
+    assert_eq!(health_after_utf8, 200);
+
+    // 5. Binary IPC: unauthenticated /graft-bin returns 401; authenticated returns 200 LGBR
+    let prompt_bytes = b"call fa";
+    let mut bin_req = Vec::new();
+    bin_req.extend_from_slice(&GRAFT_BIN_REQ_MAGIC);
+    bin_req.extend_from_slice(&1u16.to_le_bytes());
+    bin_req.extend_from_slice(&0u16.to_le_bytes());
+    bin_req.extend_from_slice(&0i64.to_le_bytes());
+    bin_req.extend_from_slice(&(pfx_tokens.len() as u16).to_le_bytes());
+    bin_req.push(0u8);
+    bin_req.push(0u8);
+    bin_req.extend_from_slice(&(prompt_bytes.len() as u32).to_le_bytes());
+    for &t in &pfx_tokens {
+        bin_req.extend_from_slice(&t.to_le_bytes());
+    }
+    bin_req.extend_from_slice(prompt_bytes);
+
+    let (bin_401, _) = send_daemon_binary_request(&addr, "/graft-bin", &bin_req).unwrap();
+    assert_eq!(bin_401, 401);
+    let (bin_200, bin_resp) =
+        send_daemon_binary_request_with_token(&addr, "/graft-bin", &bin_req, Some(&tok)).unwrap();
+    assert_eq!(bin_200, 200);
+    assert_eq!(&bin_resp[0..4], &GRAFT_BIN_RESP_MAGIC);
+
+    // 6. Plaintext token transmission to non-loopback IP is rejected locally before connecting
+    let non_loopback_err =
+        send_daemon_request_with_token("192.0.2.1:18765", "GET", "/health", None, Some(&tok))
+            .expect_err("must refuse plaintext token to non-loopback IP");
+    assert!(non_loopback_err.contains("non-loopback"));
+    let non_loopback_bin_err = send_daemon_binary_request_with_token(
+        "192.0.2.1:18765",
+        "/graft-bin",
+        &bin_req,
+        Some(&tok),
+    )
+    .expect_err("must refuse plaintext binary token to non-loopback IP");
+    assert!(non_loopback_bin_err.contains("non-loopback"));
+
+    // 7. Concurrent external CLI AgentGitSpace lease A + HTTP POST /space/claim lease B both survive via CAS
+    let external_cli_space = AgentGitSpace::open_or_init(&base_tmp, "main").unwrap();
+    external_cli_space
+        .atomic_mutate_and_flush(|sp| {
+            sp.claim_and_focus(
+                "cli-agent-a",
+                "mod_a",
+                "lease a",
+                vec!["src/a.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .map_err(|c| c.to_string())
+        })
+        .unwrap();
+
+    let (claim_200, claim_body) = send_daemon_request_with_token(
+        &addr,
+        "POST",
+        "/space/claim",
+        Some(r#"{"agent_id":"http-agent-b","module_id":"mod_b","file_paths":["src/b.rs"]}"#),
+        Some(&tok),
+    )
+    .unwrap();
+    assert_eq!(claim_200, 200, "claim body: {claim_body}");
+
+    let reopened = AgentGitSpace::open_or_init(&base_tmp, "main").unwrap();
+    let st = reopened.status_json();
+    assert_eq!(st.get_u64("active_leases_count"), Some(2));
+    let st_str = st.to_json_string();
+    assert!(
+        st_str.contains("cli-agent-a"),
+        "missing cli-agent-a: {st_str}"
+    );
+    assert!(
+        st_str.contains("http-agent-b"),
+        "missing http-agent-b: {st_str}"
+    );
+
+    let _ =
+        send_daemon_request_with_token(&addr, "POST", "/shutdown", Some("{}"), Some(&tok)).unwrap();
+    h.join().unwrap();
+
+    // 8. Verify zero-shot guides mention --sync-worktree HEAD/--branch requirement
+    assert!(lunasense::zero_shot_orchestration_instructions().contains("--branch"));
+    assert!(lunasense::render_zero_shot_agents_md("demo", "lunasense").contains("HEAD"));
+    assert!(lunasense::render_zero_shot_claude_md("demo", "lunasense").contains("HEAD"));
+
+    // 9. Per-port token files & Unix 0o600 permissions via `lunasense serve`
+    let idx_path = base_tmp.join("test.lsidx");
+    let eng_idx = LunasenseEngine::from_texts(
+        &[("pub fn fa() -> u32 { 1 }\n", SpanMeta::active_verified(1))],
+        GateConfig::default(),
+    );
+    std::fs::write(&idx_path, eng_idx.to_lsidx_bytes()).unwrap();
+    let home_dir = base_tmp.join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+
+    let port1 = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let port2 = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let addr1 = format!("127.0.0.1:{port1}");
+    let addr2 = format!("127.0.0.1:{port2}");
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    let mut c1 = Command::new(bin)
+        .env("HOME", &home_dir)
+        .args([
+            "serve",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--addr",
+            &addr1,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut c2 = Command::new(bin)
+        .env("HOME", &home_dir)
+        .args([
+            "serve",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--addr",
+            &addr2,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let tok_file1 = home_dir
+        .join(".lunasense/tokens")
+        .join(format!("daemon_127_0_0_1_{port1}.token"));
+    let tok_file2 = home_dir
+        .join(".lunasense/tokens")
+        .join(format!("daemon_127_0_0_1_{port2}.token"));
+    let mut ready = false;
+    for _ in 0..50 {
+        if tok_file1.is_file() && tok_file2.is_file() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if ready {
+        let t1 = std::fs::read_to_string(&tok_file1).unwrap();
+        let t2 = std::fs::read_to_string(&tok_file2).unwrap();
+        assert_ne!(
+            t1.trim(),
+            t2.trim(),
+            "distinct ports must get distinct tokens"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m1 = std::fs::metadata(&tok_file1).unwrap().permissions().mode() & 0o777;
+            let m2 = std::fs::metadata(&tok_file2).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m1, 0o600);
+            assert_eq!(m2, 0o600);
+        }
+        let _ = send_daemon_request_with_token(
+            &addr1,
+            "POST",
+            "/shutdown",
+            Some("{}"),
+            Some(t1.trim()),
+        );
+        let _ = send_daemon_request_with_token(
+            &addr2,
+            "POST",
+            "/shutdown",
+            Some("{}"),
+            Some(t2.trim()),
+        );
+    }
+    let _ = c1.kill();
+    let _ = c2.kill();
+    let _ = c1.wait();
+    let _ = c2.wait();
+    assert!(ready, "expected per-port token files to be created");
+
+    // Clean check that JsonVal compiles/used
+    let _ = JsonVal::Null;
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}

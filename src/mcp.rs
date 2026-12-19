@@ -207,10 +207,9 @@ impl McpServer {
                 let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
                 let target_paths = args.get_str_vec("target_paths");
                 let owned_symbols = args.get_str_vec("owned_symbols");
-                let it = self
-                    .space
-                    .create_intent(title, module_id, target_paths, owned_symbols)?;
-                self.space.flush_state()?;
+                let it = self.space.atomic_mutate_and_flush(|sp| {
+                    sp.create_intent(title, module_id, target_paths, owned_symbols)
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("intent_id".to_string(), JsonVal::Num(it.intent_id as f64)),
@@ -223,25 +222,29 @@ impl McpServer {
             }
             "space_crystallize" => {
                 let module_id = args.get_str("module_id").ok_or("missing `module_id`")?;
-                let mut crystallized = Vec::new();
-                if let Some(sig) = args.get_str("signature") {
-                    let c = self.space.crystallize_contract(module_id, sig)?;
-                    crystallized.push(JsonVal::Obj(vec![
-                        ("symbol".to_string(), JsonVal::Str(c.symbol)),
-                        ("signature".to_string(), JsonVal::Str(c.signature)),
-                    ]));
-                }
-                for sig in args.get_str_vec("signatures") {
-                    let c = self.space.crystallize_contract(module_id, &sig)?;
-                    crystallized.push(JsonVal::Obj(vec![
-                        ("symbol".to_string(), JsonVal::Str(c.symbol)),
-                        ("signature".to_string(), JsonVal::Str(c.signature)),
-                    ]));
-                }
-                if crystallized.is_empty() {
+                let single_sig = args.get_str("signature").map(ToOwned::to_owned);
+                let multi_sigs = args.get_str_vec("signatures");
+                if single_sig.is_none() && multi_sigs.is_empty() {
                     return Err("provide `signature` or `signatures`".to_string());
                 }
-                self.space.flush_state()?;
+                let crystallized = self.space.atomic_mutate_and_flush(|sp| {
+                    let mut out = Vec::new();
+                    if let Some(ref sig) = single_sig {
+                        let c = sp.crystallize_contract(module_id, sig)?;
+                        out.push(JsonVal::Obj(vec![
+                            ("symbol".to_string(), JsonVal::Str(c.symbol)),
+                            ("signature".to_string(), JsonVal::Str(c.signature)),
+                        ]));
+                    }
+                    for sig in &multi_sigs {
+                        let c = sp.crystallize_contract(module_id, sig)?;
+                        out.push(JsonVal::Obj(vec![
+                            ("symbol".to_string(), JsonVal::Str(c.symbol)),
+                            ("signature".to_string(), JsonVal::Str(c.signature)),
+                        ]));
+                    }
+                    Ok(out)
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("module_id".to_string(), JsonVal::Str(module_id.to_string())),
@@ -259,9 +262,8 @@ impl McpServer {
                 let owned_symbols = args.get_str_vec("owned_symbols");
                 let imports = args.get_str_vec("imports");
 
-                let focus = self
-                    .space
-                    .claim_and_focus(
+                let focus = self.space.atomic_mutate_and_flush(|sp| {
+                    sp.claim_and_focus(
                         agent_id,
                         module_id,
                         task_goal,
@@ -269,8 +271,8 @@ impl McpServer {
                         owned_symbols,
                         imports,
                     )
-                    .map_err(|c| c.to_string())?;
-                self.space.flush_state()?;
+                    .map_err(|c| c.to_string())
+                })?;
 
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
@@ -329,10 +331,9 @@ impl McpServer {
                 let new_sig = args
                     .get_str("new_signature")
                     .ok_or("missing `new_signature`")?;
-                let notified = self
-                    .space
-                    .propose_contract_delta(agent_id, symbol, new_sig)?;
-                self.space.flush_state()?;
+                let notified = self.space.atomic_mutate_and_flush(|sp| {
+                    sp.propose_contract_delta(agent_id, symbol, new_sig)
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("symbol".to_string(), JsonVal::Str(symbol.to_string())),
@@ -389,13 +390,9 @@ impl McpServer {
                     };
                     artifacts.push(FileArtifact { path, content });
                 }
-                let receipt = self.space.submit_worker_changes(
-                    agent_id,
-                    fencing_token,
-                    &artifacts,
-                    message,
-                )?;
-                self.space.flush_state()?;
+                let receipt = self.space.atomic_mutate_and_flush(|sp| {
+                    sp.submit_worker_changes(agent_id, fencing_token, &artifacts, message)
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("agent_id".to_string(), JsonVal::Str(receipt.agent_id)),
@@ -468,13 +465,9 @@ impl McpServer {
                 let placeholder = args
                     .get_str("placeholder")
                     .unwrap_or("DEFERRED_ORACLE_SLOT");
-                let slot = self.space.register_oracle_slot(
-                    slot_id,
-                    module_id,
-                    target_path,
-                    placeholder,
-                )?;
-                self.space.flush_state()?;
+                let slot = self.space.atomic_mutate_and_flush(|sp| {
+                    sp.register_oracle_slot(slot_id, module_id, target_path, placeholder)
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("slot_id".to_string(), JsonVal::Str(slot.slot_id)),
@@ -502,10 +495,9 @@ impl McpServer {
                     }
                     None => args.get_str("content").map(ToOwned::to_owned),
                 };
-                let receipt =
-                    self.space
-                        .bind_oracle_slot(slot_id, val, full_override.as_deref())?;
-                self.space.flush_state()?;
+                let receipt = self.space.atomic_mutate_and_flush(|sp| {
+                    sp.bind_oracle_slot(slot_id, val, full_override.as_deref())
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("slot_id".to_string(), JsonVal::Str(slot_id.to_string())),
@@ -514,14 +506,17 @@ impl McpServer {
                 ]))
             }
             "space_abort" => {
-                let aborted = if let Some(sid) = args.get_str("slot_id") {
-                    self.space.abort_oracle_slot(sid)?
-                } else if let Some(aid) = args.get_str("agent_id") {
-                    self.space.abort_worker(aid)?
-                } else {
-                    return Err("provide `agent_id` or `slot_id`".to_string());
-                };
-                self.space.flush_state()?;
+                let slot_id = args.get_str("slot_id").map(ToOwned::to_owned);
+                let agent_id = args.get_str("agent_id").map(ToOwned::to_owned);
+                let aborted = self.space.atomic_mutate_and_flush(|sp| {
+                    if let Some(ref sid) = slot_id {
+                        sp.abort_oracle_slot(sid)
+                    } else if let Some(ref aid) = agent_id {
+                        sp.abort_worker(aid)
+                    } else {
+                        Err("provide `agent_id` or `slot_id`".to_string())
+                    }
+                })?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("aborted".to_string(), JsonVal::Bool(aborted)),
@@ -984,7 +979,7 @@ pub fn zero_shot_orchestration_instructions() -> &'static str {
         "(b) space_claim an exclusive module/file/symbol lease (returns fencing_token + 1-hop receptive-field prompt); ",
         "(c) write code only in isolated scratch storage and stage via space_submit using src_path or CLI --map <rel_path>=<src_file> (zero direct edits to the shared working tree); ",
         "(d) run space_what_if for counterfactual blast-radius & UNSAT MUC checks before breaking signatures; ",
-        "(e) call space_integrate (with --strict-clean-worktree --sync-worktree / strict_clean_worktree: true, sync_worktree: true to enforce zero dirty tracked files and keep worktree synced across waves) to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
+        "(e) call space_integrate (with --strict-clean-worktree --sync-worktree / strict_clean_worktree: true, sync_worktree: true to enforce zero dirty tracked files and keep worktree synced across waves; --sync-worktree requires checked-out HEAD to match target --branch, so pass --branch <current_branch> or ensure HEAD is on main) to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
         "4. AGENTGITHUB (agh) OUTER-LOOP INTEROP: Lunasense mirrors swarm state to refs/agh/swarm/state. ",
         "Use .git/agh/hooks.toml for local lifecycle hooks with circuit breaking, ",
         "`agh verify gate` for Admin-isolated clean-room verification, and ",
@@ -1005,7 +1000,7 @@ pub fn render_zero_shot_agents_md(repo_name: &str, lunasense_bin: &str) -> Strin
          ```bash\n\
          # Print this orchestration contract\n\
          {lunasense_bin} space guide\n\n\
-         # Initialize shared space (mirrors state to refs/agh/swarm/state)\n\
+         # Initialize shared space (mirrors state to refs/agh/swarm/state; ensure --branch matches checked-out HEAD when using --sync-worktree)\n\
          {lunasense_bin} space init --repo . --branch main\n\n\
          # Crystallize interface contracts before spawning parallel subagents\n\
          {lunasense_bin} space crystallize --module <mod> --sig \"<public signature>\" --repo .\n\n\
@@ -1016,6 +1011,7 @@ pub fn render_zero_shot_agents_md(repo_name: &str, lunasense_bin: &str) -> Strin
          # Check counterfactual blast radius & UNSAT constraints before changing signatures\n\
          {lunasense_bin} space what-if --change \"sig:<sym>=<new_sig>\" --repo .\n\n\
          # Synthesize all staged worker refs in-memory and advance target branch fail-closed\n\
+         # Note: --sync-worktree requires checked-out HEAD to match target --branch (e.g. pass --branch <current_branch> or checkout main)\n\
          {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --sync-worktree --repo .\n\
          ```\n\n\
          ## AgentGithub (`agh`) Outer-Loop Interop\n\n\
@@ -1049,7 +1045,7 @@ pub fn render_zero_shot_claude_md(repo_name: &str, lunasense_bin: &str) -> Strin
             ```bash\n\
             {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --sync-worktree --repo .\n\
             ```\n\
-            Direct edits on leased/tracked paths fail closed with `shared worktree violation`.\n\
+            Note: `--sync-worktree` requires the working tree's checked-out branch (`HEAD`) to match target `--branch` (pass `--branch <current_branch>` or ensure `HEAD` is on `main`). Direct edits on leased/tracked paths fail closed with `shared worktree violation`.\n\
          4. **AgentGithub (`agh`) Outer-Loop**: Lunasense mirrors swarm state to `refs/agh/swarm/state`;\n\
             use `agh verify gate <branch> --base main` and `agh promote <pr_number>` for upstream promotion.\n"
     )

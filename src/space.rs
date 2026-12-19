@@ -6,7 +6,8 @@
 
 use crate::blast::{
     analyze_counterfactual_what_if, extract_constraints_from_source, extract_minimal_unsat_core,
-    BlastRadiusReport, CounterfactualWorkspace, HypotheticalChange, WhatIfConfig,
+    extract_scoped_workspace_constraints, BlastRadiusReport, CounterfactualWorkspace,
+    HypotheticalChange, WhatIfConfig,
 };
 use crate::dfa::{ContractDecodingDfa, DEFAULT_BAN_ANTI_ETA};
 use crate::json::JsonVal;
@@ -284,8 +285,6 @@ pub struct SpaceBenchReport {
 
 type StagedWorkerEntry = (String, String, Vec<(String, String)>);
 
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-
 /// Zero-dependency cross-process exclusive file lock RAII guard.
 /// Creates the lock file atomically with `O_CREAT | O_EXCL` (`create_new(true)`),
 /// retries every 10ms up to 15s, breaks stale locks older than 60s, and unlinks on drop.
@@ -359,6 +358,7 @@ struct SpaceInner {
     target_branch: String,
     cached_head_commit: String,
     loaded_state_oid: Option<String>,
+    dirty_unflushed: bool,
     contracts_by_symbol: HashMap<String, ContractCrystal>,
     leases_by_agent: HashMap<String, SpaceLease>,
     oracle_slots: HashMap<String, DeferredOracleSlot>,
@@ -469,6 +469,49 @@ impl AgentGitSpace {
         .filter(|s| !s.is_empty())
     }
 
+    /// Reload state from `refs/lunasense/space/state` under `.git/lunasense/space_state.lock` if
+    /// the live ref changed and there are no unflushed in-memory mutations. Returns an error if
+    /// an external update occurred while local unflushed mutations exist.
+    pub fn sync_from_git_if_clean(&self) -> Result<(), String> {
+        let _lock =
+            SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
+        let live_oid = self.current_state_ref_oid();
+        let (dirty, loaded_oid) = {
+            let g = self.inner.read().expect("space read");
+            (g.dirty_unflushed, g.loaded_state_oid.clone())
+        };
+        if live_oid != loaded_oid {
+            if dirty {
+                return Err(
+                    "concurrent external space state update detected while in-memory state has unflushed mutations"
+                        .to_string(),
+                );
+            }
+            self.reload_state_from_git_ref()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_head_matches_target_ref(&self, target_ref: &str) -> Result<(), String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .map_err(|e| format!("failed to run git symbolic-ref HEAD: {e}"))?;
+        let actual = if out.status.success() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            "DETACHED HEAD".to_string()
+        };
+        if actual != target_ref {
+            return Err(format!(
+                "cannot `--sync-worktree` into `{target_ref}` while working tree HEAD is on `{actual}` (checkout target branch first or omit `--sync-worktree`)"
+            ));
+        }
+        Ok(())
+    }
+
     /// Execute a state mutation under `.git/lunasense/space_state.lock` with reload-before-mutate
     /// and compare-and-swap (CAS) persistence on `refs/lunasense/space/state`.
     pub fn atomic_mutate_and_flush<T, F>(&self, op: F) -> Result<T, String>
@@ -478,21 +521,49 @@ impl AgentGitSpace {
         let _lock =
             SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
         let old_state_oid = self.current_state_ref_oid();
-        if old_state_oid.is_some() {
+        let (dirty, loaded_oid) = {
+            let g = self.inner.read().expect("space read");
+            (g.dirty_unflushed, g.loaded_state_oid.clone())
+        };
+        if old_state_oid != loaded_oid {
+            if dirty {
+                return Err(
+                    "concurrent external space state modification detected while in-memory state has unflushed changes"
+                        .to_string(),
+                );
+            }
             self.reload_state_from_git_ref()?;
         }
-        let expected_old_oid = old_state_oid.unwrap_or_else(|| ZERO_OID.to_string());
-        let out = op(self)?;
-        let new_blob = self.serialize_state_blob()?;
-        let tx = format!(
-            "update {SPACE_STATE_REF} {new_blob} {expected_old_oid}\nupdate {AGH_COMPAT_STATE_REF} {new_blob}\n"
-        );
-        run_git(
+        let out = match op(self) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.reload_state_from_git_ref();
+                return Err(e);
+            }
+        };
+        let new_blob = match self.serialize_state_blob() {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.reload_state_from_git_ref();
+                return Err(e);
+            }
+        };
+        let state_cmd = match old_state_oid.as_deref() {
+            Some(old) => format!("update {SPACE_STATE_REF} {new_blob} {old}\n"),
+            None => format!("create {SPACE_STATE_REF} {new_blob}\n"),
+        };
+        let tx = format!("{state_cmd}update {AGH_COMPAT_STATE_REF} {new_blob}\n");
+        if let Err(e) = run_git(
             &self.repo_root,
             &["update-ref", "--stdin"],
             Some(tx.as_bytes()),
-        )?;
-        self.inner.write().expect("space write").loaded_state_oid = Some(new_blob);
+        ) {
+            let _ = self.reload_state_from_git_ref();
+            return Err(e);
+        }
+        let mut g = self.inner.write().expect("space write");
+        g.loaded_state_oid = Some(new_blob);
+        g.dirty_unflushed = false;
         Ok(out)
     }
 
@@ -607,6 +678,9 @@ impl AgentGitSpace {
                     count += 1;
                 }
             }
+            if count > 0 {
+                g.dirty_unflushed = true;
+            }
         }
         Ok(count)
     }
@@ -644,6 +718,7 @@ impl AgentGitSpace {
                 matched_suffix_len: 8,
             };
             g.contracts_by_symbol.insert(symbol, c.clone());
+            g.dirty_unflushed = true;
             c
         };
         self.dispatch_hook("on_contract_crystallized", module_id, &crystal.symbol);
@@ -676,6 +751,7 @@ impl AgentGitSpace {
                 assignee: None,
             };
             g.intents.push(item.clone());
+            g.dirty_unflushed = true;
             item
         };
         self.dispatch_hook("on_intent_created", module_id, title);
@@ -799,6 +875,7 @@ impl AgentGitSpace {
                 staged_blobs: Vec::new(),
             };
             g.leases_by_agent.insert(agent_id.to_string(), lease);
+            g.dirty_unflushed = true;
 
             for intent in &mut g.intents {
                 if intent.module_id == module_id && intent.status == IntentStatus::Open {
@@ -849,13 +926,18 @@ impl AgentGitSpace {
             if let Some(slot_id) = agent_id.strip_prefix("oracle:") {
                 g.oracle_slots.remove(slot_id);
             }
+            let mut changed = removed;
             for intent in &mut g.intents {
                 if intent.assignee.as_deref() == Some(agent_id)
                     && matches!(intent.status, IntentStatus::Claimed | IntentStatus::Staged)
                 {
                     intent.status = IntentStatus::Open;
                     intent.assignee = None;
+                    changed = true;
                 }
+            }
+            if changed {
+                g.dirty_unflushed = true;
             }
             removed
         };
@@ -872,10 +954,12 @@ impl AgentGitSpace {
     pub fn abort_oracle_slot(&self, slot_id: &str) -> Result<bool, String> {
         let holder = {
             let mut g = self.inner.write().expect("space write");
-            g.oracle_slots
-                .remove(slot_id)
-                .map(|s| s.holder_agent_id)
-                .unwrap_or_else(|| format!("oracle:{slot_id}"))
+            if let Some(removed_slot) = g.oracle_slots.remove(slot_id) {
+                g.dirty_unflushed = true;
+                removed_slot.holder_agent_id
+            } else {
+                format!("oracle:{slot_id}")
+            }
         };
         self.abort_worker(&holder)
     }
@@ -924,6 +1008,7 @@ impl AgentGitSpace {
         {
             let mut g = self.inner.write().expect("space write");
             g.oracle_slots.insert(clean_slot.to_string(), slot.clone());
+            g.dirty_unflushed = true;
         }
         self.dispatch_hook("on_oracle_registered", clean_slot, &slot.target_path);
         Ok(slot)
@@ -995,6 +1080,7 @@ impl AgentGitSpace {
             if let Some(entry) = g.oracle_slots.get_mut(slot_id) {
                 entry.resolved_value =
                     Some(resolved_value.unwrap_or("<full_file_override>").to_string());
+                g.dirty_unflushed = true;
             }
         }
         self.dispatch_hook("on_oracle_bound", slot_id, &receipt.commit_oid);
@@ -1039,6 +1125,7 @@ impl AgentGitSpace {
                 matched_suffix_len: 8,
             };
             g.contracts_by_symbol.insert(symbol.to_string(), updated);
+            g.dirty_unflushed = true;
 
             let dependents: Vec<String> = g
                 .leases_by_agent
@@ -1108,6 +1195,7 @@ impl AgentGitSpace {
             let mut g = self.inner.write().expect("space write");
             g.spec_constraints
                 .push((module_id.trim().to_string(), clean.to_string()));
+            g.dirty_unflushed = true;
             g.spec_constraints.len()
         };
         self.dispatch_hook("on_constraint_registered", module_id, clean);
@@ -1163,6 +1251,7 @@ impl AgentGitSpace {
         change: &HypotheticalChange,
         cfg: &WhatIfConfig,
     ) -> Result<BlastRadiusReport, String> {
+        let _ = self.sync_from_git_if_clean();
         let (files, extra_specs) = self.collect_workspace_sources_for_blast();
         let ws = CounterfactualWorkspace::from_source_files(&files, &extra_specs);
         Ok(analyze_counterfactual_what_if(&ws, change, cfg))
@@ -1270,6 +1359,7 @@ impl AgentGitSpace {
                         status: IntentStatus::Open,
                         assignee: None,
                     });
+                    g.dirty_unflushed = true;
                     spawned_repair_intents.push(iid);
                 }
             }
@@ -1294,6 +1384,7 @@ impl AgentGitSpace {
         engine: Option<&LunasenseEngine<T>>,
         current_epoch: i64,
     ) -> Result<ContractDecodingDfa, String> {
+        let _ = self.sync_from_git_if_clean();
         let (owned_sigs, neighbor_sigs, literals) = {
             let g = self.inner.read().expect("space read");
             let Some(lease) = g.leases_by_agent.get(agent_id) else {
@@ -1469,6 +1560,7 @@ impl AgentGitSpace {
             if let Some(lease) = g.leases_by_agent.get_mut(agent_id) {
                 lease.staged_commit = Some(primary_blob.clone());
                 lease.staged_blobs = staged_blobs;
+                g.dirty_unflushed = true;
             }
             for intent in &mut g.intents {
                 if intent.module_id == module_id && intent.assignee.as_deref() == Some(agent_id) {
@@ -1628,15 +1720,24 @@ impl AgentGitSpace {
         strict_clean_worktree: bool,
     ) -> Result<WaveIntegrationReport, String> {
         let t0 = Instant::now();
-        if strict_clean_worktree || sync_worktree_on_pass {
-            self.ensure_leased_worktree_clean(strict_clean_worktree)?;
-        }
-        let live_head = self.refresh_head_commit()?;
-        let snapshot_state_oid = self
-            .current_state_ref_oid()
-            .unwrap_or_else(|| ZERO_OID.to_string());
 
-        let (wave_id, target_branch, staged_workers, path_to_agent) = {
+        let (snapshot_state_oid, wave_id, target_branch, staged_workers, path_to_agent) = {
+            let _state_lock =
+                SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
+            let live_oid = self.current_state_ref_oid();
+            let (dirty, loaded_oid) = {
+                let g = self.inner.read().expect("space read");
+                (g.dirty_unflushed, g.loaded_state_oid.clone())
+            };
+            if live_oid != loaded_oid {
+                if dirty {
+                    return Err(
+                        "concurrent external space state update detected while in-memory state has unflushed mutations"
+                            .to_string(),
+                    );
+                }
+                self.reload_state_from_git_ref()?;
+            }
             let g = self.inner.read().expect("space read");
             let mut sorted_slots: Vec<&DeferredOracleSlot> = g.oracle_slots.values().collect();
             sorted_slots.sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id));
@@ -1677,10 +1778,23 @@ impl AgentGitSpace {
                     pmap.insert(p.clone(), l.agent_id.clone());
                 }
             }
-            (g.wave_id, g.target_branch.clone(), workers, pmap)
+            (
+                g.loaded_state_oid.clone(),
+                g.wave_id,
+                g.target_branch.clone(),
+                workers,
+                pmap,
+            )
         };
 
+        if strict_clean_worktree || sync_worktree_on_pass {
+            self.ensure_leased_worktree_clean(strict_clean_worktree)?;
+        }
+        let live_head = self.refresh_head_commit()?;
         let target_ref = format!("refs/heads/{target_branch}");
+        if sync_worktree_on_pass {
+            self.ensure_head_matches_target_ref(&target_ref)?;
+        }
         if staged_workers.is_empty() {
             return Err("no staged worker commits available to integrate".to_string());
         }
@@ -1703,7 +1817,7 @@ impl AgentGitSpace {
                 false,
                 sync_worktree_on_pass,
                 strict_clean_worktree,
-                &snapshot_state_oid,
+                snapshot_state_oid.as_deref(),
                 t0,
             );
         }
@@ -1743,7 +1857,7 @@ impl AgentGitSpace {
                         true,
                         sync_worktree_on_pass,
                         strict_clean_worktree,
-                        &snapshot_state_oid,
+                        snapshot_state_oid.as_deref(),
                         t0,
                     );
                 }
@@ -1950,9 +2064,9 @@ impl AgentGitSpace {
             acc_tree
         };
 
-        // Sub-50 µs Epistemic UNSAT Pre-Gate across pinned workspace invariants and every `.rs`
-        // file in `final_tree` (catching cross-file contradictions even for single-worker waves
-        // and baseline files belonging to excluded partial-promotion workers).
+        // Sub-50 µs Epistemic UNSAT Pre-Gate across pinned workspace invariants, every `.rs`
+        // file in `final_tree` (with file-scoped `const` IDs), and every non-`.rs` staged file's
+        // `@invariant:` / `@constraint:` annotations.
         {
             let pinned_specs = self
                 .inner
@@ -1960,17 +2074,7 @@ impl AgentGitSpace {
                 .expect("space read")
                 .spec_constraints
                 .clone();
-            let mut wave_atoms = Vec::new();
-            let mut wave_diffs = Vec::new();
             let mut atom_owner: HashMap<u32, String> = HashMap::new();
-            let mut next_aid = 1u32;
-
-            for (_, stmt) in &pinned_specs {
-                let (a, d, nxt) = extract_constraints_from_source(stmt, next_aid, 0, i16::MAX);
-                next_aid = nxt;
-                wave_atoms.extend(a);
-                wave_diffs.extend(d);
-            }
 
             let ls_out = Command::new("git")
                 .arg("-C")
@@ -1979,7 +2083,7 @@ impl AgentGitSpace {
                 .output()
                 .map_err(|e| format!("git ls-tree failed: {e}"))?;
 
-            let mut rs_entries: Vec<(String, String)> = Vec::new();
+            let mut scan_entries: Vec<(String, String)> = Vec::new();
             let mut batch_oids: Vec<String> = Vec::new();
             let mut seen_oids: HashSet<String> = HashSet::new();
             if ls_out.status.success() {
@@ -1994,7 +2098,17 @@ impl AgentGitSpace {
                     let Ok(rel_path) = std::str::from_utf8(&raw_entry[tab_pos + 1..]) else {
                         continue;
                     };
-                    if !rel_path.ends_with(".rs") {
+                    let is_staged_path = seen_paths.contains_key(rel_path);
+                    let is_candidate_text = rel_path.ends_with(".rs")
+                        || is_staged_path
+                        || rel_path.ends_with(".toml")
+                        || rel_path.ends_with(".md")
+                        || rel_path.ends_with(".yaml")
+                        || rel_path.ends_with(".yml")
+                        || rel_path.ends_with(".json")
+                        || rel_path.ends_with(".txt")
+                        || rel_path.ends_with(".spec");
+                    if !is_candidate_text {
                         continue;
                     }
                     let mut parts = meta.split_whitespace();
@@ -2006,35 +2120,41 @@ impl AgentGitSpace {
                         if seen_oids.insert(oid_str.clone()) {
                             batch_oids.push(oid_str.clone());
                         }
-                        rs_entries.push((rel_path.to_string(), oid_str));
+                        scan_entries.push((rel_path.to_string(), oid_str));
                     }
                 }
             }
 
+            let mut workspace_files: Vec<(String, String)> = Vec::new();
             if !batch_oids.is_empty() {
                 if let Ok(blob_map) = read_git_blobs_batch(&self.repo_root, &batch_oids) {
-                    for (rel_path, blob_oid) in &rs_entries {
+                    for (rel_path, blob_oid) in &scan_entries {
                         if let Some(raw_bytes) = blob_map.get(blob_oid) {
                             if let Ok(src) = std::str::from_utf8(raw_bytes) {
-                                let start_id = next_aid;
-                                let (a, d, nxt) =
-                                    extract_constraints_from_source(src, next_aid, 0, i16::MAX);
-                                if let Some(owner) = seen_paths
-                                    .get(rel_path)
-                                    .or_else(|| path_to_agent.get(rel_path))
-                                {
-                                    for id in start_id..nxt {
-                                        atom_owner.insert(id, owner.clone());
-                                    }
-                                }
-                                next_aid = nxt;
-                                wave_atoms.extend(a);
-                                wave_diffs.extend(d);
+                                workspace_files.push((rel_path.clone(), src.to_string()));
                             }
                         }
                     }
                 }
             }
+
+            let scoped = extract_scoped_workspace_constraints(
+                &workspace_files,
+                &pinned_specs,
+                1,
+                0,
+                i16::MAX,
+            );
+            for (aid, src_path) in &scoped.atom_sources {
+                if let Some(owner) = seen_paths
+                    .get(src_path)
+                    .or_else(|| path_to_agent.get(src_path))
+                {
+                    atom_owner.insert(*aid, owner.clone());
+                }
+            }
+            let wave_atoms = scoped.atoms;
+            let wave_diffs = scoped.diffs;
 
             if !wave_atoms.is_empty() || !wave_diffs.is_empty() {
                 if let Some(muc) = extract_minimal_unsat_core(&wave_atoms, &wave_diffs) {
@@ -2161,16 +2281,14 @@ impl AgentGitSpace {
         is_partial: bool,
         sync_worktree_on_pass: bool,
         strict_clean_worktree: bool,
-        snapshot_state_oid: &str,
+        snapshot_state_oid: Option<&str>,
         t0: Instant,
     ) -> Result<WaveIntegrationReport, String> {
         let _state_lock =
             SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
 
-        let live_state_oid = self
-            .current_state_ref_oid()
-            .unwrap_or_else(|| ZERO_OID.to_string());
-        if live_state_oid != snapshot_state_oid {
+        let live_state_oid = self.current_state_ref_oid();
+        if live_state_oid.as_deref() != snapshot_state_oid {
             return Err("concurrent space state modification detected during wave verification (e.g. worker aborted or restaged); retry integrate".to_string());
         }
 
@@ -2185,6 +2303,9 @@ impl AgentGitSpace {
         let wave_id = verified.wave_id;
         let live_head = &verified.base_commit;
         let target_ref = &verified.target_ref;
+        if sync_worktree_on_pass {
+            self.ensure_head_matches_target_ref(target_ref)?;
+        }
 
         let msg = if is_partial {
             format!(
@@ -2241,9 +2362,10 @@ impl AgentGitSpace {
 
         let mut tx = String::new();
         tx.push_str(&format!("update {target_ref} {promoted_oid} {live_head}\n"));
-        tx.push_str(&format!(
-            "update {SPACE_STATE_REF} {state_blob} {snapshot_state_oid}\n"
-        ));
+        match snapshot_state_oid {
+            Some(old) => tx.push_str(&format!("update {SPACE_STATE_REF} {state_blob} {old}\n")),
+            None => tx.push_str(&format!("create {SPACE_STATE_REF} {state_blob}\n")),
+        }
         tx.push_str(&format!("update {AGH_COMPAT_STATE_REF} {state_blob}\n"));
         tx.push_str(&format!("update {lineage_ref} {lineage_blob}\n"));
         run_git(
@@ -2252,7 +2374,11 @@ impl AgentGitSpace {
             Some(tx.as_bytes()),
         )?;
 
-        self.inner.write().expect("space write").loaded_state_oid = Some(state_blob);
+        {
+            let mut g = self.inner.write().expect("space write");
+            g.loaded_state_oid = Some(state_blob);
+            g.dirty_unflushed = false;
+        }
 
         if sync_worktree_on_pass {
             let _ = run_git(&self.repo_root, &["reset", "--hard", &promoted_oid], None);
@@ -2269,6 +2395,7 @@ impl AgentGitSpace {
 
     /// Snapshot current space status as a [`JsonVal`] object.
     pub fn status_json(&self) -> JsonVal {
+        let _ = self.sync_from_git_if_clean();
         let head = self.head_commit().unwrap_or_default();
         let g = self.inner.read().expect("space read");
 
@@ -2708,25 +2835,57 @@ impl AgentGitSpace {
     }
 
     fn persist_state_to_git_ref(&self) -> Result<(), String> {
+        let _lock =
+            SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
+        let live_oid = self.current_state_ref_oid();
+        let loaded_oid = self
+            .inner
+            .read()
+            .expect("space read")
+            .loaded_state_oid
+            .clone();
+        if live_oid != loaded_oid {
+            return Err(
+                "concurrent external space state modification detected; refusing stale flush_state overwrite"
+                    .to_string(),
+            );
+        }
         let blob_oid = self.serialize_state_blob()?;
-        let tx = format!(
-            "update {SPACE_STATE_REF} {blob_oid}\nupdate {AGH_COMPAT_STATE_REF} {blob_oid}\n"
-        );
+        let state_cmd = match loaded_oid.as_deref() {
+            Some(old) => format!("update {SPACE_STATE_REF} {blob_oid} {old}\n"),
+            None => format!("create {SPACE_STATE_REF} {blob_oid}\n"),
+        };
+        let tx = format!("{state_cmd}update {AGH_COMPAT_STATE_REF} {blob_oid}\n");
         run_git(
             &self.repo_root,
             &["update-ref", "--stdin"],
             Some(tx.as_bytes()),
         )?;
-        self.inner.write().expect("space write").loaded_state_oid = Some(blob_oid);
+        let mut g = self.inner.write().expect("space write");
+        g.loaded_state_oid = Some(blob_oid);
+        g.dirty_unflushed = false;
         Ok(())
     }
 
     fn reload_state_from_git_ref(&self) -> Result<(), String> {
         let current_oid = self.current_state_ref_oid();
+        if current_oid.is_none() {
+            let mut g = self.inner.write().expect("space write");
+            g.contracts_by_symbol.clear();
+            g.next_crystal_id = 0;
+            g.leases_by_agent.clear();
+            g.intents.clear();
+            g.oracle_slots.clear();
+            g.spec_constraints.clear();
+            g.loaded_state_oid = None;
+            g.dirty_unflushed = false;
+            return Ok(());
+        }
         let raw = run_git(&self.repo_root, &["cat-file", "-p", SPACE_STATE_REF], None)?;
         let parsed = JsonVal::parse(&raw)?;
         let mut g = self.inner.write().expect("space write");
         g.loaded_state_oid = current_oid;
+        g.dirty_unflushed = false;
         if let Some(w) = parsed.get_u64("wave_id") {
             g.wave_id = w.max(1);
         }
@@ -2743,6 +2902,8 @@ impl AgentGitSpace {
             g.target_branch = tb.to_string();
         }
         if let Some(carr) = parsed.get("contracts").and_then(JsonVal::as_arr) {
+            g.contracts_by_symbol.clear();
+            g.next_crystal_id = 0;
             for item in carr {
                 let sym = item.get_str("symbol").unwrap_or_default().to_string();
                 let mid = item.get_str("module_id").unwrap_or_default().to_string();
@@ -3257,4 +3418,239 @@ fn run_shell_in_dir(dir: &Path, cmd_str: &str) -> Result<(bool, String), String>
         combined.push_str(&err_part);
     }
     Ok((out.status.success(), combined.trim().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("lunasense_w2_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_scoped_consts_no_false_conflict_and_invariant_pinpoints_server() {
+        let files = vec![
+            (
+                "src/client.rs".to_string(),
+                "pub const TIMEOUT: u32 = 10;\n".to_string(),
+            ),
+            (
+                "src/server.rs".to_string(),
+                "pub const TIMEOUT: u32 = 60;\n".to_string(),
+            ),
+        ];
+        let scoped = extract_scoped_workspace_constraints(&files, &[], 1, 0, i16::MAX);
+        assert!(
+            extract_minimal_unsat_core(&scoped.atoms, &scoped.diffs).is_none(),
+            "distinct files with same-named const must be SAT"
+        );
+
+        let inv = vec![(
+            "global".to_string(),
+            "@invariant: TIMEOUT <= 30".to_string(),
+        )];
+        let scoped_unsat = extract_scoped_workspace_constraints(&files, &inv, 1, 0, i16::MAX);
+        let muc = extract_minimal_unsat_core(&scoped_unsat.atoms, &scoped_unsat.diffs)
+            .expect("TIMEOUT <= 30 must conflict with server.rs TIMEOUT = 60");
+        let sources: Vec<&str> = muc
+            .atom_ids
+            .iter()
+            .filter_map(|id| scoped_unsat.atom_sources.get(id).map(String::as_str))
+            .collect();
+        assert!(
+            sources.contains(&"src/server.rs"),
+            "expected src/server.rs in MUC sources, got {sources:?}"
+        );
+        assert!(
+            !sources.contains(&"src/client.rs"),
+            "src/client.rs (TIMEOUT=10) must not be blamed, got {sources:?}"
+        );
+    }
+
+    #[test]
+    fn test_non_rust_staged_invariant_conflicts_with_pinned_spec() {
+        let dir = make_temp_dir("non_rs_inv");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(dir.join("config.toml"), "max_batch = 100\n").unwrap();
+
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        space
+            .register_spec_constraint("global", "MAX_BATCH == 128")
+            .unwrap();
+        let focus = space
+            .claim_and_focus(
+                "cfg-worker",
+                "config",
+                "update config",
+                vec!["config.toml".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "cfg-worker",
+                focus.fencing_token,
+                &[FileArtifact {
+                    path: "config.toml".to_string(),
+                    content: "# @invariant: MAX_BATCH <= 100\nmax_batch = 100\n".to_string(),
+                }],
+                "tighten batch limit",
+            )
+            .unwrap();
+
+        let report = space
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !report.passed,
+            "staged config.toml @invariant must fail pre-gate against pinned spec"
+        );
+        assert!(
+            report.culprit_agents.contains(&"cfg-worker".to_string()),
+            "expected cfg-worker as culprit, got {:?}",
+            report.culprit_agents
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sync_worktree_rejects_head_branch_mismatch() {
+        let dir = make_temp_dir("head_mismatch");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        run_git(&dir, &["add", "."], None).unwrap();
+        run_git(&dir, &["commit", "-m", "seed"], None).unwrap();
+        let main_before = run_git(&dir, &["rev-parse", "refs/heads/main"], None)
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git(&dir, &["checkout", "-b", "topic"], None).unwrap();
+
+        let focus = space
+            .claim_and_focus(
+                "w1",
+                "mod1",
+                "edit lib",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space
+            .submit_worker_changes(
+                "w1",
+                focus.fencing_token,
+                &[FileArtifact {
+                    path: "src/lib.rs".to_string(),
+                    content: "pub fn base() {}\npub fn added() {}\n".to_string(),
+                }],
+                "add fn",
+            )
+            .unwrap();
+
+        let err = space
+            .integrate_wave_full(None, true, false, false)
+            .expect_err("sync-worktree must reject when HEAD is on topic instead of main");
+        assert!(
+            err.contains("cannot `--sync-worktree`"),
+            "unexpected error: {err}"
+        );
+        let main_after = run_git(&dir, &["rev-parse", "refs/heads/main"], None)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(main_before, main_after, "main ref must remain untouched");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sha256_repo_create_update_cas_and_integrate_wave_full() {
+        let dir = make_temp_dir("sha256_cas");
+        let init = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "--object-format=sha256", "-b", "main"])
+            .output()
+            .expect("git init sha256");
+        if !init.status.success() {
+            // Older git without sha256 support
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn init() -> u32 { 1 }\n").unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        run_git(&dir, &["add", "."], None).unwrap();
+        run_git(&dir, &["commit", "-m", "seed"], None).unwrap();
+        let space = AgentGitSpace::open_or_init(&dir, "main").unwrap();
+        let head = space.head_commit().unwrap();
+        assert_eq!(head.len(), 64, "expected 64-char SHA-256 object id");
+
+        // Initial create CAS (ref does not exist yet)
+        space
+            .atomic_mutate_and_flush(|s| {
+                s.create_intent(
+                    "sha256 intent",
+                    "mod_a",
+                    vec!["src/lib.rs".to_string()],
+                    vec![],
+                )
+            })
+            .unwrap();
+
+        // Subsequent update CAS (ref exists with 64-char OID)
+        let focus = space
+            .atomic_mutate_and_flush(|s| {
+                s.claim_and_focus(
+                    "sha-worker",
+                    "mod_a",
+                    "update lib",
+                    vec!["src/lib.rs".to_string()],
+                    vec![],
+                    vec![],
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+
+        space
+            .atomic_mutate_and_flush(|s| {
+                s.submit_worker_changes(
+                    "sha-worker",
+                    focus.fencing_token,
+                    &[FileArtifact {
+                        path: "src/lib.rs".to_string(),
+                        content: "pub fn init() -> u32 { 2 }\n".to_string(),
+                    }],
+                    "bump return",
+                )
+            })
+            .unwrap();
+
+        let report = space.integrate_wave_full(None, true, false, false).unwrap();
+        assert!(
+            report.passed,
+            "SHA-256 integrate_wave_full should pass: {}",
+            report.diagnostic
+        );
+        let promoted = report.promoted_commit_oid.unwrap();
+        assert_eq!(
+            promoted.len(),
+            64,
+            "expected 64-char SHA-256 promoted commit"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

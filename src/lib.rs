@@ -40,8 +40,9 @@ pub use bvocab::{
 };
 pub use daemon::{
     escape_json, generate_daemon_auth_token, load_engine_from_file, send_daemon_binary_request,
-    send_daemon_request, send_daemon_request_with_token, DaemonServer, DaemonState,
-    DEFAULT_DAEMON_ADDR, GRAFT_BIN_FLAG_INCLUDE_BITMASK, GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC,
+    send_daemon_binary_request_with_token, send_daemon_request, send_daemon_request_with_token,
+    try_generate_daemon_auth_token, DaemonServer, DaemonState, DEFAULT_DAEMON_ADDR,
+    GRAFT_BIN_FLAG_INCLUDE_BITMASK, GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC,
 };
 pub use dfa::{
     ContractDecodingDfa, ContractDfaState, FlatTokenTrie, VocabBitmask200k, DEFAULT_BAN_ANTI_ETA,

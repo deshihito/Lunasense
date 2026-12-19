@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use lunasense::{
-    benchmark_space_vs_worktrees, escape_json, generate_daemon_auth_token, load_engine_from_file,
-    render_zero_shot_agents_md, render_zero_shot_claude_md, send_daemon_request_with_token,
+    benchmark_space_vs_worktrees, escape_json, load_engine_from_file, render_zero_shot_agents_md,
+    render_zero_shot_claude_md, send_daemon_request_with_token, try_generate_daemon_auth_token,
     verify_multiplexed_rust_candidates, write_agent_mcp_configs,
     zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer, ContractDfaState,
     DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree,
@@ -12,11 +12,13 @@ use lunasense::{
 };
 use std::env;
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn default_index_path() -> PathBuf {
     PathBuf::from("repo.lsidx")
@@ -187,52 +189,161 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn default_daemon_token_file() -> Option<PathBuf> {
-    env::var_os("HOME").map(|h| PathBuf::from(h).join(".lunasense").join("daemon.token"))
+fn daemon_addr_token_filename(addr: &str) -> String {
+    let normalized = addr
+        .parse::<SocketAddr>()
+        .map(|sa| sa.to_string())
+        .unwrap_or_else(|_| addr.trim().to_string());
+    let sanitized: String = normalized
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("daemon_{sanitized}.token")
 }
 
-fn write_daemon_token_file(path: &Path, tok: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if fs::write(path, tok).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+fn default_daemon_token_file(addr: &str) -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".lunasense")
+            .join("tokens")
+            .join(daemon_addr_token_filename(addr))
+    })
+}
+
+static TOK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_daemon_token_file(path: &Path, tok: &str) -> Result<(), String> {
+    let seq = TOK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("failed to create token dir {}: {e}", parent.display()))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod token dir {}: {e}", parent.display()))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".tok_tmp_{}_{}_{}", process::id(), nanos, seq));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "failed to create temp token file {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+        if let Err(e) = f.write_all(tok.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to write temp token file {}: {e}",
+                tmp_path.display()
+            ));
         }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to atomically rename token file {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create token dir {}: {e}", parent.display()))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".tok_tmp_{}_{}_{}", process::id(), nanos, seq));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "failed to create temp token file {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+        if let Err(e) = f.write_all(tok.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to write temp token file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to rename token file {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ));
+        }
+        Ok(())
     }
 }
 
-fn resolve_cli_daemon_token(explicit: Option<String>) -> Option<String> {
+fn resolve_cli_daemon_token(
+    explicit: Option<String>,
+    addr: &str,
+) -> Result<Option<String>, String> {
     if let Some(t) = explicit {
         let trimmed = t.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
+        if trimmed.is_empty() {
+            return Err("explicit `--auth-token` must not be empty".to_string());
         }
+        return Ok(Some(trimmed));
     }
     if let Ok(env_tok) = env::var("LUNASENSE_DAEMON_TOKEN") {
         let trimmed = env_tok.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
+        if trimmed.is_empty() {
+            return Err("`LUNASENSE_DAEMON_TOKEN` must not be empty".to_string());
         }
+        return Ok(Some(trimmed));
     }
-    let local_git_tok = Path::new(".git/lunasense/daemon.token");
+    let filename = daemon_addr_token_filename(addr);
+    let local_git_tok = Path::new(".git/lunasense/tokens").join(&filename);
     if let Ok(raw) = fs::read_to_string(local_git_tok) {
         let trimmed = raw.trim().to_string();
         if !trimmed.is_empty() {
-            return Some(trimmed);
+            return Ok(Some(trimmed));
         }
     }
-    if let Some(p) = default_daemon_token_file() {
+    if let Some(p) = default_daemon_token_file(addr) {
         if let Ok(raw) = fs::read_to_string(p) {
             let trimmed = raw.trim().to_string();
             if !trimmed.is_empty() {
-                return Some(trimmed);
+                return Ok(Some(trimmed));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -281,15 +392,46 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     } else {
         DaemonServer::bind(&addr, engine, index_path, allow_non_loopback)?
     };
+    if !no_auth && allow_non_loopback && !server.local_addr().ip().is_loopback() {
+        return Err(
+            "refusing to serve plaintext HTTP Bearer authentication on a non-loopback interface; omit `--allow-non-loopback` or bind to loopback"
+                .to_string(),
+        );
+    }
     if !no_auth {
-        let tok = explicit_token.unwrap_or_else(generate_daemon_auth_token);
+        let tok = if let Some(raw) = explicit_token {
+            let t = raw.trim().to_string();
+            if t.is_empty() {
+                return Err("`--auth-token` must not be empty".to_string());
+            }
+            t
+        } else if let Ok(env_raw) = env::var("LUNASENSE_DAEMON_TOKEN") {
+            let t = env_raw.trim().to_string();
+            if t.is_empty() {
+                return Err("`LUNASENSE_DAEMON_TOKEN` must not be empty".to_string());
+            }
+            t
+        } else {
+            try_generate_daemon_auth_token()?
+        };
+        server.state().try_set_auth_token(Some(tok.clone()))?;
+        let bound_addr = server.local_addr().to_string();
+        let tok_filename = daemon_addr_token_filename(&bound_addr);
         if let Some(ref rp) = repo_dir {
-            write_daemon_token_file(&rp.join(".git/lunasense/daemon.token"), &tok);
+            write_daemon_token_file(&rp.join(".git/lunasense/tokens").join(&tok_filename), &tok)?;
         }
-        if let Some(home_tok) = default_daemon_token_file() {
-            write_daemon_token_file(&home_tok, &tok);
+        if let Some(home_tok) = default_daemon_token_file(&bound_addr) {
+            write_daemon_token_file(&home_tok, &tok)?;
         }
-        server.state().set_auth_token(Some(tok));
+    } else {
+        let bound_addr = server.local_addr().to_string();
+        let tok_filename = daemon_addr_token_filename(&bound_addr);
+        if let Some(ref rp) = repo_dir {
+            let _ = fs::remove_file(rp.join(".git/lunasense/tokens").join(&tok_filename));
+        }
+        if let Some(home_tok) = default_daemon_token_file(&bound_addr) {
+            let _ = fs::remove_file(home_tok);
+        }
     }
     server.run_blocking()
 }
@@ -339,7 +481,7 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
         escape_json(&prompt),
         escape_json(&pfx)
     );
-    let tok = resolve_cli_daemon_token(auth_tok);
+    let tok = resolve_cli_daemon_token(auth_tok, &addr)?;
     let (_, body) =
         send_daemon_request_with_token(&addr, "POST", "/draft", Some(&req_json), tok.as_deref())?;
     println!("{body}");
@@ -395,7 +537,7 @@ fn cmd_augment(args: &[String]) -> Result<(), String> {
         escape_json(&user_prompt),
         arr.join(",")
     );
-    let tok = resolve_cli_daemon_token(auth_tok);
+    let tok = resolve_cli_daemon_token(auth_tok, &addr)?;
     let (_, body) =
         send_daemon_request_with_token(&addr, "POST", "/augment", Some(&req_json), tok.as_deref())?;
     println!("{body}");
@@ -431,7 +573,7 @@ fn cmd_reload(args: &[String]) -> Result<(), String> {
         "{{\"index_path\":\"{}\"}}",
         escape_json(&index_path.display().to_string())
     );
-    let tok = resolve_cli_daemon_token(auth_tok);
+    let tok = resolve_cli_daemon_token(auth_tok, &addr)?;
     let (_, body) =
         send_daemon_request_with_token(&addr, "POST", "/reload", Some(&req_json), tok.as_deref())?;
     println!("{body}");
