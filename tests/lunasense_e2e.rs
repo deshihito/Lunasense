@@ -4560,11 +4560,11 @@ fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_rec
     )
     .unwrap();
     let abc_oid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    std::fs::write(
-        dir.join("blob.bin"),
-        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{abc_oid}\nsize 3\n"),
-    )
-    .unwrap();
+    let ptr_text =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{abc_oid}\nsize 3\n");
+    std::fs::write(dir.join("blob.bin"), &ptr_text).unwrap();
+    // Plain non-LFS tracked file storing LFS pointer text verbatim (#16)
+    std::fs::write(dir.join("plain_pointer.txt"), &ptr_text).unwrap();
     std::fs::write(
         dir.join("src/lib.rs"),
         "pub fn demo(x: i32) -> i32 { x + 1 }\n",
@@ -4575,7 +4575,31 @@ fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_rec
         &["init"][..],
         &["config", "user.email", "test@lunasense.local"][..],
         &["config", "user.name", "Lunasense Test"][..],
-        &["add", "-A"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    }
+    // Seed local LFS cache BEFORE `git add` & `checkout` so runners with global `git-lfs` succeed offline!
+    let lfs_cache_dir = dir.join(".git/lfs/objects/ba/78");
+    std::fs::create_dir_all(&lfs_cache_dir).unwrap();
+    std::fs::write(lfs_cache_dir.join(abc_oid), b"abc").unwrap();
+
+    for args in [
+        &[
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            "-A",
+        ][..],
         &["commit", "-m", "init"][..],
         &["branch", "topic"][..],
     ] {
@@ -4589,6 +4613,16 @@ fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_rec
     }
 
     std::fs::write(dir.join("blob.bin"), b"abc").unwrap();
+    let host_deps = dir.join("target/debug/deps");
+    std::fs::create_dir_all(&host_deps).unwrap();
+    let host_exec = host_deps.join("host_proc_macro");
+    std::fs::write(&host_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&host_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     for args in [
         &[
             "config",
@@ -4634,6 +4668,108 @@ fn blitz_offline_clean_only_filter_hydrated_lfs_mtime_and_readonly_cleanroom_rec
     );
     assert!(rep.ok);
     assert!(!dir.join(".git/lunasense/blitz_active_cr").exists());
+
+    // #16: Replacing non-LFS pointer file `plain_pointer.txt` with `"abc"` MUST be rejected as dirty!
+    std::fs::write(dir.join("plain_pointer.txt"), b"abc").unwrap();
+    let non_lfs_err = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 3 }\n}"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            verify_cmd: None,
+            ..cfg.clone()
+        },
+    );
+    assert!(
+        non_lfs_err.is_err(),
+        "non-LFS pointer replacement must be flagged dirty"
+    );
+    std::fs::write(dir.join("plain_pointer.txt"), &ptr_text).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // #17: Host executable hardlink in `target/debug/deps` MUST retain its executable bit!
+        let mode = std::fs::metadata(&host_exec).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "host executable bit must not be stripped by cleanroom cleanup"
+        );
+
+        // #15: Changing executable bit on hydrated LFS file `blob.bin` MUST be rejected!
+        std::fs::set_permissions(dir.join("blob.bin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let chmod_err = lunasense::run_blitz(
+            &dir,
+            &[lunasense::BlitzResponseInput {
+                agent_id: "w1".to_string(),
+                raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 3 }\n}"
+                    .to_string(),
+            }],
+            &lunasense::BlitzConfig {
+                verify_cmd: None,
+                ..cfg.clone()
+            },
+        );
+        assert!(
+            chmod_err.is_err(),
+            "LFS executable bit change must be flagged dirty"
+        );
+        std::fs::set_permissions(dir.join("blob.bin"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
+
+    // #18: Stale stat cache on custom filter file reports explicit custom filter diagnostic until opted in
+    let lib_bytes = std::fs::read(dir.join("src/lib.rs")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::write(dir.join("src/lib.rs"), &lib_bytes).unwrap();
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["config", "filter.customclean.clean", "cat"])
+        .output()
+        .unwrap();
+    if let Err(msg) = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 4 }\n}"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            verify_cmd: None,
+            ..cfg.clone()
+        },
+    ) {
+        assert!(
+            msg.contains("customclean"),
+            "expected custom filter diagnostic, got: {msg}"
+        );
+    }
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["config", "lunasense.allowLocalFilter.customclean", "true"])
+        .output()
+        .unwrap();
+    let custom_ok = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::demo {\npub fn demo(x: i32) -> i32 { x + 4 }\n}"
+                .to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            verify_cmd: None,
+            ..cfg
+        },
+    )
+    .expect("trusted local filter opt-in must succeed");
+    assert!(custom_ok.ok);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

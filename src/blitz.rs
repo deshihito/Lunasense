@@ -60,14 +60,13 @@ impl CleanroomGuard {
 
 fn make_tree_writable_best_effort(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             return;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if meta.is_dir() { 0o700 } else { 0o600 };
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
         }
         #[cfg(not(unix))]
         {
@@ -78,11 +77,9 @@ fn make_tree_writable_best_effort(path: &Path) {
                 let _ = fs::set_permissions(path, perms);
             }
         }
-        if meta.is_dir() {
-            if let Ok(rd) = fs::read_dir(path) {
-                for ent in rd.flatten() {
-                    make_tree_writable_best_effort(&ent.path());
-                }
+        if let Ok(rd) = fs::read_dir(path) {
+            for ent in rd.flatten() {
+                make_tree_writable_best_effort(&ent.path());
             }
         }
     }
@@ -1182,22 +1179,65 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
     Ok(out)
 }
 
-/// Check whether `candidate_path` collides with any existing raw byte path or directory prefix in `tree_paths`.
-fn collides_with_existing_tree(candidate_path: &str, tree_paths: &BTreeSet<Vec<u8>>) -> bool {
+fn is_case_insensitive_dir(dir: &Path) -> bool {
+    let probe_lower = dir.join(".lunasense_case_probe_a");
+    let probe_upper = dir.join(".LUNASENSE_CASE_PROBE_A");
+    let _ = fs::remove_file(&probe_lower);
+    let _ = fs::remove_file(&probe_upper);
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_lower)
+        .is_ok()
+    {
+        let insensitive = fs::symlink_metadata(&probe_upper).is_ok();
+        let _ = fs::remove_file(&probe_lower);
+        insensitive
+    } else {
+        cfg!(windows) || cfg!(target_os = "macos")
+    }
+}
+
+/// Check whether `candidate_path` collides with any existing raw byte path or directory prefix in
+/// `tree_paths` (enforcing case-insensitive matching whenever `case_insensitive` is `true`).
+fn collides_with_existing_tree(
+    candidate_path: &str,
+    tree_paths: &BTreeSet<Vec<u8>>,
+    case_insensitive: bool,
+) -> bool {
     let cand = candidate_path.as_bytes();
-    if tree_paths.contains(cand) {
+    if !case_insensitive && tree_paths.contains(cand) {
         return true;
     }
     let mut as_dir_prefix = Vec::with_capacity(cand.len() + 1);
     as_dir_prefix.extend_from_slice(cand);
     as_dir_prefix.push(b'/');
     for existing in tree_paths {
-        if existing.starts_with(&as_dir_prefix) {
-            return true;
-        }
-        if cand.len() > existing.len() && cand.starts_with(existing) && cand[existing.len()] == b'/'
-        {
-            return true;
+        if case_insensitive {
+            if existing.eq_ignore_ascii_case(cand) {
+                return true;
+            }
+            if existing.len() >= as_dir_prefix.len()
+                && existing[..as_dir_prefix.len()].eq_ignore_ascii_case(&as_dir_prefix)
+            {
+                return true;
+            }
+            if cand.len() > existing.len()
+                && cand[..existing.len()].eq_ignore_ascii_case(existing)
+                && cand[existing.len()] == b'/'
+            {
+                return true;
+            }
+        } else {
+            if existing.starts_with(&as_dir_prefix) {
+                return true;
+            }
+            if cand.len() > existing.len()
+                && cand.starts_with(existing)
+                && cand[existing.len()] == b'/'
+            {
+                return true;
+            }
         }
     }
     false
@@ -1209,6 +1249,7 @@ fn synthesize_patches(
     base_files: &BTreeMap<String, String>,
     tree_paths: &BTreeSet<Vec<u8>>,
     patches: &[&AgentPatch],
+    case_insensitive: bool,
 ) -> Result<(BTreeMap<String, String>, Vec<LineAttribution>), String> {
     let mut header_edits: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
     let mut span_edits_by_file: BTreeMap<String, Vec<&AgentPatch>> = BTreeMap::new();
@@ -1230,7 +1271,7 @@ fn synthesize_patches(
                     .push((p.agent_id.as_str(), body.as_str()));
             }
             BlitzPatchOp::NewFile { file_path, body } => {
-                if collides_with_existing_tree(file_path, tree_paths) {
+                if collides_with_existing_tree(file_path, tree_paths, case_insensitive) {
                     return Err(format!(
                         "`@new_file` collision: `{file_path}` already exists in target commit tree"
                     ));
@@ -1466,12 +1507,18 @@ fn prune_empty_parent_dirs(child_path: &Path, stop_root: &Path) {
     }
 }
 
-fn ensure_cleanroom_ancestors_are_dirs(cleanroom_root: &Path, dest: &Path) -> Result<(), String> {
+fn ensure_cleanroom_ancestors_are_dirs(
+    cleanroom_root: &Path,
+    dest: &Path,
+    require_exact_component_case: bool,
+) -> Result<(), String> {
     if let Ok(rel) = dest.strip_prefix(cleanroom_root) {
         let mut cur = cleanroom_root.to_path_buf();
         let comps: Vec<_> = rel.components().collect();
         for comp in comps.iter().take(comps.len().saturating_sub(1)) {
-            cur.push(comp.as_os_str());
+            let parent = cur.clone();
+            let wanted = comp.as_os_str();
+            cur.push(wanted);
             if let Ok(meta) = fs::symlink_metadata(&cur) {
                 if !meta.is_dir() {
                     return Err(format!(
@@ -1479,6 +1526,18 @@ fn ensure_cleanroom_ancestors_are_dirs(cleanroom_root: &Path, dest: &Path) -> Re
                         dest.display(),
                         cur.display()
                     ));
+                }
+                if require_exact_component_case {
+                    let exact_found = fs::read_dir(&parent).ok().is_some_and(|mut rd| {
+                        rd.any(|e| e.is_ok_and(|ent| ent.file_name() == wanted))
+                    });
+                    if !exact_found {
+                        return Err(format!(
+                            "`@new_file` path `{}` collides case-insensitively with existing directory in `{}`",
+                            dest.display(),
+                            parent.display()
+                        ));
+                    }
                 }
             }
         }
@@ -1491,7 +1550,7 @@ fn write_cleanroom_file_unlinked(
     dest: &Path,
     content: &str,
 ) -> Result<(), String> {
-    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest)?;
+    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest, false)?;
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.is_dir() {
             return Err(format!(
@@ -1513,7 +1572,7 @@ fn write_cleanroom_new_file_exclusive(
     dest: &Path,
     content: &str,
 ) -> Result<(), String> {
-    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest)?;
+    ensure_cleanroom_ancestors_are_dirs(cleanroom_root, dest, true)?;
     if fs::symlink_metadata(dest).is_ok() {
         return Err(format!(
             "`@new_file` target `{}` collides with an existing file or directory on disk",
@@ -1999,11 +2058,111 @@ fn parse_lfs_pointer_oid_and_size(bytes: &[u8]) -> Option<(&str, u64)> {
     Some((oid_opt?, size_opt?))
 }
 
+fn query_git_filter_attr(repo_root: &Path, rel_path: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["check-attr", "-z", "filter", "--", rel_path])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let fields: Vec<&[u8]> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if fields.len() >= 3 {
+        let val = std::str::from_utf8(fields[2]).ok()?.trim();
+        if !val.is_empty() && val != "unspecified" && val != "unset" {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_repo_filemode_tracked(repo_root: &Path) -> bool {
+    if let Ok(raw) = git_stdout(repo_root, &["config", "--bool", "--get", "core.filemode"]) {
+        return raw.trim().eq_ignore_ascii_case("true");
+    }
+    true
+}
+
+fn is_trusted_local_filter(repo_root: &Path, filter_name: &str) -> bool {
+    let key = format!("lunasense.allowLocalFilter.{filter_name}");
+    git_stdout(repo_root, &["config", "--bool", "--get", &key])
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+fn is_path_clean_with_native_filter(repo_root: &Path, rel_path: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+            "--",
+            rel_path,
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.is_empty())
+}
+
 fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) -> bool {
+    let stage_out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "--stage", "-z", "--", rel_path])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    let Some(first_entry) = stage_out.stdout.split(|&b| b == 0).find(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(entry_str) = std::str::from_utf8(first_entry) else {
+        return false;
+    };
+    let Some((meta_part, _)) = entry_str.split_once('\t') else {
+        return false;
+    };
+    let mut parts = meta_part.split_whitespace();
+    let idx_mode = parts.next().unwrap_or("");
+    let idx_oid = parts.next().unwrap_or("");
+    if !matches!(idx_mode, "100644" | "100755") || idx_oid.is_empty() {
+        return false;
+    }
+
+    let disk_path = repo_root.join(rel_path);
+    let Ok(meta) = fs::symlink_metadata(&disk_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    if is_repo_filemode_tracked(repo_root) {
+        use std::os::unix::fs::PermissionsExt;
+        let disk_exec = (meta.permissions().mode() & 0o111) != 0;
+        let idx_exec = idx_mode == "100755";
+        if disk_exec != idx_exec {
+            return false;
+        }
+    }
+
     let idx_out = match Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["cat-file", "blob", &format!(":{rel_path}")])
+        .args(["cat-file", "blob", idx_oid])
         .output()
     {
         Ok(o) if o.status.success() && o.stdout.len() <= 256 => o,
@@ -2013,11 +2172,7 @@ fn is_unmodified_hydrated_lfs_worktree_file(repo_root: &Path, rel_path: &str) ->
     else {
         return false;
     };
-    let disk_path = repo_root.join(rel_path);
-    let Ok(meta) = fs::symlink_metadata(&disk_path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() != expected_size {
+    if meta.len() != expected_size {
         return false;
     }
     sha256_file_hex(&disk_path).is_ok_and(|actual| actual == expected_oid)
@@ -2086,6 +2241,7 @@ fn check_clean_worktree(repo_root: &Path) -> Result<(), String> {
         return Err("failed to check git worktree status".to_string());
     }
     let mut dirty_lines: Vec<String> = Vec::new();
+    let mut blocked_custom_filters: Vec<String> = Vec::new();
     for rec in out.stdout.split(|&b| b == 0) {
         if rec.len() < 4 {
             continue;
@@ -2094,13 +2250,37 @@ fn check_clean_worktree(repo_root: &Path) -> Result<(), String> {
         let path_bytes = &rec[3..];
         if xy == b" M" {
             if let Ok(rel_str) = std::str::from_utf8(path_bytes) {
-                if is_unmodified_hydrated_lfs_worktree_file(repo_root, rel_str) {
-                    continue;
+                match query_git_filter_attr(repo_root, rel_str).as_deref() {
+                    Some("lfs") => {
+                        if is_unmodified_hydrated_lfs_worktree_file(repo_root, rel_str) {
+                            continue;
+                        }
+                    }
+                    Some(custom_filter) => {
+                        if is_trusted_local_filter(repo_root, custom_filter) {
+                            if is_path_clean_with_native_filter(repo_root, rel_str) {
+                                continue;
+                            }
+                        } else {
+                            blocked_custom_filters.push(format!(
+                                "`{rel_str}` (filter `{custom_filter}` disabled offline; set `git config lunasense.allowLocalFilter.{custom_filter} true` if purely local)"
+                            ));
+                            continue;
+                        }
+                    }
+                    None => {}
                 }
             }
         }
         dirty_lines.push(String::from_utf8_lossy(rec).into_owned());
     }
+    if !blocked_custom_filters.is_empty() && dirty_lines.is_empty() {
+        return Err(format!(
+            "strict-clean-worktree guard cannot verify custom Git filter(s) offline without executing external commands:\n{}",
+            blocked_custom_filters.join("\n")
+        ));
+    }
+    dirty_lines.extend(blocked_custom_filters);
     if !dirty_lines.is_empty() {
         return Err(format!(
             "strict-clean-worktree guard blocked blitz: tracked files have uncommitted edits:\n{}",
@@ -2698,8 +2878,10 @@ pub fn run_blitz(
     }
 
     let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
+    let case_insensitive_fs = is_case_insensitive_dir(cleanroom.path());
     let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
-    let (pass1_files, pass1_attrs) = synthesize_patches(&base_files, &tree_paths, &all_refs)?;
+    let (pass1_files, pass1_attrs) =
+        synthesize_patches(&base_files, &tree_paths, &all_refs, case_insensitive_fs)?;
 
     for (rel, content) in &pass1_files {
         let dest = cleanroom.path().join(rel);
@@ -2798,7 +2980,8 @@ pub fn run_blitz(
             }
         }
 
-        let (pass2_files, _) = synthesize_patches(&base_files, &tree_paths, &healthy_refs)?;
+        let (pass2_files, _) =
+            synthesize_patches(&base_files, &tree_paths, &healthy_refs, case_insensitive_fs)?;
         for (rel, content) in &pass2_files {
             let dest = cleanroom.path().join(rel);
             if base_files.contains_key(rel) {
