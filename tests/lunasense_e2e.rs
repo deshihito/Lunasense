@@ -2431,3 +2431,470 @@ fn e2e_worktree_guard_blocks_direct_shared_worktree_edits_on_leased_paths() {
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn e2e_devin_pr1_and_pr4_alerts_unbound_oracle_abort_persistence_src_path_and_unicode_worktree() {
+    use std::process::Command;
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_devin_p14_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    std::fs::create_dir_all(base_tmp.join("src")).unwrap();
+
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["config", "user.name", "E2E"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["config", "user.email", "e2e@lunasense.local"])
+        .status();
+    std::fs::write(base_tmp.join("src/lib.rs"), "pub fn base() -> u32 { 1 }\n").unwrap();
+    std::fs::write(base_tmp.join("src/設定.rs"), "pub const JP_VAL: u32 = 1;\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["commit", "-m", "seed baseline"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Alert #20: generated AGENTS.md & CLAUDE.md must include `--strict-clean-worktree --sync-worktree`
+    assert!(lunasense::render_zero_shot_agents_md("demo", "lunasense")
+        .contains("--strict-clean-worktree --sync-worktree"));
+    assert!(lunasense::render_zero_shot_claude_md("demo", "lunasense")
+        .contains("--strict-clean-worktree --sync-worktree"));
+
+    // Alert #1: unbound DeferredOracleSlot MUST block integrate_wave fail-closed
+    let space =
+        std::sync::Arc::new(lunasense::AgentGitSpace::open_or_init(&base_tmp, "main").unwrap());
+    let _ = space
+        .register_oracle_slot(
+            "ver_slot",
+            "cfg",
+            "src/oracle_cfg.rs",
+            "UNBOUND_PLACEHOLDER",
+        )
+        .unwrap();
+    let f1 = space
+        .claim_and_focus(
+            "worker-ok",
+            "core",
+            "edit lib",
+            vec!["src/lib.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "worker-ok",
+            f1.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/lib.rs".to_string(),
+                content: "pub fn base() -> u32 { 2 }\n".to_string(),
+            }],
+            "stage lib",
+        )
+        .unwrap();
+    space.flush_state().unwrap();
+
+    let unbound_err = space
+        .integrate_wave(None, false)
+        .expect_err("unbound oracle must block wave integration");
+    assert!(
+        unbound_err.contains("unbound"),
+        "unexpected err: {unbound_err}"
+    );
+
+    // Alert #2: MCP `space_abort` must flush state so reopening AgentGitSpace does NOT resurrect aborted slot/worker
+    let mcp = lunasense::McpServer::new(std::sync::Arc::clone(&space), None);
+    let abort_slot_resp = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"space_abort","arguments":{"slot_id":"ver_slot"}}}"#,
+        )
+        .unwrap();
+    assert!(
+        abort_slot_resp.contains("aborted")
+            && abort_slot_resp.contains("true")
+            && !abort_slot_resp.contains("\"isError\":true"),
+        "resp: {abort_slot_resp}"
+    );
+
+    // Alert #5: MCP `space_submit` with `src_path` pointing inside `.git/` must fail closed
+    let dotgit_head = base_tmp.join(".git/HEAD");
+    let leak_attempt = format!(
+        r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"space_submit","arguments":{{"agent_id":"worker-ok","fencing_token":{},"files":[{{"path":"src/lib.rs","src_path":"{}"}}]}}}}}}"#,
+        f1.fencing_token,
+        lunasense::escape_json(&dotgit_head.display().to_string())
+    );
+    let leak_resp = mcp.handle_jsonrpc_str(&leak_attempt).unwrap();
+    assert!(
+        leak_resp.contains("isError") && leak_resp.contains("true"),
+        "expected .git/HEAD src_path to be blocked: {leak_resp}"
+    );
+
+    // Reopen fresh AgentGitSpace (simulating separate CLI process): `ver_slot` must still be gone!
+    let reopened = lunasense::AgentGitSpace::open_or_init(&base_tmp, "main").unwrap();
+    assert_eq!(
+        reopened.status_json().get_u64("oracle_slots_count"),
+        Some(0)
+    );
+
+    // Alerts #17 & #18: Untracked new directory `src/new/mod.rs` and Japanese filename `src/設定.rs` worktree guard
+    let f_jp = reopened
+        .claim_and_focus(
+            "worker-jp",
+            "jp_mod",
+            "edit jp & new dir",
+            vec!["src/設定.rs".to_string(), "src/new/mod.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    reopened
+        .submit_worker_changes(
+            "worker-jp",
+            f_jp.fencing_token,
+            &[
+                lunasense::FileArtifact {
+                    path: "src/設定.rs".to_string(),
+                    content: "pub const JP_VAL: u32 = 77;\n".to_string(),
+                },
+                lunasense::FileArtifact {
+                    path: "src/new/mod.rs".to_string(),
+                    content: "pub const NEW_DIR_VAL: u32 = 88;\n".to_string(),
+                },
+            ],
+            "stage jp and new dir",
+        )
+        .unwrap();
+    reopened.flush_state().unwrap();
+
+    // Dirty Japanese file in shared worktree -> must be caught by -z porcelain guard!
+    std::fs::write(
+        base_tmp.join("src/設定.rs"),
+        "pub const JP_VAL: u32 = 999;\n",
+    )
+    .unwrap();
+    let jp_err = reopened
+        .integrate_wave_full(None, true, false, false)
+        .expect_err("dirty Japanese leased path must fail closed");
+    assert!(jp_err.contains("shared worktree violation"));
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["checkout", "--", "src/設定.rs"])
+        .status();
+
+    // Dirty untracked new directory file `src/new/mod.rs` -> must be caught by --untracked-files=all!
+    std::fs::create_dir_all(base_tmp.join("src/new")).unwrap();
+    std::fs::write(
+        base_tmp.join("src/new/mod.rs"),
+        "pub const NEW_DIR_VAL: u32 = 0;\n",
+    )
+    .unwrap();
+    let newdir_err = reopened
+        .integrate_wave_full(None, true, false, false)
+        .expect_err("untracked new subdir leased path must fail closed");
+    assert!(newdir_err.contains("shared worktree violation"));
+    std::fs::remove_dir_all(base_tmp.join("src/new")).unwrap();
+
+    // Now clean -> Wave 1 AND consecutive Wave 2 with `strict_clean_worktree = true, sync_worktree = true` both pass!
+    let r_w1 = reopened
+        .integrate_wave_full(None, true, false, true)
+        .unwrap();
+    assert!(r_w1.passed);
+    assert!(std::fs::read_to_string(base_tmp.join("src/設定.rs"))
+        .unwrap()
+        .contains("77"));
+    assert!(std::fs::read_to_string(base_tmp.join("src/new/mod.rs"))
+        .unwrap()
+        .contains("88"));
+
+    let f_w2 = reopened
+        .claim_and_focus(
+            "worker-w2",
+            "core2",
+            "wave 2 edit",
+            vec!["src/lib.rs".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    reopened
+        .submit_worker_changes(
+            "worker-w2",
+            f_w2.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/lib.rs".to_string(),
+                content: "pub fn base() -> u32 { 3 }\n".to_string(),
+            }],
+            "wave 2",
+        )
+        .unwrap();
+    let r_w2 = reopened
+        .integrate_wave_full(None, true, false, true)
+        .unwrap();
+    assert!(r_w2.passed);
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[test]
+fn e2e_devin_pr2_alerts_fingerprint_fmt_guard_verify_mux_3pass_partial_3way_and_daemon_auth() {
+    use std::process::Command;
+
+    // Alert #6 & #12: unterminated `/*` must return None & never match valid fingerprint; `cargo fmt --check` must not short-circuit
+    assert!(lunasense::try_rust_semantic_fingerprint_hex("pub fn ok() {}").is_some());
+    assert!(lunasense::try_rust_semantic_fingerprint_hex("pub fn ok() {} /*").is_none());
+    assert_ne!(
+        lunasense::rust_semantic_fingerprint_hex("pub fn ok() {}"),
+        lunasense::rust_semantic_fingerprint_hex("pub fn ok() {} /*")
+    );
+    assert!(lunasense::is_semantic_short_circuit_safe_cmd(
+        "cargo test --all-targets"
+    ));
+    assert!(!lunasense::is_semantic_short_circuit_safe_cmd(
+        "cargo fmt --check && cargo test"
+    ));
+    assert!(!lunasense::is_semantic_short_circuit_safe_cmd(
+        "./scripts/check.sh"
+    ));
+
+    // Alert #9 & #10: 3-pass compile convergence (syntax error in A, type error in B, failing test in C, valid D)
+    let mux_rep = lunasense::verify_multiplexed_rust_candidates(
+        &[
+            ("cand_a".to_string(), "pub fn a( -> u32 { 1 }\n".to_string()),
+            (
+                "cand_b".to_string(),
+                "pub fn b() -> u32 { \"not_u32\" }\n".to_string(),
+            ),
+            (
+                "cand_c".to_string(),
+                "pub fn c() -> u32 { 1 }\n#[test]\nfn tc() { assert_eq!(c(), 2); }\n".to_string(),
+            ),
+            (
+                "cand_d".to_string(),
+                "pub fn d() -> u32 { 7 }\n#[test]\nfn td() { assert_eq!(d(), 7); }\n".to_string(),
+            ),
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(mux_rep.passed_candidates, vec!["cand_d".to_string()]);
+    assert_eq!(mux_rep.rejected_candidates.len(), 3);
+
+    // Alert #7: Partial promotion survivor + new worker reverting promoted file must preserve new worker's revert!
+    let base_tmp =
+        std::env::temp_dir().join(format!("lunasense_e2e_devin_p2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    std::fs::create_dir_all(base_tmp.join("src")).unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["config", "user.name", "E2E"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["config", "user.email", "e2e@lunasense.local"])
+        .status();
+    std::fs::write(base_tmp.join("src/a.rs"), "pub fn va() -> u32 { 1 }\n").unwrap();
+    std::fs::write(base_tmp.join("src/b.rs"), "pub fn vb() -> u32 { 10 }\n").unwrap();
+    std::fs::write(
+        base_tmp.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub fn total() -> u32 { a::va() + b::vb() }\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&base_tmp)
+        .args(["commit", "-m", "seed a and b"])
+        .status()
+        .unwrap()
+        .success());
+
+    let space =
+        std::sync::Arc::new(lunasense::AgentGitSpace::open_or_init(&base_tmp, "main").unwrap());
+    let fa = space
+        .claim_and_focus(
+            "w-a",
+            "ma",
+            "edit a",
+            vec!["src/a.rs".into()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let fb = space
+        .claim_and_focus(
+            "w-b",
+            "mb",
+            "edit b",
+            vec!["src/b.rs".into()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "w-a",
+            fa.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/a.rs".into(),
+                content: "pub fn va() -> u32 { 2 }\n".into(),
+            }],
+            "a -> 2",
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "w-b",
+            fb.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/b.rs".into(),
+                content: "pub fn vb() -> u32 { \"bad\" }\n".into(),
+            }],
+            "b broken",
+        )
+        .unwrap();
+    let vcmd = "rustc --edition 2021 --crate-type lib --emit=metadata src/lib.rs";
+    let rep1 = space
+        .integrate_wave_with_options(Some(vcmd), true, true)
+        .unwrap();
+    assert!(rep1.passed && rep1.partial_promotion);
+    assert!(std::fs::read_to_string(base_tmp.join("src/a.rs"))
+        .unwrap()
+        .contains(" 2 "));
+
+    // Now survivor `w-b` (with old base_commit where a.rs == 1) fixes b.rs -> 20, while new `w-c` (new base where a.rs == 2) reverts a.rs -> 1!
+    space
+        .submit_worker_changes(
+            "w-b",
+            fb.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/b.rs".into(),
+                content: "pub fn vb() -> u32 { 20 }\n".into(),
+            }],
+            "b fixed -> 20",
+        )
+        .unwrap();
+    let fc = space
+        .claim_and_focus(
+            "w-c",
+            "ma2",
+            "revert a",
+            vec!["src/a.rs".into()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    space
+        .submit_worker_changes(
+            "w-c",
+            fc.fencing_token,
+            &[lunasense::FileArtifact {
+                path: "src/a.rs".into(),
+                content: "pub fn va() -> u32 { 1 }\n".into(),
+            }],
+            "a reverted -> 1",
+        )
+        .unwrap();
+    let rep2 = space
+        .integrate_wave_with_options(Some(vcmd), true, false)
+        .unwrap();
+    assert!(rep2.passed, "diag: {}", rep2.diagnostic);
+    assert!(
+        std::fs::read_to_string(base_tmp.join("src/a.rs"))
+            .unwrap()
+            .contains(" 1 "),
+        "w-c's revert to 1 must not be lost!"
+    );
+    assert!(std::fs::read_to_string(base_tmp.join("src/b.rs"))
+        .unwrap()
+        .contains(" 20 "));
+
+    // Alert #14: Unauthenticated HTTP `/space/verify-mux` (run_tests=true) returns 403; authenticated with Bearer token returns 200!
+    let eng = lunasense::LunasenseEngine::from_texts(
+        &[(
+            "pub fn sample() -> u32 { 1 }",
+            lunasense::SpanMeta::active_verified(1),
+        )],
+        lunasense::GateConfig::default(),
+    );
+    let srv = lunasense::DaemonServer::bind_with_space(
+        "127.0.0.1:0",
+        eng,
+        base_tmp.join("t.lsidx"),
+        std::sync::Arc::clone(&space),
+        false,
+    )
+    .unwrap();
+    let addr = srv.local_addr().to_string();
+    let srv_state = srv.state();
+    let h = std::thread::spawn(move || srv.run_blocking().unwrap());
+
+    let mux_body = r#"{"candidates":[{"id":"c1","content":"pub fn x() -> u32 { 5 }\n#[test]\nfn tx() { assert_eq!(x(), 5); }\n"}]}"#;
+    let (code_403, _) =
+        lunasense::send_daemon_request(&addr, "POST", "/space/verify-mux", Some(mux_body)).unwrap();
+    assert_eq!(code_403, 403);
+
+    let tok = lunasense::generate_daemon_auth_token();
+    srv_state.set_auth_token(Some(tok.clone()));
+    let (code_401, _) =
+        lunasense::send_daemon_request(&addr, "POST", "/space/verify-mux", Some(mux_body)).unwrap();
+    assert_eq!(code_401, 401);
+
+    let (code_200, ok_body) = lunasense::send_daemon_request_with_token(
+        &addr,
+        "POST",
+        "/space/verify-mux",
+        Some(mux_body),
+        Some(&tok),
+    )
+    .unwrap();
+    assert_eq!(code_200, 200);
+    assert!(ok_body.contains("c1"));
+
+    let _ = lunasense::send_daemon_request_with_token(
+        &addr,
+        "POST",
+        "/shutdown",
+        Some("{}"),
+        Some(&tok),
+    )
+    .unwrap();
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}

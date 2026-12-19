@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Git ref storing the serialized shared space snapshot (`refs/lunasense/space/state`).
 pub const SPACE_STATE_REF: &str = "refs/lunasense/space/state";
@@ -284,6 +284,71 @@ pub struct SpaceBenchReport {
 
 type StagedWorkerEntry = (String, String, Vec<(String, String)>);
 
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Zero-dependency cross-process exclusive file lock RAII guard.
+/// Creates the lock file atomically with `O_CREAT | O_EXCL` (`create_new(true)`),
+/// retries every 10ms up to 15s, breaks stale locks older than 60s, and unlinks on drop.
+struct SpaceFileLock {
+    lock_path: PathBuf,
+}
+
+impl SpaceFileLock {
+    fn acquire(lock_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let stale_after = Duration::from_secs(60);
+        let retry_sleep = Duration::from_millis(10);
+
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(Self {
+                        lock_path: lock_path.to_path_buf(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let is_stale = fs::metadata(lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                        .is_some_and(|age| age > stale_after);
+                    if is_stale {
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out acquiring cross-process file lock `{}` after 15s",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(retry_sleep);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to acquire cross-process file lock `{}`: {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SpaceFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
 #[derive(Default)]
 struct SpaceInner {
     wave_id: u64,
@@ -293,6 +358,7 @@ struct SpaceInner {
     next_crystal_id: u32,
     target_branch: String,
     cached_head_commit: String,
+    loaded_state_oid: Option<String>,
     contracts_by_symbol: HashMap<String, ContractCrystal>,
     leases_by_agent: HashMap<String, SpaceLease>,
     oracle_slots: HashMap<String, DeferredOracleSlot>,
@@ -390,6 +456,95 @@ impl AgentGitSpace {
     /// to `refs/lunasense/space/state` and `refs/agh/swarm/state` in a single atomic Git transaction.
     pub fn flush_state(&self) -> Result<(), String> {
         self.persist_state_to_git_ref()
+    }
+
+    fn current_state_ref_oid(&self) -> Option<String> {
+        run_git(
+            &self.repo_root,
+            &["rev-parse", "--verify", SPACE_STATE_REF],
+            None,
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    }
+
+    /// Execute a state mutation under `.git/lunasense/space_state.lock` with reload-before-mutate
+    /// and compare-and-swap (CAS) persistence on `refs/lunasense/space/state`.
+    pub fn atomic_mutate_and_flush<T, F>(&self, op: F) -> Result<T, String>
+    where
+        F: FnOnce(&Self) -> Result<T, String>,
+    {
+        let _lock =
+            SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
+        let old_state_oid = self.current_state_ref_oid();
+        if old_state_oid.is_some() {
+            self.reload_state_from_git_ref()?;
+        }
+        let expected_old_oid = old_state_oid.unwrap_or_else(|| ZERO_OID.to_string());
+        let out = op(self)?;
+        let new_blob = self.serialize_state_blob()?;
+        let tx = format!(
+            "update {SPACE_STATE_REF} {new_blob} {expected_old_oid}\nupdate {AGH_COMPAT_STATE_REF} {new_blob}\n"
+        );
+        run_git(
+            &self.repo_root,
+            &["update-ref", "--stdin"],
+            Some(tx.as_bytes()),
+        )?;
+        self.inner.write().expect("space write").loaded_state_oid = Some(new_blob);
+        Ok(out)
+    }
+
+    /// Validate that a caller-supplied staging `src_path` is a regular file strictly inside
+    /// either the repository root (excluding `.git`), the OS temp directory, or a `/working_dir`
+    /// scratch directory (excluding `.git`).
+    pub fn validate_staging_src_path(&self, raw_src_path: &Path) -> Result<PathBuf, String> {
+        let canon = strip_windows_verbatim_prefix(fs::canonicalize(raw_src_path).map_err(|e| {
+            format!(
+                "failed to resolve `src_path` `{}`: {e}",
+                raw_src_path.display()
+            )
+        })?);
+        let meta = fs::metadata(&canon).map_err(|e| {
+            format!(
+                "failed to stat `src_path` `{}`: {e}",
+                raw_src_path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to read `src_path` `{}`: must be a regular file",
+                raw_src_path.display()
+            ));
+        }
+
+        let canon_git_dir = strip_windows_verbatim_prefix(
+            fs::canonicalize(&self.git_dir).unwrap_or_else(|_| self.git_dir.clone()),
+        );
+        if canon.starts_with(&canon_git_dir) || canon.components().any(|c| c.as_os_str() == ".git")
+        {
+            return Err(
+                "refusing to read `src_path` outside repository or temp scratch directory"
+                    .to_string(),
+            );
+        }
+
+        let in_repo = canon.starts_with(&self.repo_root);
+        let canon_tmp = strip_windows_verbatim_prefix(
+            fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| env::temp_dir()),
+        );
+        let in_tmp = canon.starts_with(&canon_tmp);
+        let in_working_dir = canon.starts_with(Path::new("/working_dir"));
+
+        if in_repo || in_tmp || in_working_dir {
+            Ok(canon)
+        } else {
+            Err(
+                "refusing to read `src_path` outside repository or temp scratch directory"
+                    .to_string(),
+            )
+        }
     }
 
     /// Attach a [`SwarmCoordinator`] Oracle so [`AgentGitSpace`] automatically resolves contracts
@@ -1357,8 +1512,11 @@ impl AgentGitSpace {
     ///
     /// Fails closed if any active leased file path has uncommitted modifications or untracked
     /// changes in the shared working tree (catching direct edits that bypassed `--map` /
-    /// `src_path` isolated scratch staging). When `strict_all_tracked` is `true`, also rejects
-    /// if *any* tracked repository file has uncommitted or staged modifications.
+    /// `src_path` isolated scratch staging). Uses `git status --porcelain=v1 -z --untracked-files=all`
+    /// so UTF-8/Japanese paths and nested untracked files match leased paths without octal-quoting
+    /// mismatches, and checks both destination and origin paths on renames/copies. When
+    /// `strict_all_tracked` is `true`, also rejects if *any* tracked repository file has
+    /// uncommitted or staged modifications.
     pub fn ensure_leased_worktree_clean(&self, strict_all_tracked: bool) -> Result<(), String> {
         let leased_paths: HashSet<String> = {
             let g = self.inner.read().expect("space read");
@@ -1373,57 +1531,70 @@ impl AgentGitSpace {
                 .collect()
         };
 
-        let status_out = run_git(
-            &self.repo_root,
-            &["status", "--porcelain", "--untracked-files=normal"],
-            None,
-        )?;
-        for line in status_out.lines() {
-            if line.len() < 4 {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .output()
+            .map_err(|e| format!("failed to execute git status: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git status failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let tokens: Vec<&[u8]> = out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut i = 0usize;
+        let mut first_dirty_tracked: Option<String> = None;
+
+        while i < tokens.len() {
+            let entry = tokens[i];
+            i += 1;
+            if entry.len() < 4 || entry[2] != b' ' {
                 continue;
             }
-            let raw_path = &line[3..];
-            let candidates: Vec<&str> = if let Some((src, dst)) = raw_path.split_once(" -> ") {
-                vec![src, dst]
+            let x = entry[0];
+            let y = entry[1];
+            let path1 = String::from_utf8_lossy(&entry[3..]).into_owned();
+            let is_rename_or_copy = x == b'R' || x == b'C' || y == b'R' || y == b'C';
+            let path2 = if is_rename_or_copy && i < tokens.len() {
+                let orig = String::from_utf8_lossy(tokens[i]).into_owned();
+                i += 1;
+                Some(orig)
             } else {
-                vec![raw_path]
+                None
             };
-            for cand in candidates {
-                let norm = cand
-                    .trim()
-                    .trim_matches('"')
-                    .trim_start_matches("./")
-                    .trim_start_matches('/');
+
+            for raw_p in std::iter::once(&path1).chain(path2.iter()) {
+                let norm = raw_p.trim_start_matches("./").trim_start_matches('/');
                 if leased_paths.contains(norm) {
                     return Err(format!(
                         "shared worktree violation on leased path `{norm}`: do not edit the shared working tree directly; write to an isolated scratch file and stage via `lunasense space submit --map` or MCP `space_submit` (`src_path`)"
                     ));
                 }
             }
-        }
 
-        if strict_all_tracked {
-            let tracked_out = run_git(
-                &self.repo_root,
-                &["status", "--porcelain", "--untracked-files=no"],
-                None,
-            )?;
-            let trimmed = tracked_out.trim();
-            if !trimmed.is_empty() {
-                let first_line = trimmed.lines().next().unwrap_or(trimmed);
-                let dirty_path = if first_line.len() >= 4 {
-                    first_line[3..]
-                        .trim()
-                        .trim_matches('"')
+            let is_untracked = x == b'?' && y == b'?';
+            let is_ignored = x == b'!' && y == b'!';
+            if strict_all_tracked && !is_untracked && !is_ignored && first_dirty_tracked.is_none() {
+                first_dirty_tracked = Some(
+                    path1
                         .trim_start_matches("./")
                         .trim_start_matches('/')
-                } else {
-                    first_line.trim()
-                };
-                return Err(format!(
-                    "shared worktree violation on tracked path `{dirty_path}`: strict clean worktree required before integration; revert direct working-tree edits or stage via isolated scratch `--map` / `src_path`"
-                ));
+                        .to_string(),
+                );
             }
+        }
+
+        if let Some(dirty_path) = first_dirty_tracked {
+            return Err(format!(
+                "shared worktree violation on tracked path `{dirty_path}`: strict clean worktree required before integration; revert direct working-tree edits or stage via isolated scratch `--map` / `src_path`"
+            ));
         }
 
         Ok(())
@@ -1431,27 +1602,58 @@ impl AgentGitSpace {
 
     /// **Hyper-Verified Wave Integration with Optional Partial Wave Promotion**:
     ///
-    /// - Materializes strictly changed Git blobs into `.git/lunasense/warm_cleanroom` via a single
-    ///   `git cat-file --batch` pipe, preserving unchanged file `mtime`s and Cargo's incremental cache.
-    /// - Short-circuits compiler execution in `~1 ms` when modified `.rs` files have an identical
-    ///   128-bit semantic token-stream fingerprint to the last verified cleanroom tree.
-    /// - When `allow_partial_promotion == true` and verification fails on a multi-worker wave,
-    ///   isolates the culprit worker(s) from diagnostics (depositing ACO anti-pheromone while keeping
-    ///   their leases staged for retry) and immediately promotes the healthy subset if they pass!
+    /// Delegates to [`Self::integrate_wave_full`] with `strict_clean_worktree = false`.
     pub fn integrate_wave_with_options(
         &self,
         verify_cmd: Option<&str>,
         sync_worktree_on_pass: bool,
         allow_partial_promotion: bool,
     ) -> Result<WaveIntegrationReport, String> {
+        self.integrate_wave_full(
+            verify_cmd,
+            sync_worktree_on_pass,
+            allow_partial_promotion,
+            false,
+        )
+    }
+
+    /// **Full Hyper-Verified Wave Integration** with unbound oracle rejection, cross-process CAS
+    /// protection, per-worker 3-way merge synthesis, full-tree epistemic UNSAT pre-gate, and
+    /// optional strict clean-worktree enforcement (checked both before and after verification).
+    pub fn integrate_wave_full(
+        &self,
+        verify_cmd: Option<&str>,
+        sync_worktree_on_pass: bool,
+        allow_partial_promotion: bool,
+        strict_clean_worktree: bool,
+    ) -> Result<WaveIntegrationReport, String> {
         let t0 = Instant::now();
-        if sync_worktree_on_pass {
-            self.ensure_leased_worktree_clean(false)?;
+        if strict_clean_worktree || sync_worktree_on_pass {
+            self.ensure_leased_worktree_clean(strict_clean_worktree)?;
         }
         let live_head = self.refresh_head_commit()?;
+        let snapshot_state_oid = self
+            .current_state_ref_oid()
+            .unwrap_or_else(|| ZERO_OID.to_string());
 
         let (wave_id, target_branch, staged_workers, path_to_agent) = {
             let g = self.inner.read().expect("space read");
+            let mut sorted_slots: Vec<&DeferredOracleSlot> = g.oracle_slots.values().collect();
+            sorted_slots.sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id));
+            for slot in sorted_slots {
+                let is_unbound = slot.resolved_value.is_none()
+                    || match g.leases_by_agent.get(&slot.holder_agent_id) {
+                        None => true,
+                        Some(l) => l.staged_blobs.is_empty(),
+                    };
+                if is_unbound {
+                    return Err(format!(
+                        "cannot integrate wave while deferred oracle slot `{}` (`{}`) remains unbound; call `bind-oracle` or `abort` first",
+                        slot.slot_id, slot.target_path
+                    ));
+                }
+            }
+
             let mut workers: Vec<StagedWorkerEntry> = g
                 .leases_by_agent
                 .values()
@@ -1500,6 +1702,8 @@ impl AgentGitSpace {
                 Vec::new(),
                 false,
                 sync_worktree_on_pass,
+                strict_clean_worktree,
+                &snapshot_state_oid,
                 t0,
             );
         }
@@ -1538,6 +1742,8 @@ impl AgentGitSpace {
                         attempt.culprit_agents,
                         true,
                         sync_worktree_on_pass,
+                        strict_clean_worktree,
+                        &snapshot_state_oid,
                         t0,
                     );
                 }
@@ -1561,10 +1767,6 @@ impl AgentGitSpace {
         let mut integrated_agents = Vec::with_capacity(workers.len());
         let mut seen_paths: HashMap<String, String> = HashMap::new();
         let mut index_info_lines = String::new();
-        let mut common_base = workers[0].1.clone();
-        if common_base.is_empty() {
-            common_base = live_head.to_string();
-        }
 
         for (agent_id, _w_base, blobs) in workers {
             for (rel_path, blob_oid) in blobs {
@@ -1592,88 +1794,165 @@ impl AgentGitSpace {
             integrated_agents.push(agent_id.clone());
         }
 
-        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
-        let synth_idx = self.git_dir.join("lunasense").join(format!(
-            "wave_idx_w{}_{}_{}",
-            wave_id,
-            std::process::id(),
-            seq
-        ));
-        let _ = fs::remove_file(&synth_idx);
+        let all_at_live_head = workers.iter().all(|(_, w_base, _)| {
+            let eff_base = if w_base.is_empty() {
+                live_head
+            } else {
+                w_base.as_str()
+            };
+            eff_base == live_head
+        });
 
-        let wave_tree_res = (|| -> Result<String, String> {
-            run_git_with_index(
+        let final_tree = if all_at_live_head {
+            let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+            let synth_idx = self.git_dir.join("lunasense").join(format!(
+                "wave_idx_w{}_{}_{}",
+                wave_id,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_file(&synth_idx);
+            let wave_tree_res = (|| -> Result<String, String> {
+                run_git_with_index(&self.repo_root, &synth_idx, &["read-tree", live_head], None)?;
+                run_git_with_index(
+                    &self.repo_root,
+                    &synth_idx,
+                    &["update-index", "--index-info"],
+                    Some(index_info_lines.as_bytes()),
+                )?;
+                Ok(
+                    run_git_with_index(&self.repo_root, &synth_idx, &["write-tree"], None)?
+                        .trim()
+                        .to_string(),
+                )
+            })();
+            let _ = fs::remove_file(&synth_idx);
+            wave_tree_res?
+        } else {
+            let mut acc_commit = live_head.to_string();
+            let mut acc_tree = run_git(
                 &self.repo_root,
-                &synth_idx,
-                &["read-tree", &common_base],
-                None,
-            )?;
-            run_git_with_index(
-                &self.repo_root,
-                &synth_idx,
-                &["update-index", "--index-info"],
-                Some(index_info_lines.as_bytes()),
-            )?;
-            Ok(
-                run_git_with_index(&self.repo_root, &synth_idx, &["write-tree"], None)?
-                    .trim()
-                    .to_string(),
-            )
-        })();
-        let _ = fs::remove_file(&synth_idx);
-        let mut final_tree = wave_tree_res?;
-
-        if common_base != live_head {
-            let wave_tmp_commit = run_git(
-                &self.repo_root,
-                &[
-                    "commit-tree",
-                    &final_tree,
-                    "-p",
-                    &common_base,
-                    "-m",
-                    "wave-ephemeral",
-                ],
+                &["rev-parse", &format!("{live_head}^{{tree}}")],
                 None,
             )?
             .trim()
             .to_string();
 
-            let mt = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo_root)
-                .args(["merge-tree", "--write-tree", live_head, &wave_tmp_commit])
-                .output()
-                .map_err(|e| format!("git merge-tree failed: {e}"))?;
+            for (agent_id, w_base, blobs) in workers {
+                let eff_base = if w_base.is_empty() {
+                    live_head
+                } else {
+                    w_base.as_str()
+                };
+                let mut worker_index_info = String::new();
+                for (rel_path, blob_oid) in blobs {
+                    worker_index_info.push_str(&format!("100644 blob {blob_oid}\t{rel_path}\n"));
+                }
 
-            let stdout = String::from_utf8_lossy(&mt.stdout).to_string();
-            if !mt.status.success() {
-                let culprits = attribute_culprit_agents(&stdout, path_to_agent, &integrated_agents);
-                self.penalize_conflicts(&culprits, &stdout);
-                return Ok(WaveIntegrationReport {
+                let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+                let synth_idx = self.git_dir.join("lunasense").join(format!(
+                    "wave_idx_w{}_{}_{}",
                     wave_id,
-                    passed: false,
-                    target_ref: target_ref.to_string(),
-                    base_commit: live_head.to_string(),
-                    merged_tree_oid: None,
-                    promoted_commit_oid: None,
-                    integrated_agents,
-                    culprit_agents: culprits,
-                    partial_promotion: false,
-                    semantic_short_circuit: false,
-                    diagnostic: format!("git merge-tree conflict:\n{stdout}"),
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                });
-            }
-            final_tree = stdout
-                .lines()
-                .next()
-                .ok_or("empty merge-tree output")?
+                    std::process::id(),
+                    seq
+                ));
+                let _ = fs::remove_file(&synth_idx);
+                let worker_tree_res = (|| -> Result<String, String> {
+                    run_git_with_index(
+                        &self.repo_root,
+                        &synth_idx,
+                        &["read-tree", eff_base],
+                        None,
+                    )?;
+                    run_git_with_index(
+                        &self.repo_root,
+                        &synth_idx,
+                        &["update-index", "--index-info"],
+                        Some(worker_index_info.as_bytes()),
+                    )?;
+                    Ok(
+                        run_git_with_index(&self.repo_root, &synth_idx, &["write-tree"], None)?
+                            .trim()
+                            .to_string(),
+                    )
+                })();
+                let _ = fs::remove_file(&synth_idx);
+                let worker_tree = worker_tree_res?;
+
+                let worker_commit = run_git(
+                    &self.repo_root,
+                    &[
+                        "commit-tree",
+                        &worker_tree,
+                        "-p",
+                        eff_base,
+                        "-m",
+                        "wave-worker",
+                    ],
+                    None,
+                )?
                 .trim()
                 .to_string();
-        }
 
-        // Sub-50 µs Epistemic UNSAT Pre-Gate across staged worker blobs & pinned workspace invariants
+                let mt = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.repo_root)
+                    .args(["merge-tree", "--write-tree", &acc_commit, &worker_commit])
+                    .output()
+                    .map_err(|e| format!("git merge-tree failed: {e}"))?;
+
+                let stdout = String::from_utf8_lossy(&mt.stdout).to_string();
+                if !mt.status.success() {
+                    let mut culprits =
+                        attribute_culprit_agents(&stdout, path_to_agent, &integrated_agents);
+                    if culprits.is_empty() {
+                        culprits.push(agent_id.clone());
+                    }
+                    self.penalize_conflicts(&culprits, &stdout);
+                    return Ok(WaveIntegrationReport {
+                        wave_id,
+                        passed: false,
+                        target_ref: target_ref.to_string(),
+                        base_commit: live_head.to_string(),
+                        merged_tree_oid: None,
+                        promoted_commit_oid: None,
+                        integrated_agents,
+                        culprit_agents: culprits,
+                        partial_promotion: false,
+                        semantic_short_circuit: false,
+                        diagnostic: format!("git merge-tree conflict:\n{stdout}"),
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+
+                acc_tree = stdout
+                    .lines()
+                    .next()
+                    .ok_or("empty merge-tree output")?
+                    .trim()
+                    .to_string();
+                acc_commit = run_git(
+                    &self.repo_root,
+                    &[
+                        "commit-tree",
+                        &acc_tree,
+                        "-p",
+                        &acc_commit,
+                        "-m",
+                        "wave-acc",
+                    ],
+                    None,
+                )?
+                .trim()
+                .to_string();
+            }
+
+            acc_tree
+        };
+
+        // Sub-50 µs Epistemic UNSAT Pre-Gate across pinned workspace invariants and every `.rs`
+        // file in `final_tree` (catching cross-file contradictions even for single-worker waves
+        // and baseline files belonging to excluded partial-promotion workers).
         {
             let pinned_specs = self
                 .inner
@@ -1692,22 +1971,61 @@ impl AgentGitSpace {
                 wave_atoms.extend(a);
                 wave_diffs.extend(d);
             }
+
+            let ls_out = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_root)
+                .args(["ls-tree", "-r", "-z", &final_tree])
+                .output()
+                .map_err(|e| format!("git ls-tree failed: {e}"))?;
+
+            let mut rs_entries: Vec<(String, String)> = Vec::new();
             let mut batch_oids: Vec<String> = Vec::new();
-            for (_, _, blobs) in workers {
-                for (_, blob_oid) in blobs {
-                    batch_oids.push(blob_oid.clone());
+            let mut seen_oids: HashSet<String> = HashSet::new();
+            if ls_out.status.success() {
+                for raw_entry in ls_out.stdout.split(|&b| b == 0) {
+                    if raw_entry.is_empty() {
+                        continue;
+                    }
+                    let Some(tab_pos) = raw_entry.iter().position(|&b| b == b'\t') else {
+                        continue;
+                    };
+                    let meta = String::from_utf8_lossy(&raw_entry[..tab_pos]);
+                    let Ok(rel_path) = std::str::from_utf8(&raw_entry[tab_pos + 1..]) else {
+                        continue;
+                    };
+                    if !rel_path.ends_with(".rs") {
+                        continue;
+                    }
+                    let mut parts = meta.split_whitespace();
+                    let _mode = parts.next();
+                    let obj_type = parts.next().unwrap_or("");
+                    let oid = parts.next().unwrap_or("");
+                    if obj_type == "blob" && !oid.is_empty() {
+                        let oid_str = oid.to_string();
+                        if seen_oids.insert(oid_str.clone()) {
+                            batch_oids.push(oid_str.clone());
+                        }
+                        rs_entries.push((rel_path.to_string(), oid_str));
+                    }
                 }
             }
-            if let Ok(blob_map) = read_git_blobs_batch(&self.repo_root, &batch_oids) {
-                for (agent_id, _, blobs) in workers {
-                    for (_, blob_oid) in blobs {
+
+            if !batch_oids.is_empty() {
+                if let Ok(blob_map) = read_git_blobs_batch(&self.repo_root, &batch_oids) {
+                    for (rel_path, blob_oid) in &rs_entries {
                         if let Some(raw_bytes) = blob_map.get(blob_oid) {
                             if let Ok(src) = std::str::from_utf8(raw_bytes) {
                                 let start_id = next_aid;
                                 let (a, d, nxt) =
                                     extract_constraints_from_source(src, next_aid, 0, i16::MAX);
-                                for id in start_id..nxt {
-                                    atom_owner.insert(id, agent_id.clone());
+                                if let Some(owner) = seen_paths
+                                    .get(rel_path)
+                                    .or_else(|| path_to_agent.get(rel_path))
+                                {
+                                    for id in start_id..nxt {
+                                        atom_owner.insert(id, owner.clone());
+                                    }
                                 }
                                 next_aid = nxt;
                                 wave_atoms.extend(a);
@@ -1717,9 +2035,8 @@ impl AgentGitSpace {
                     }
                 }
             }
-            if (!wave_atoms.is_empty() || !wave_diffs.is_empty())
-                && (!pinned_specs.is_empty() || workers.len() >= 2)
-            {
+
+            if !wave_atoms.is_empty() || !wave_diffs.is_empty() {
                 if let Some(muc) = extract_minimal_unsat_core(&wave_atoms, &wave_diffs) {
                     let mut culprits = Vec::new();
                     for cid in &muc.atom_ids {
@@ -1761,6 +2078,8 @@ impl AgentGitSpace {
             let trimmed_cmd = cmd_str.trim();
             if !trimmed_cmd.is_empty() {
                 let _guard = self.cleanroom_lock.lock().expect("cleanroom lock");
+                let _cr_file_lock =
+                    SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("cleanroom.lock"))?;
                 let cleanroom_dir = self.warm_cleanroom_dir();
                 let manifest_path = self
                     .git_dir
@@ -1833,6 +2152,7 @@ impl AgentGitSpace {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_verified_subset(
         &self,
         mut verified: WaveIntegrationReport,
@@ -1840,8 +2160,24 @@ impl AgentGitSpace {
         isolated_culprits: Vec<String>,
         is_partial: bool,
         sync_worktree_on_pass: bool,
+        strict_clean_worktree: bool,
+        snapshot_state_oid: &str,
         t0: Instant,
     ) -> Result<WaveIntegrationReport, String> {
+        let _state_lock =
+            SpaceFileLock::acquire(&self.git_dir.join("lunasense").join("space_state.lock"))?;
+
+        let live_state_oid = self
+            .current_state_ref_oid()
+            .unwrap_or_else(|| ZERO_OID.to_string());
+        if live_state_oid != snapshot_state_oid {
+            return Err("concurrent space state modification detected during wave verification (e.g. worker aborted or restaged); retry integrate".to_string());
+        }
+
+        if strict_clean_worktree || sync_worktree_on_pass {
+            self.ensure_leased_worktree_clean(strict_clean_worktree)?;
+        }
+
         let final_tree = verified
             .merged_tree_oid
             .clone()
@@ -1905,7 +2241,9 @@ impl AgentGitSpace {
 
         let mut tx = String::new();
         tx.push_str(&format!("update {target_ref} {promoted_oid} {live_head}\n"));
-        tx.push_str(&format!("update {SPACE_STATE_REF} {state_blob}\n"));
+        tx.push_str(&format!(
+            "update {SPACE_STATE_REF} {state_blob} {snapshot_state_oid}\n"
+        ));
         tx.push_str(&format!("update {AGH_COMPAT_STATE_REF} {state_blob}\n"));
         tx.push_str(&format!("update {lineage_ref} {lineage_blob}\n"));
         run_git(
@@ -1913,6 +2251,8 @@ impl AgentGitSpace {
             &["update-ref", "--stdin"],
             Some(tx.as_bytes()),
         )?;
+
+        self.inner.write().expect("space write").loaded_state_oid = Some(state_blob);
 
         if sync_worktree_on_pass {
             let _ = run_git(&self.repo_root, &["reset", "--hard", &promoted_oid], None);
@@ -2377,13 +2717,16 @@ impl AgentGitSpace {
             &["update-ref", "--stdin"],
             Some(tx.as_bytes()),
         )?;
+        self.inner.write().expect("space write").loaded_state_oid = Some(blob_oid);
         Ok(())
     }
 
     fn reload_state_from_git_ref(&self) -> Result<(), String> {
+        let current_oid = self.current_state_ref_oid();
         let raw = run_git(&self.repo_root, &["cat-file", "-p", SPACE_STATE_REF], None)?;
         let parsed = JsonVal::parse(&raw)?;
         let mut g = self.inner.write().expect("space write");
+        g.loaded_state_oid = current_oid;
         if let Some(w) = parsed.get_u64("wave_id") {
             g.wave_id = w.max(1);
         }
@@ -2664,6 +3007,17 @@ pub fn benchmark_space_vs_worktrees(num_agents: usize) -> Result<SpaceBenchRepor
         speedup_x: worktree_seq_ms / space_parallel_ms.max(0.001),
         promoted_commit: promoted,
     })
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
 }
 
 fn normalize_rel_path(p: &str) -> Result<String, String> {

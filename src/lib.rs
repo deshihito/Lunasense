@@ -39,9 +39,9 @@ pub use bvocab::{
     fnv1a_64_raw, BvocabTokenizer, PreTokenizerMode, VocabBridge, BVOCAB_MAGIC, BVOCAB_VERSION,
 };
 pub use daemon::{
-    escape_json, load_engine_from_file, send_daemon_binary_request, send_daemon_request,
-    DaemonServer, DaemonState, DEFAULT_DAEMON_ADDR, GRAFT_BIN_FLAG_INCLUDE_BITMASK,
-    GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC,
+    escape_json, generate_daemon_auth_token, load_engine_from_file, send_daemon_binary_request,
+    send_daemon_request, send_daemon_request_with_token, DaemonServer, DaemonState,
+    DEFAULT_DAEMON_ADDR, GRAFT_BIN_FLAG_INCLUDE_BITMASK, GRAFT_BIN_REQ_MAGIC, GRAFT_BIN_RESP_MAGIC,
 };
 pub use dfa::{
     ContractDecodingDfa, ContractDfaState, FlatTokenTrie, VocabBitmask200k, DEFAULT_BAN_ANTI_ETA,
@@ -81,9 +81,9 @@ pub use swarm::{
 };
 pub use tokenizer::{SubwordTokenizer, TokenId, Tokenizer};
 pub use verify::{
-    read_git_blobs_batch, rust_semantic_fingerprint_hex, save_cleanroom_manifest,
-    sync_warm_delta_cleanroom, verify_multiplexed_rust_candidates, DeltaCleanroomSync,
-    MultiplexVerifyReport,
+    is_semantic_short_circuit_safe_cmd, read_git_blobs_batch, rust_semantic_fingerprint_hex,
+    save_cleanroom_manifest, sync_warm_delta_cleanroom, try_rust_semantic_fingerprint_hex,
+    verify_multiplexed_rust_candidates, DeltaCleanroomSync, MultiplexVerifyReport,
 };
 
 /// High-level standalone Push-MTP & Tree-Grafting engine bundling a [`Tokenizer`], [`SuffixIndex`], and [`SafetyGate`].

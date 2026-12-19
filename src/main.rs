@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 use lunasense::{
-    benchmark_space_vs_worktrees, escape_json, load_engine_from_file, render_zero_shot_agents_md,
-    render_zero_shot_claude_md, send_daemon_request, verify_multiplexed_rust_candidates,
-    write_agent_mcp_configs, zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer,
-    ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision,
-    GraftedDraftTree, HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig,
-    MtpLookaheadBranch, SpanMeta, SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer,
-    VerificationTier, VocabBitmask200k, WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR,
-    VOCAB_200K_SIZE,
+    benchmark_space_vs_worktrees, escape_json, generate_daemon_auth_token, load_engine_from_file,
+    render_zero_shot_agents_md, render_zero_shot_claude_md, send_daemon_request_with_token,
+    verify_multiplexed_rust_candidates, write_agent_mcp_configs,
+    zero_shot_orchestration_instructions, AgentGitSpace, BvocabTokenizer, ContractDfaState,
+    DaemonServer, EpochFilter, FileArtifact, GateConfig, GateDecision, GraftedDraftTree,
+    HypotheticalChange, LunasenseEngine, McpServer, MtpGraftConfig, MtpLookaheadBranch, SpanMeta,
+    SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k,
+    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -187,12 +187,62 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn default_daemon_token_file() -> Option<PathBuf> {
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".lunasense").join("daemon.token"))
+}
+
+fn write_daemon_token_file(path: &Path, tok: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(path, tok).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn resolve_cli_daemon_token(explicit: Option<String>) -> Option<String> {
+    if let Some(t) = explicit {
+        let trimmed = t.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Ok(env_tok) = env::var("LUNASENSE_DAEMON_TOKEN") {
+        let trimmed = env_tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let local_git_tok = Path::new(".git/lunasense/daemon.token");
+    if let Ok(raw) = fs::read_to_string(local_git_tok) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(p) = default_daemon_token_file() {
+        if let Ok(raw) = fs::read_to_string(p) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut index_path = default_index_path();
     let mut repo_dir: Option<PathBuf> = None;
     let mut branch = String::from("main");
     let mut addr = DEFAULT_DAEMON_ADDR.to_string();
     let mut allow_non_loopback = false;
+    let mut explicit_token: Option<String> = None;
+    let mut no_auth = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -213,6 +263,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 i += 1;
                 addr = args.get(i).ok_or("missing --addr value")?.clone();
             }
+            "--auth-token" => {
+                i += 1;
+                explicit_token = Some(args.get(i).ok_or("missing --auth-token value")?.clone());
+            }
+            "--no-auth" => no_auth = true,
             "--allow-non-loopback" => allow_non_loopback = true,
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -220,12 +275,22 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     let engine = load_engine_from_file(&index_path)?;
-    let server = if let Some(rp) = repo_dir {
-        let sp = Arc::new(AgentGitSpace::open_or_init(&rp, &branch)?);
+    let server = if let Some(ref rp) = repo_dir {
+        let sp = Arc::new(AgentGitSpace::open_or_init(rp, &branch)?);
         DaemonServer::bind_with_space(&addr, engine, index_path, sp, allow_non_loopback)?
     } else {
         DaemonServer::bind(&addr, engine, index_path, allow_non_loopback)?
     };
+    if !no_auth {
+        let tok = explicit_token.unwrap_or_else(generate_daemon_auth_token);
+        if let Some(ref rp) = repo_dir {
+            write_daemon_token_file(&rp.join(".git/lunasense/daemon.token"), &tok);
+        }
+        if let Some(home_tok) = default_daemon_token_file() {
+            write_daemon_token_file(&home_tok, &tok);
+        }
+        server.state().set_auth_token(Some(tok));
+    }
     server.run_blocking()
 }
 
@@ -234,10 +299,15 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
     let mut prompt = String::new();
     let mut epoch: i64 = 0;
     let mut addr = DEFAULT_DAEMON_ADDR.to_string();
+    let mut auth_tok: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--auth-token" => {
+                i += 1;
+                auth_tok = Some(args.get(i).ok_or("missing --auth-token value")?.clone());
+            }
             "--prefix" => {
                 i += 1;
                 prefix = Some(args.get(i).ok_or("missing --prefix value")?.clone());
@@ -269,7 +339,9 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
         escape_json(&prompt),
         escape_json(&pfx)
     );
-    let (_, body) = send_daemon_request(&addr, "POST", "/draft", Some(&req_json))?;
+    let tok = resolve_cli_daemon_token(auth_tok);
+    let (_, body) =
+        send_daemon_request_with_token(&addr, "POST", "/draft", Some(&req_json), tok.as_deref())?;
     println!("{body}");
     Ok(())
 }
@@ -279,10 +351,15 @@ fn cmd_augment(args: &[String]) -> Result<(), String> {
     let mut prompt: Option<String> = None;
     let mut epoch: i64 = 0;
     let mut addr = DEFAULT_DAEMON_ADDR.to_string();
+    let mut auth_tok: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--auth-token" => {
+                i += 1;
+                auth_tok = Some(args.get(i).ok_or("missing --auth-token value")?.clone());
+            }
             "--prefix" => {
                 i += 1;
                 prefixes.push(args.get(i).ok_or("missing --prefix value")?.clone());
@@ -318,7 +395,9 @@ fn cmd_augment(args: &[String]) -> Result<(), String> {
         escape_json(&user_prompt),
         arr.join(",")
     );
-    let (_, body) = send_daemon_request(&addr, "POST", "/augment", Some(&req_json))?;
+    let tok = resolve_cli_daemon_token(auth_tok);
+    let (_, body) =
+        send_daemon_request_with_token(&addr, "POST", "/augment", Some(&req_json), tok.as_deref())?;
     println!("{body}");
     Ok(())
 }
@@ -326,10 +405,15 @@ fn cmd_augment(args: &[String]) -> Result<(), String> {
 fn cmd_reload(args: &[String]) -> Result<(), String> {
     let mut index_path = default_index_path();
     let mut addr = DEFAULT_DAEMON_ADDR.to_string();
+    let mut auth_tok: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--auth-token" => {
+                i += 1;
+                auth_tok = Some(args.get(i).ok_or("missing --auth-token value")?.clone());
+            }
             "--index" | "-i" => {
                 i += 1;
                 index_path = PathBuf::from(args.get(i).ok_or("missing --index value")?);
@@ -347,7 +431,9 @@ fn cmd_reload(args: &[String]) -> Result<(), String> {
         "{{\"index_path\":\"{}\"}}",
         escape_json(&index_path.display().to_string())
     );
-    let (_, body) = send_daemon_request(&addr, "POST", "/reload", Some(&req_json))?;
+    let tok = resolve_cli_daemon_token(auth_tok);
+    let (_, body) =
+        send_daemon_request_with_token(&addr, "POST", "/reload", Some(&req_json), tok.as_deref())?;
     println!("{body}");
     Ok(())
 }
@@ -655,8 +741,14 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 return Err("missing `--sig <signature>`".to_string());
             }
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            for s in &sigs {
-                let c = space.crystallize_contract(&mid, s)?;
+            let crystallized = space.atomic_mutate_and_flush(|sp| {
+                let mut out = Vec::with_capacity(sigs.len());
+                for s in &sigs {
+                    out.push(sp.crystallize_contract(&mid, s)?);
+                }
+                Ok(out)
+            })?;
+            for c in crystallized {
                 println!(
                     "{{\"ok\":true,\"module_id\":\"{}\",\"symbol\":\"{}\",\"signature\":\"{}\"}}",
                     escape_json(&c.module_id),
@@ -664,17 +756,16 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                     escape_json(&c.signature)
                 );
             }
-            space.flush_state()?;
             Ok(())
         }
         "claim" => {
             let aid = agent_id.ok_or("missing `--agent <id>`")?;
             let mid = module_id.ok_or("missing `--module <id>`")?;
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let focus = space
-                .claim_and_focus(&aid, &mid, &goal, paths, Vec::new(), imports)
-                .map_err(|c| c.to_string())?;
-            space.flush_state()?;
+            let focus = space.atomic_mutate_and_flush(|sp| {
+                sp.claim_and_focus(&aid, &mid, &goal, paths, Vec::new(), imports)
+                    .map_err(|c| c.to_string())
+            })?;
             println!(
                 "{{\"ok\":true,\"fencing_token\":{},\"wave_id\":{},\"base_commit\":\"{}\",\"rendered_prompt\":\"{}\"}}",
                 focus.fencing_token,
@@ -712,8 +803,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                     content,
                 });
             }
-            let receipt = space.submit_worker_changes(&aid, tok, &artifacts, &message)?;
-            space.flush_state()?;
+            let receipt = space.atomic_mutate_and_flush(|sp| {
+                sp.submit_worker_changes(&aid, tok, &artifacts, &message)
+            })?;
             println!(
                 "{{\"ok\":true,\"git_ref\":\"{}\",\"commit_oid\":\"{}\",\"files_staged\":{}}}",
                 escape_json(&receipt.git_ref),
@@ -729,8 +821,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 .first()
                 .ok_or("missing `--path <rel_path>` for oracle target file")?;
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let slot = space.register_oracle_slot(&sid, &mid, target, &placeholder)?;
-            space.flush_state()?;
+            let slot = space.atomic_mutate_and_flush(|sp| {
+                sp.register_oracle_slot(&sid, &mid, target, &placeholder)
+            })?;
             println!(
                 "{{\"ok\":true,\"slot_id\":\"{}\",\"module_id\":\"{}\",\"target_path\":\"{}\",\"placeholder\":\"{}\",\"holder_agent_id\":\"{}\",\"fencing_token\":{}}}",
                 escape_json(&slot.slot_id),
@@ -752,12 +845,9 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
                 None => None,
             };
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let receipt = space.bind_oracle_slot(
-                &sid,
-                oracle_value.as_deref(),
-                override_content.as_deref(),
-            )?;
-            space.flush_state()?;
+            let receipt = space.atomic_mutate_and_flush(|sp| {
+                sp.bind_oracle_slot(&sid, oracle_value.as_deref(), override_content.as_deref())
+            })?;
             println!(
                 "{{\"ok\":true,\"slot_id\":\"{}\",\"git_ref\":\"{}\",\"commit_oid\":\"{}\",\"files_staged\":{}}}",
                 escape_json(&sid),
@@ -769,14 +859,15 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
         }
         "abort" => {
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let aborted = if let Some(sid) = &slot_id {
-                space.abort_oracle_slot(sid)?
-            } else if let Some(aid) = &agent_id {
-                space.abort_worker(aid)?
-            } else {
-                return Err("missing `--agent <id>` or `--slot <id>` for `space abort`".to_string());
-            };
-            space.flush_state()?;
+            let aborted = space.atomic_mutate_and_flush(|sp| {
+                if let Some(sid) = &slot_id {
+                    sp.abort_oracle_slot(sid)
+                } else if let Some(aid) = &agent_id {
+                    sp.abort_worker(aid)
+                } else {
+                    Err("missing `--agent <id>` or `--slot <id>` for `space abort`".to_string())
+                }
+            })?;
             println!("{{\"ok\":true,\"aborted\":{aborted}}}");
             Ok(())
         }
@@ -796,20 +887,18 @@ fn cmd_space(args: &[String]) -> Result<(), String> {
             let stmt = constraint_stmt.ok_or("missing `--statement <expr>`")?;
             let mid = module_id.unwrap_or_else(|| "global".to_string());
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            let count = space.register_spec_constraint(&mid, &stmt)?;
-            space.flush_state()?;
+            let count =
+                space.atomic_mutate_and_flush(|sp| sp.register_spec_constraint(&mid, &stmt))?;
             println!("{{\"ok\":true,\"constraints_count\":{count}}}");
             Ok(())
         }
         "integrate" => {
             let space = AgentGitSpace::open_or_init(&repo_dir, &branch)?;
-            if strict_clean_worktree {
-                space.ensure_leased_worktree_clean(true)?;
-            }
-            let rep = space.integrate_wave_with_options(
+            let rep = space.integrate_wave_full(
                 verify_cmd.as_deref(),
                 sync_wt,
                 partial_promote,
+                strict_clean_worktree,
             )?;
             println!(
                 "{{\"ok\":{},\"passed\":{},\"partial_promotion\":{},\"semantic_short_circuit\":{},\"wave_id\":{},\"promoted_commit_oid\":{},\"elapsed_ms\":{:.2},\"diagnostic\":\"{}\"}}",

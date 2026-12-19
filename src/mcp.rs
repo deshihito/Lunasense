@@ -210,6 +210,7 @@ impl McpServer {
                 let it = self
                     .space
                     .create_intent(title, module_id, target_paths, owned_symbols)?;
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("intent_id".to_string(), JsonVal::Num(it.intent_id as f64)),
@@ -240,6 +241,7 @@ impl McpServer {
                 if crystallized.is_empty() {
                     return Err("provide `signature` or `signatures`".to_string());
                 }
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("module_id".to_string(), JsonVal::Str(module_id.to_string())),
@@ -268,6 +270,7 @@ impl McpServer {
                         imports,
                     )
                     .map_err(|c| c.to_string())?;
+                self.space.flush_state()?;
 
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
@@ -329,6 +332,7 @@ impl McpServer {
                 let notified = self
                     .space
                     .propose_contract_delta(agent_id, symbol, new_sig)?;
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("symbol".to_string(), JsonVal::Str(symbol.to_string())),
@@ -377,7 +381,8 @@ impl McpServer {
                     let content = if let Some(c) = item.get_str("content") {
                         c.to_string()
                     } else if let Some(sp) = item.get_str("src_path") {
-                        fs::read_to_string(sp)
+                        let safe_path = self.space.validate_staging_src_path(Path::new(sp))?;
+                        fs::read_to_string(&safe_path)
                             .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?
                     } else {
                         return Err("each file entry requires `content` or `src_path`".to_string());
@@ -390,6 +395,7 @@ impl McpServer {
                     &artifacts,
                     message,
                 )?;
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("agent_id".to_string(), JsonVal::Str(receipt.agent_id)),
@@ -407,12 +413,9 @@ impl McpServer {
                 let sync_wt = args.get_bool("sync_worktree").unwrap_or(false);
                 let partial = args.get_bool("partial").unwrap_or(false);
                 let strict_clean = args.get_bool("strict_clean_worktree").unwrap_or(false);
-                if strict_clean {
-                    self.space.ensure_leased_worktree_clean(true)?;
-                }
-                let report = self
-                    .space
-                    .integrate_wave_with_options(verify_cmd, sync_wt, partial)?;
+                let report =
+                    self.space
+                        .integrate_wave_full(verify_cmd, sync_wt, partial, strict_clean)?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(report.passed)),
                     ("passed".to_string(), JsonVal::Bool(report.passed)),
@@ -471,6 +474,7 @@ impl McpServer {
                     target_path,
                     placeholder,
                 )?;
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("slot_id".to_string(), JsonVal::Str(slot.slot_id)),
@@ -489,15 +493,19 @@ impl McpServer {
                 let slot_id = args.get_str("slot_id").ok_or("missing `slot_id`")?;
                 let val = args.get_str("value");
                 let full_override = match args.get_str("src_path") {
-                    Some(sp) => Some(
-                        fs::read_to_string(sp)
-                            .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?,
-                    ),
+                    Some(sp) => {
+                        let safe_path = self.space.validate_staging_src_path(Path::new(sp))?;
+                        Some(
+                            fs::read_to_string(&safe_path)
+                                .map_err(|e| format!("failed to read `src_path` `{sp}`: {e}"))?,
+                        )
+                    }
                     None => args.get_str("content").map(ToOwned::to_owned),
                 };
                 let receipt =
                     self.space
                         .bind_oracle_slot(slot_id, val, full_override.as_deref())?;
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("slot_id".to_string(), JsonVal::Str(slot_id.to_string())),
@@ -513,6 +521,7 @@ impl McpServer {
                 } else {
                     return Err("provide `agent_id` or `slot_id`".to_string());
                 };
+                self.space.flush_state()?;
                 Ok(JsonVal::Obj(vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("aborted".to_string(), JsonVal::Bool(aborted)),
@@ -530,7 +539,9 @@ impl McpServer {
                     let code = if let Some(c) = item.get_str("content") {
                         c.to_string()
                     } else if let Some(sp) = item.get_str("src_path") {
-                        fs::read_to_string(sp).map_err(|e| format!("failed to read `{sp}`: {e}"))?
+                        let safe_path = self.space.validate_staging_src_path(Path::new(sp))?;
+                        fs::read_to_string(&safe_path)
+                            .map_err(|e| format!("failed to read `{sp}`: {e}"))?
                     } else {
                         return Err("each candidate requires `content` or `src_path`".to_string());
                     };
@@ -973,7 +984,7 @@ pub fn zero_shot_orchestration_instructions() -> &'static str {
         "(b) space_claim an exclusive module/file/symbol lease (returns fencing_token + 1-hop receptive-field prompt); ",
         "(c) write code only in isolated scratch storage and stage via space_submit using src_path or CLI --map <rel_path>=<src_file> (zero direct edits to the shared working tree); ",
         "(d) run space_what_if for counterfactual blast-radius & UNSAT MUC checks before breaking signatures; ",
-        "(e) call space_integrate (with --strict-clean-worktree / strict_clean_worktree: true to enforce zero dirty tracked files) to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
+        "(e) call space_integrate (with --strict-clean-worktree --sync-worktree / strict_clean_worktree: true, sync_worktree: true to enforce zero dirty tracked files and keep worktree synced across waves) to N-way merge in-memory via git merge-tree --write-tree and promote fail-closed.\n",
         "4. AGENTGITHUB (agh) OUTER-LOOP INTEROP: Lunasense mirrors swarm state to refs/agh/swarm/state. ",
         "Use .git/agh/hooks.toml for local lifecycle hooks with circuit breaking, ",
         "`agh verify gate` for Admin-isolated clean-room verification, and ",
@@ -1005,7 +1016,7 @@ pub fn render_zero_shot_agents_md(repo_name: &str, lunasense_bin: &str) -> Strin
          # Check counterfactual blast radius & UNSAT constraints before changing signatures\n\
          {lunasense_bin} space what-if --change \"sig:<sym>=<new_sig>\" --repo .\n\n\
          # Synthesize all staged worker refs in-memory and advance target branch fail-closed\n\
-         {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --repo .\n\
+         {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --sync-worktree --repo .\n\
          ```\n\n\
          ## AgentGithub (`agh`) Outer-Loop Interop\n\n\
          ```bash\n\
@@ -1036,7 +1047,7 @@ pub fn render_zero_shot_claude_md(repo_name: &str, lunasense_bin: &str) -> Strin
             (or MCP `space_submit` with `src_path`).\n\
          3. **Strict Clean-Worktree Integration Gate**:\n\
             ```bash\n\
-            {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --repo .\n\
+            {lunasense_bin} space integrate --verify \"<test_cmd>\" --strict-clean-worktree --sync-worktree --repo .\n\
             ```\n\
             Direct edits on leased/tracked paths fail closed with `shared worktree violation`.\n\
          4. **AgentGithub (`agh`) Outer-Loop**: Lunasense mirrors swarm state to `refs/agh/swarm/state`;\n\
