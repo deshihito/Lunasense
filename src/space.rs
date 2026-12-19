@@ -4299,4 +4299,307 @@ pub const B: i32 = 10;
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_mixed_unqualified_diff_what_if_reprojection_and_explicit_global_prefix() {
+        use crate::blast::{HypotheticalChange, WhatIfConfig};
+
+        // 1. Mixed qualified + unqualified difference constraint without `const` declarations (#4986520188):
+        //    Global spec `codec::A - B <= 1` vs staged `// @invariant: B - src/codec.rs::A <= -2` in `src/codec.rs`
+        //    must form a negative cycle (`-1 < 0`) in BOTH `what-if` and `integrate`, while never colliding
+        //    with an unrelated `const B` in `src/unrelated.rs`!
+        let dir1 = make_temp_dir("mixed_unqual_diff_no_consts");
+        fs::create_dir_all(dir1.join("src")).unwrap();
+        fs::write(dir1.join("src/codec.rs"), "pub fn encode() -> u32 { 1 }\n").unwrap();
+        fs::write(dir1.join("src/unrelated.rs"), "pub const B: i32 = -500;\n").unwrap();
+        fs::write(
+            dir1.join("src/lib.rs"),
+            "pub mod codec;\npub mod unrelated;\n",
+        )
+        .unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+        run_git(&dir1, &["add", "."], None).unwrap();
+        run_git(&dir1, &["commit", "-m", "seed mixed diff repo"], None).unwrap();
+        let space1 = AgentGitSpace::open_or_init(&dir1, "main").unwrap();
+
+        space1
+            .register_spec_constraint("global", "codec::A - B <= 1")
+            .unwrap();
+
+        let wi_compatible = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/codec.rs::A == 10\nsrc/codec.rs::B == 10".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_compatible.violated_mucs.is_empty(),
+            "unrelated `const B = -500` must not pollute `codec::A - B <= 1`: {:?}",
+            wi_compatible.violated_mucs
+        );
+
+        let wi_mixed = space1
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "B - src/codec.rs::A <= -2".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_mixed.violated_mucs.is_empty(),
+            "what-if must detect negative cycle between `codec::A - B <= 1` and `B - src/codec.rs::A <= -2`"
+        );
+
+        let f_mixed = space1
+            .claim_and_focus(
+                "w-mixed",
+                "codec",
+                "add conflicting mixed diff",
+                vec!["src/codec.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space1
+            .submit_worker_changes(
+                "w-mixed",
+                f_mixed.fencing_token,
+                &[FileArtifact {
+                    path: "src/codec.rs".to_string(),
+                    content:
+                        "// @invariant: B - src/codec.rs::A <= -2\npub fn encode() -> u32 { 1 }\n"
+                            .to_string(),
+                }],
+                "stage conflicting mixed diff",
+            )
+            .unwrap();
+        let rep_mixed = space1
+            .integrate_wave_full(None, false, false, false)
+            .unwrap();
+        assert!(
+            !rep_mixed.passed,
+            "integrate must reject negative cycle between `codec::A - B <= 1` and `B - src/codec.rs::A <= -2`"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. What-If difference constraint re-projection parity (#4986520236):
+        //    (a) Shared file `src/foo.rs` (`A = 5, B = 10`) + global `A - B <= 0` + hypothetical
+        //        `src/baz.rs::B - src/bar.rs::A <= -1` must remain SAT in BOTH `what-if` and `integrate`!
+        let dir2 = make_temp_dir("what_if_diff_shared_file");
+        fs::create_dir_all(dir2.join("src")).unwrap();
+        fs::write(
+            dir2.join("src/foo.rs"),
+            "pub const A: i32 = 5;\npub const B: i32 = 10;\n",
+        )
+        .unwrap();
+        fs::write(dir2.join("src/bar.rs"), "pub fn bar() {}\n").unwrap();
+        fs::write(dir2.join("src/baz.rs"), "pub fn baz() {}\n").unwrap();
+        fs::write(
+            dir2.join("src/lib.rs"),
+            "pub mod foo;\npub mod bar;\npub mod baz;\n",
+        )
+        .unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        run_git(&dir2, &["add", "."], None).unwrap();
+        run_git(&dir2, &["commit", "-m", "seed foo bar baz"], None).unwrap();
+        let space2 = AgentGitSpace::open_or_init(&dir2, "main").unwrap();
+        space2
+            .register_spec_constraint("global", "A - B <= 0")
+            .unwrap();
+
+        let wi_shared = space2
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/baz.rs::B - src/bar.rs::A <= -1".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_shared.violated_mucs.is_empty(),
+            "what-if must not falsely link bar::A and baz::B when shared foo.rs hosts A and B: {:?}",
+            wi_shared.violated_mucs
+        );
+        let f_shared = space2
+            .claim_and_focus(
+                "w-shared",
+                "bar",
+                "add cross-file diff",
+                vec!["src/bar.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space2
+            .submit_worker_changes(
+                "w-shared",
+                f_shared.fencing_token,
+                &[FileArtifact {
+                    path: "src/bar.rs".to_string(),
+                    content:
+                        "// @invariant: src/baz.rs::B - src/bar.rs::A <= -1\npub fn bar() {}\n"
+                            .to_string(),
+                }],
+                "stage cross-file diff",
+            )
+            .unwrap();
+        assert!(
+            space2
+                .integrate_wave_full(None, true, false, false)
+                .unwrap()
+                .passed,
+            "integrate and what-if must agree (SAT) when shared foo.rs hosts A and B"
+        );
+        let _ = fs::remove_dir_all(&dir2);
+
+        //    (b) Existing one side `src/bar.rs` (`const A = 20`) + global `A - B <= 0` + hypothetical
+        //        new side `src/baz.rs::B <= 10` (and strict `< 20` vs small-decimal `< 0.00005` precision)
+        //        must match between `what-if` and `integrate`!
+        let dir3 = make_temp_dir("what_if_diff_one_side_plus_new");
+        fs::create_dir_all(dir3.join("src")).unwrap();
+        fs::write(dir3.join("src/bar.rs"), "pub const A: i32 = 20;\n").unwrap();
+        fs::write(dir3.join("src/baz.rs"), "pub fn baz() {}\n").unwrap();
+        fs::write(dir3.join("src/lib.rs"), "pub mod bar;\npub mod baz;\n").unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        run_git(&dir3, &["add", "."], None).unwrap();
+        run_git(&dir3, &["commit", "-m", "seed one-sided bar"], None).unwrap();
+        let space3 = AgentGitSpace::open_or_init(&dir3, "main").unwrap();
+        space3
+            .register_spec_constraint("global", "A - B <= 0")
+            .unwrap();
+
+        // Exact delta-rational check: `B < 20` (`A = 20, B < 20, A - B <= 0`) must also be UNSAT,
+        // while `B >= 20` is SAT!
+        let wi_strict_unsat = space3
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/baz.rs::B < 20".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_strict_unsat.violated_mucs.is_empty(),
+            "exact delta-rational QF_RDL must detect `A == 20 && B < 20 && A - B <= 0` as UNSAT"
+        );
+        let wi_tiny_decimal_sat = space3
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "X == 0.0\nY < 0.00005\nX - Y <= 0.0".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            wi_tiny_decimal_sat.violated_mucs.is_empty(),
+            "exact delta-rational QF_RDL must keep `X == 0 && Y < 5e-5 && X - Y <= 0` SAT"
+        );
+
+        let wi_oneside = space3
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/baz.rs::B <= 10".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_oneside.violated_mucs.is_empty(),
+            "what-if must detect UNSAT when existing `bar.rs::A = 20` pairs with new `baz.rs::B <= 10` under `A - B <= 0`"
+        );
+        let f_oneside = space3
+            .claim_and_focus(
+                "w-oneside",
+                "baz",
+                "bound baz::B",
+                vec!["src/baz.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space3
+            .submit_worker_changes(
+                "w-oneside",
+                f_oneside.fencing_token,
+                &[FileArtifact {
+                    path: "src/baz.rs".to_string(),
+                    content: "// @invariant: src/baz.rs::B <= 10\npub fn baz() {}\n".to_string(),
+                }],
+                "stage baz::B <= 10",
+            )
+            .unwrap();
+        assert!(
+            !space3
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "integrate and what-if must agree (UNSAT) on existing one-sided + new side diff"
+        );
+        let _ = fs::remove_dir_all(&dir3);
+
+        // 3. Explicit `global::` prefix in `what-if` and `integrate` (#4986520300):
+        //    `global::CAP <= 10` + `what-if` `src/codec.rs::CAP >= 20` (with no prior `CAP` in `src/codec.rs`)
+        //    must fail UNSAT identically in `what-if` and `integrate`!
+        let dir4 = make_temp_dir("explicit_global_prefix_what_if");
+        fs::create_dir_all(dir4.join("src")).unwrap();
+        fs::write(dir4.join("src/codec.rs"), "pub fn run() {}\n").unwrap();
+        fs::write(dir4.join("src/lib.rs"), "pub mod codec;\n").unwrap();
+
+        let _ = AgentGitSpace::open_or_init(&dir4, "main").unwrap();
+        run_git(&dir4, &["add", "."], None).unwrap();
+        run_git(&dir4, &["commit", "-m", "seed global prefix repo"], None).unwrap();
+        let space4 = AgentGitSpace::open_or_init(&dir4, "main").unwrap();
+        space4
+            .register_spec_constraint("global", "global::CAP <= 10")
+            .unwrap();
+
+        let wi_gprefix = space4
+            .evaluate_what_if(
+                &HypotheticalChange::MutateSpecStatement {
+                    statement: "src/codec.rs::CAP >= 20".to_string(),
+                },
+                &WhatIfConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            !wi_gprefix.violated_mucs.is_empty(),
+            "what-if must enforce explicit `global::CAP <= 10` against newly referenced `src/codec.rs::CAP >= 20`"
+        );
+        let f_gp = space4
+            .claim_and_focus(
+                "w-gp",
+                "codec",
+                "exceed global::CAP",
+                vec!["src/codec.rs".to_string()],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        space4
+            .submit_worker_changes(
+                "w-gp",
+                f_gp.fencing_token,
+                &[FileArtifact {
+                    path: "src/codec.rs".to_string(),
+                    content: "// @invariant: src/codec.rs::CAP >= 20\npub fn run() {}\n"
+                        .to_string(),
+                }],
+                "stage CAP >= 20",
+            )
+            .unwrap();
+        assert!(
+            !space4
+                .integrate_wave_full(None, false, false, false)
+                .unwrap()
+                .passed,
+            "integrate must also reject `src/codec.rs::CAP >= 20` against `global::CAP <= 10`"
+        );
+        let _ = fs::remove_dir_all(&dir4);
+    }
 }
