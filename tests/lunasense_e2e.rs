@@ -7496,6 +7496,42 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         .unwrap()
         .contains("x * 91"));
 
+    // 2e. Round-5 (`2eeadccc_0002`): `@agent docs` adding `@new_file src/template.rs` with a closed raw string
+    //     containing `@agent sample` + `@replace src/lib.rs::side` + directive-less `@agent notes` MUST create
+    //     `src/template.rs` under `docs` and MUST NOT modify `src/lib.rs::side`!
+    let r5_docs_stream = "@agent docs\n@new_file src/template.rs {\npub const TEMPLATE: &str = r#\"\n@agent sample\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99 }\n}\n@agent notes\n\"#;\n}\n";
+    let mut c2e = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2e.stdin
+        .take()
+        .unwrap()
+        .write_all(r5_docs_stream.as_bytes())
+        .unwrap();
+    let res2e = c2e.wait_with_output().unwrap();
+    assert!(res2e.status.success());
+    let out2e = String::from_utf8_lossy(&res2e.stdout);
+    assert!(
+        out2e.contains("\"promoted_agents\":[\"docs\"]")
+            && out2e.contains("\"isolated_agents\":[]"),
+        "out2e={out2e}"
+    );
+    assert!(repo.join("src/template.rs").is_file());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 91"));
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!

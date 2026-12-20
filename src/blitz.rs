@@ -1630,19 +1630,11 @@ enum StreamLiteralKind {
     QuotedString,
 }
 
-/// Inspect `slice` (`raw_stream[cand_agent..sec_end]`, starting in top-level `Code` state at
-/// `cand_agent`) and check:
-/// 1. Every comment, raw string, and quoted string in `slice` closes cleanly before `sec_end`
-///    with zero unmatched `*/`, and `parse_luna_patches("probe", slice).is_ok()`.
-/// 2. Look specifically at how the fresh lexical scan treats `rel_end = end - cand_agent`:
-///    - For `RawString`: a raw string opened *inside* `slice` must close at `rel_end` (`end` was the
-///      closing `"#..#` of `cand_agent`'s own raw string, never an outer `"#;` from a previous agent!).
-///    - For `QuotedString`: `rel_end - 1` (`"`) must open a single-line string inside `slice` that
-///      closes on the same line (catching trailing prose `Patch "ready".` and leading prose
-///      `Here is my "clean" patch:`, while never falsely pairing `";\nlet s2 = "` across two
-///      consecutive multi-line strings in the outer broken agent!).
-///    - For `BlockComment`: `rel_end` was inside a string literal like `"*/"` of `slice`.
-fn is_stolen_delimiter_of_standalone_section(
+/// Check whether `slice` (`raw_stream[last_agent..sec_end]`, scanned fresh from top-level `Code`
+/// state at `last_agent`) closes every comment, raw string, and quoted string cleanly before
+/// `sec_end` with zero unmatched `*/` AND proves that `rel_end = end - last_agent` was a delimiter
+/// borrowed/stolen from inside `slice` (never an outer closing `"#;` or `";` from a prior agent).
+fn section_evidences_stolen_delimiter(
     slice: &str,
     rel_end: usize,
     kind: StreamLiteralKind,
@@ -1656,9 +1648,13 @@ fn is_stolen_delimiter_of_standalone_section(
     let mut matched_stolen_role = false;
     while p < n {
         if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            let line_cmt_start = p;
             p += 2;
             while p < n && b[p] != b'\n' {
                 p += 1;
+            }
+            if kind == StreamLiteralKind::BlockComment && line_cmt_start < rel_end && rel_end <= p {
+                matched_stolen_role = true;
             }
             continue;
         }
@@ -1708,6 +1704,14 @@ fn is_stolen_delimiter_of_standalone_section(
             if kind == StreamLiteralKind::QuotedString
                 && q_open + 1 == rel_end
                 && !b[rel_end..end - 1].contains(&b'\n')
+                && b.get(rel_end).copied() != Some(b';')
+            {
+                matched_stolen_role = true;
+            }
+            if kind == StreamLiteralKind::RawString
+                && q_open < rel_end
+                && rel_end < end
+                && !b[q_open + 1..end - 1].contains(&b'\n')
             {
                 matched_stolen_role = true;
             }
@@ -1719,12 +1723,11 @@ fn is_stolen_delimiter_of_standalone_section(
         }
         p = advance_one_utf8_char(slice, p);
     }
-    matched_stolen_role && parse_luna_patches("probe", slice).is_ok()
+    matched_stolen_role
 }
 
-/// Check whether `slice` (`cand_agent..first_sec_end`) is a clean standalone agent section with
-/// zero quotes/comments stolen at all (used when `p..end` completely jumped over a quote-free
-/// `@agent good1` section and paired with a delimiter in a subsequent `@agent` section).
+/// Check whether `slice` (`cand_agent..next_agent`) is a self-contained, lexically balanced
+/// standalone `@agent` section with at least one valid patch directive.
 fn is_clean_bridged_agent_section(slice: &str) -> bool {
     let b = slice.as_bytes();
     let n = b.len();
@@ -1781,9 +1784,9 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
     parse_luna_patches("probe", slice).is_ok()
 }
 
-/// Check if `slice` (which ends at `end` of a `/* ... */` block comment) reaches the trailing `*/`
-/// in top-level `Code` state (proving `*/` was NOT inside an inner string literal like `"*/"` of a
-/// subsequent agent, so `p..end` is unconditionally a genuine closed block comment of the outer agent).
+/// Check if `slice` (ending at `end` of a `/* ... */` block comment) reaches the trailing `*/` in
+/// top-level `Code` state (neither inside a string literal like `"*/"` nor on an unterminated `//`
+/// line comment like `// note */`), proving `p..end` is an outer block comment.
 fn ends_with_unmatched_code_block_comment_close(slice: &str) -> bool {
     let b = slice.as_bytes();
     let n = b.len();
@@ -1799,6 +1802,10 @@ fn ends_with_unmatched_code_block_comment_close(slice: &str) -> bool {
             while p < m && body[p] != b'\n' {
                 p += 1;
             }
+            if p >= m {
+                return false;
+            }
+            p += 1;
             continue;
         }
         if body[p] == b'/' && p + 1 < m && body[p + 1] == b'*' {
@@ -1883,17 +1890,20 @@ fn is_genuinely_closed_literal_span(
         return true;
     }
 
-    if is_stolen_delimiter_of_standalone_section(
-        &raw_stream[last_agent..sec_end],
-        end - last_agent,
-        kind,
-    ) {
+    let last_slice = &raw_stream[last_agent..sec_end];
+    let has_stolen_evidence =
+        section_evidences_stolen_delimiter(last_slice, end - last_agent, kind);
+    if has_stolen_evidence && parse_luna_patches("probe", last_slice).is_ok() {
         return false;
     }
+    if has_stolen_evidence && outer_agents.len() >= 2 {
+        let first_a = outer_agents[0];
+        let second_a = outer_agents[1];
+        if is_clean_bridged_agent_section(&raw_stream[first_a..second_a]) {
+            return false;
+        }
+    }
 
-    // If `p..end` bridged completely over an intermediate quote-free valid `@agent` section before
-    // matching a delimiter in `last_agent` (and was NOT a multi-example block comment above),
-    // verify intermediate bridged sections aren't valid standalone agents if `last_agent` itself fails containment.
     let inner_raw = if kind == StreamLiteralKind::QuotedString {
         let open_len = if bytes[p] == b'"' { 1 } else { 2 };
         if p + open_len > end.saturating_sub(1) {
@@ -1935,21 +1945,6 @@ fn is_genuinely_closed_literal_span(
             }
         }
         cur = advance_one_utf8_char(&inner_raw, cur);
-    }
-
-    if outer_agents.len() >= 2 {
-        let last_span = &raw_stream[last_agent..end];
-        let last_has_directive = (0..last_span.len()).any(|off| {
-            last_span.as_bytes()[off] == b'@'
-                && is_stream_patch_directive_at(last_span, off).is_some()
-        });
-        if !last_has_directive {
-            let first_a = outer_agents[0];
-            let second_a = outer_agents[1];
-            if is_clean_bridged_agent_section(&raw_stream[first_a..second_a]) {
-                return false;
-            }
-        }
     }
 
     true
@@ -7763,6 +7758,25 @@ mod tests {
         assert!(!is_self_contained_bin_root(
             "#\u{2028}!\u{3000}[doc = include_str\u{2028}!(\"../README.md\")]\nfn main() {}"
         ));
+
+        // Round-5 (`2eeadccc_0002`): Closed raw string inside `@agent docs` (`@new_file`) containing
+        // a complete `@agent sample` + `@replace` example followed by a directive-less `@agent notes` line:
+        let r5_docs_template = "@agent docs\n@new_file src/template.rs {\npub const T: &str = r#\"\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n@agent notes\n\"#;\n}\n";
+        let parsed_r5_docs = parse_luna_response_stream(r5_docs_template, "self").unwrap();
+        let ids_r5_docs: Vec<&str> = parsed_r5_docs.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r5_docs, vec!["docs"]);
+
+        // `/*` truncated in `broken` followed by `// note */` line comment inside `good`:
+        let r5_blk_line_cmt = "@agent broken_bc\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent good_bc\n@replace src/lib.rs::side {\npub fn side() -> i32 {\n    // note */\n    1\n}\n}\n";
+        let parsed_r5_bc = parse_luna_response_stream(r5_blk_line_cmt, "self").unwrap();
+        let ids_r5_bc: Vec<&str> = parsed_r5_bc.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r5_bc, vec!["broken_bc", "good_bc"]);
+
+        // Closed example string followed on the SAME line by `; let b = "unterminated` inside `broken`:
+        let r5_same_line_df = "@agent broken_df\n@replace src/lib.rs::run {\npub fn run() {\n    let a = \"\\\n@agent ex_df\n@replace src/lib.rs::side {\npub fn side() -> i32 { 99 }\n}\n\"; let b = \"unterminated\n@agent good_df\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n";
+        let parsed_r5_df = parse_luna_response_stream(r5_same_line_df, "self").unwrap();
+        let ids_r5_df: Vec<&str> = parsed_r5_df.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r5_df, vec!["broken_df", "good_df"]);
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted
         assert!(!uses_only_pkg_meta_env_macros(
