@@ -7571,6 +7571,46 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         .unwrap()
         .contains("fn tail_added()"));
 
+    // 2g. Round-9 (`59232869_0001` / T11+T18 combined E2E):
+    //     - `broken_r9` contains a closed example string with `@agent example` (`x * 99999`) AND an unclosed string `let _u = "`
+    //     - `good_r9` updates `src/lib.rs::side` cleanly to `x * 97`
+    //     - `broken_tail_r9` opens `let x = "` right before EOF!
+    //     Under `--partial`, ONLY `good_r9` may be promoted (`example` must NEVER be committed!).
+    let r9_stream = "@agent broken_r9\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _ex = \"\\\n@agent example\n@replace src/lib.rs::tail_added {\npub fn tail_added() -> i32 { 99999 }\n}\n\";\n    let _u = \"\n@agent good_r9\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 97\n}\n}\n@agent broken_tail_r9\n@replace src/lib.rs::tail_added {\npub fn tail_added() -> i32 {\n    let x = \"";
+    let mut c2g = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2g.stdin
+        .take()
+        .unwrap()
+        .write_all(r9_stream.as_bytes())
+        .unwrap();
+    let res2g = c2g.wait_with_output().unwrap();
+    assert!(res2g.status.success());
+    let out2g = String::from_utf8_lossy(&res2g.stdout);
+    assert!(
+        out2g.contains("\"promoted_agents\":[\"good_r9\"]")
+            && out2g.contains("\"isolated_agents\":[\"broken_r9\",\"broken_tail_r9\"]"),
+        "out2g={out2g}"
+    );
+    let lib_after_r9 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(lib_after_r9.contains("x * 97"), "lib={lib_after_r9}");
+    assert!(
+        !lib_after_r9.contains("99999"),
+        "illustrative @agent example must never be committed! lib={lib_after_r9}"
+    );
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
