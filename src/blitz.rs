@@ -1623,32 +1623,278 @@ fn unescape_quoted_literal_for_recovery(raw_inner: &str) -> String {
     out
 }
 
-/// Decide locally inside `p..end` (without depending on unrelated broken agents later in the
-/// stream) whether a candidate closed comment (`/*..*/`), raw string (`r#".."#`), or quoted string
-/// (`".."`) genuinely belongs to the current broken agent (`true` -> skip `p..end`), or whether an
-/// unterminated delimiter at `p` stole a closing delimiter from inside a subsequent `@agent`
-/// section (`false` -> stop at `\n` so the subsequent `@agent` header is rescued).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamLiteralKind {
+    BlockComment,
+    RawString,
+    QuotedString,
+}
+
+/// Inspect `slice` (`raw_stream[cand_agent..sec_end]`, starting in top-level `Code` state at
+/// `cand_agent`) and check:
+/// 1. Every comment, raw string, and quoted string in `slice` closes cleanly before `sec_end`
+///    with zero unmatched `*/`, and `parse_luna_patches("probe", slice).is_ok()`.
+/// 2. Look specifically at how the fresh lexical scan treats `rel_end = end - cand_agent`:
+///    - For `RawString`: a raw string opened *inside* `slice` must close at `rel_end` (`end` was the
+///      closing `"#..#` of `cand_agent`'s own raw string, never an outer `"#;` from a previous agent!).
+///    - For `QuotedString`: `rel_end - 1` (`"`) must open a single-line string inside `slice` that
+///      closes on the same line (catching trailing prose `Patch "ready".` and leading prose
+///      `Here is my "clean" patch:`, while never falsely pairing `";\nlet s2 = "` across two
+///      consecutive multi-line strings in the outer broken agent!).
+///    - For `BlockComment`: `rel_end` was inside a string literal like `"*/"` of `slice`.
+fn is_stolen_delimiter_of_standalone_section(
+    slice: &str,
+    rel_end: usize,
+    kind: StreamLiteralKind,
+) -> bool {
+    let b = slice.as_bytes();
+    let n = b.len();
+    if rel_end > n {
+        return false;
+    }
+    let mut p = 0usize;
+    let mut matched_stolen_role = false;
+    while p < n {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            p += 2;
+            while p < n && b[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+            let Some(end) = try_skip_closed_block_comment(b, p) else {
+                return false;
+            };
+            p = end;
+            continue;
+        }
+        if b[p] == b'*' && p + 1 < n && b[p + 1] == b'/' {
+            return false;
+        }
+        if let Some(end) = try_skip_char_literal_only(b, p) {
+            p = end;
+            continue;
+        }
+        if (b[p] == b'r' && p + 1 < n && (b[p + 1] == b'"' || b[p + 1] == b'#'))
+            || ((b[p] == b'b' || b[p] == b'c')
+                && p + 2 < n
+                && b[p + 1] == b'r'
+                && (b[p + 2] == b'"' || b[p + 2] == b'#'))
+        {
+            let mut k = if b[p] == b'r' { p + 1 } else { p + 2 };
+            while k < n && b[k] == b'#' {
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                let Some(end) = try_skip_closed_raw_string(b, p) else {
+                    return false;
+                };
+                if kind == StreamLiteralKind::RawString && end == rel_end {
+                    matched_stolen_role = true;
+                }
+                if kind == StreamLiteralKind::BlockComment && p < rel_end && rel_end <= end {
+                    matched_stolen_role = true;
+                }
+                p = end;
+                continue;
+            }
+        }
+        if b[p] == b'"' || ((b[p] == b'b' || b[p] == b'c') && p + 1 < n && b[p + 1] == b'"') {
+            let q_open = if b[p] == b'"' { p } else { p + 1 };
+            let Some(end) = try_skip_closed_quoted_string(b, p) else {
+                return false;
+            };
+            if kind == StreamLiteralKind::QuotedString
+                && q_open + 1 == rel_end
+                && !b[rel_end..end - 1].contains(&b'\n')
+            {
+                matched_stolen_role = true;
+            }
+            if kind == StreamLiteralKind::BlockComment && p < rel_end && rel_end <= end {
+                matched_stolen_role = true;
+            }
+            p = end;
+            continue;
+        }
+        p = advance_one_utf8_char(slice, p);
+    }
+    matched_stolen_role && parse_luna_patches("probe", slice).is_ok()
+}
+
+/// Check whether `slice` (`cand_agent..first_sec_end`) is a clean standalone agent section with
+/// zero quotes/comments stolen at all (used when `p..end` completely jumped over a quote-free
+/// `@agent good1` section and paired with a delimiter in a subsequent `@agent` section).
+fn is_clean_bridged_agent_section(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let n = b.len();
+    let mut p = 0usize;
+    while p < n {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            p += 2;
+            while p < n && b[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+            let Some(end) = try_skip_closed_block_comment(b, p) else {
+                return false;
+            };
+            p = end;
+            continue;
+        }
+        if b[p] == b'*' && p + 1 < n && b[p + 1] == b'/' {
+            return false;
+        }
+        if let Some(end) = try_skip_char_literal_only(b, p) {
+            p = end;
+            continue;
+        }
+        if (b[p] == b'r' && p + 1 < n && (b[p + 1] == b'"' || b[p + 1] == b'#'))
+            || ((b[p] == b'b' || b[p] == b'c')
+                && p + 2 < n
+                && b[p + 1] == b'r'
+                && (b[p + 2] == b'"' || b[p + 2] == b'#'))
+        {
+            let mut k = if b[p] == b'r' { p + 1 } else { p + 2 };
+            while k < n && b[k] == b'#' {
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                let Some(end) = try_skip_closed_raw_string(b, p) else {
+                    return false;
+                };
+                p = end;
+                continue;
+            }
+        }
+        if b[p] == b'"' || ((b[p] == b'b' || b[p] == b'c') && p + 1 < n && b[p + 1] == b'"') {
+            let Some(end) = try_skip_closed_quoted_string(b, p) else {
+                return false;
+            };
+            p = end;
+            continue;
+        }
+        p = advance_one_utf8_char(slice, p);
+    }
+    parse_luna_patches("probe", slice).is_ok()
+}
+
+/// Check if `slice` (which ends at `end` of a `/* ... */` block comment) reaches the trailing `*/`
+/// in top-level `Code` state (proving `*/` was NOT inside an inner string literal like `"*/"` of a
+/// subsequent agent, so `p..end` is unconditionally a genuine closed block comment of the outer agent).
+fn ends_with_unmatched_code_block_comment_close(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let n = b.len();
+    if n < 2 || b[n - 2] != b'*' || b[n - 1] != b'/' {
+        return false;
+    }
+    let body = &b[..n - 2];
+    let m = body.len();
+    let mut p = 0usize;
+    while p < m {
+        if body[p] == b'/' && p + 1 < m && body[p + 1] == b'/' {
+            p += 2;
+            while p < m && body[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if body[p] == b'/' && p + 1 < m && body[p + 1] == b'*' {
+            let Some(end) = try_skip_closed_block_comment(body, p) else {
+                return false;
+            };
+            p = end;
+            continue;
+        }
+        if let Some(end) = try_skip_char_literal_only(body, p) {
+            p = end;
+            continue;
+        }
+        if (body[p] == b'r' && p + 1 < m && (body[p + 1] == b'"' || body[p + 1] == b'#'))
+            || ((body[p] == b'b' || body[p] == b'c')
+                && p + 2 < m
+                && body[p + 1] == b'r'
+                && (body[p + 2] == b'"' || body[p + 2] == b'#'))
+        {
+            let mut k = if body[p] == b'r' { p + 1 } else { p + 2 };
+            while k < m && body[k] == b'#' {
+                k += 1;
+            }
+            if k < m && body[k] == b'"' {
+                let Some(end) = try_skip_closed_raw_string(body, p) else {
+                    return false;
+                };
+                p = end;
+                continue;
+            }
+        }
+        if body[p] == b'"'
+            || ((body[p] == b'b' || body[p] == b'c') && p + 1 < m && body[p + 1] == b'"')
+        {
+            let Some(end) = try_skip_closed_quoted_string(body, p) else {
+                return false;
+            };
+            p = end;
+            continue;
+        }
+        p += 1;
+    }
+    true
+}
+
+/// Decide locally (without depending on unrelated broken agents after the immediate candidate
+/// `@agent` section) whether a candidate closed comment (`/*..*/`), raw string (`r#".."#`), or
+/// quoted string (`".."`) span `p..end` genuinely belongs to the current agent (`true` -> skip
+/// `p..end`), or whether an unterminated delimiter at `p` stole a delimiter from inside a
+/// subsequent `@agent` section's patch body or surrounding prose (`false` -> stop at `\n` so the
+/// subsequent `@agent` header is rescued).
 fn is_genuinely_closed_literal_span(
     raw_stream: &str,
     p: usize,
     end: usize,
-    is_escaped_quoted: bool,
+    kind: StreamLiteralKind,
 ) -> bool {
     let bytes = raw_stream.as_bytes();
     let mut scan = p + 1;
-    let mut has_agent = false;
+    let mut outer_agents: Vec<usize> = Vec::new();
     while scan < end {
         if bytes[scan] == b'@' && match_valid_agent_header_at(raw_stream, scan).is_some() {
-            has_agent = true;
-            break;
+            outer_agents.push(scan);
         }
         scan += 1;
     }
-    if !has_agent {
+    let Some(&last_agent) = outer_agents.last() else {
+        return true;
+    };
+
+    let mut sec_end = end;
+    while sec_end < bytes.len() {
+        if bytes[sec_end] == b'@' && match_valid_agent_header_at(raw_stream, sec_end).is_some() {
+            break;
+        }
+        sec_end = advance_one_utf8_char(raw_stream, sec_end);
+    }
+
+    if kind == StreamLiteralKind::BlockComment
+        && ends_with_unmatched_code_block_comment_close(&raw_stream[last_agent..end])
+    {
         return true;
     }
 
-    let inner_raw = if is_escaped_quoted {
+    if is_stolen_delimiter_of_standalone_section(
+        &raw_stream[last_agent..sec_end],
+        end - last_agent,
+        kind,
+    ) {
+        return false;
+    }
+
+    // If `p..end` bridged completely over an intermediate quote-free valid `@agent` section before
+    // matching a delimiter in `last_agent` (and was NOT a multi-example block comment above),
+    // verify intermediate bridged sections aren't valid standalone agents if `last_agent` itself fails containment.
+    let inner_raw = if kind == StreamLiteralKind::QuotedString {
         let open_len = if bytes[p] == b'"' { 1 } else { 2 };
         if p + open_len > end.saturating_sub(1) {
             return false;
@@ -1673,11 +1919,9 @@ fn is_genuinely_closed_literal_span(
         return true;
     };
 
-    let mut directives_seen = 0usize;
     while cur < m {
         if ib[cur] == b'@' {
             if let Some((_kind, kw_len)) = is_stream_patch_directive_at(&inner_raw, cur) {
-                directives_seen += 1;
                 let hdr = cur + kw_len;
                 let Some(rel_open) = inner_raw[hdr..].find('{') else {
                     return false;
@@ -1693,19 +1937,18 @@ fn is_genuinely_closed_literal_span(
         cur = advance_one_utf8_char(&inner_raw, cur);
     }
 
-    if directives_seen == 0 {
-        // Guard against a stolen quote inside prose before `@replace` in a real subsequent agent
-        // (e.g. `@agent good\nHere is my "clean" patch:\n@replace ...`): check only up to the next
-        // `@agent` header that no directive follows an odd/unclosed quote on the same section.
-        let mut tail_p = end;
-        while tail_p < bytes.len() {
-            if bytes[tail_p] == b'@' && match_valid_agent_header_at(raw_stream, tail_p).is_some() {
-                break;
-            }
-            if bytes[tail_p] == b'@' && is_stream_patch_directive_at(raw_stream, tail_p).is_some() {
+    if outer_agents.len() >= 2 {
+        let last_span = &raw_stream[last_agent..end];
+        let last_has_directive = (0..last_span.len()).any(|off| {
+            last_span.as_bytes()[off] == b'@'
+                && is_stream_patch_directive_at(last_span, off).is_some()
+        });
+        if !last_has_directive {
+            let first_a = outer_agents[0];
+            let second_a = outer_agents[1];
+            if is_clean_bridged_agent_section(&raw_stream[first_a..second_a]) {
                 return false;
             }
-            tail_p = advance_one_utf8_char(raw_stream, tail_p);
         }
     }
 
@@ -1736,7 +1979,7 @@ fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usiz
         }
         if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
             let end = try_skip_closed_block_comment(b, i)?;
-            if !is_genuinely_closed_literal_span(s, i, end, false) {
+            if !is_genuinely_closed_literal_span(s, i, end, StreamLiteralKind::BlockComment) {
                 return None;
             }
             i = end;
@@ -1758,7 +2001,7 @@ fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usiz
             }
             if k < n && b[k] == b'"' {
                 let end = try_skip_closed_raw_string(b, i)?;
-                if !is_genuinely_closed_literal_span(s, i, end, false) {
+                if !is_genuinely_closed_literal_span(s, i, end, StreamLiteralKind::RawString) {
                     return None;
                 }
                 i = end;
@@ -1767,7 +2010,7 @@ fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usiz
         }
         if b[i] == b'"' || ((b[i] == b'b' || b[i] == b'c') && i + 1 < n && b[i + 1] == b'"') {
             let end = try_skip_closed_quoted_string(b, i)?;
-            if !is_genuinely_closed_literal_span(s, i, end, true) {
+            if !is_genuinely_closed_literal_span(s, i, end, StreamLiteralKind::QuotedString) {
                 return None;
             }
             i = end;
@@ -1809,7 +2052,12 @@ fn find_next_agent_header_for_unclosed_recovery(raw_stream: &str, start: usize) 
         }
         if bytes[p] == b'/' && p + 1 < n && bytes[p + 1] == b'*' {
             if let Some(end) = try_skip_closed_block_comment(bytes, p) {
-                if is_genuinely_closed_literal_span(raw_stream, p, end, false) {
+                if is_genuinely_closed_literal_span(
+                    raw_stream,
+                    p,
+                    end,
+                    StreamLiteralKind::BlockComment,
+                ) {
                     p = end;
                     continue;
                 }
@@ -1836,7 +2084,12 @@ fn find_next_agent_header_for_unclosed_recovery(raw_stream: &str, start: usize) 
             }
             if k < n && bytes[k] == b'"' {
                 if let Some(end) = try_skip_closed_raw_string(bytes, p) {
-                    if is_genuinely_closed_literal_span(raw_stream, p, end, false) {
+                    if is_genuinely_closed_literal_span(
+                        raw_stream,
+                        p,
+                        end,
+                        StreamLiteralKind::RawString,
+                    ) {
                         p = end;
                         continue;
                     }
@@ -1852,7 +2105,12 @@ fn find_next_agent_header_for_unclosed_recovery(raw_stream: &str, start: usize) 
             || ((bytes[p] == b'b' || bytes[p] == b'c') && p + 1 < n && bytes[p + 1] == b'"')
         {
             if let Some(end) = try_skip_closed_quoted_string(bytes, p) {
-                if is_genuinely_closed_literal_span(raw_stream, p, end, true) {
+                if is_genuinely_closed_literal_span(
+                    raw_stream,
+                    p,
+                    end,
+                    StreamLiteralKind::QuotedString,
+                ) {
                     p = end;
                     continue;
                 }
@@ -4623,12 +4881,21 @@ fn query_rustc_vv_fingerprint(work_dir: &Path) -> Option<String> {
     Some(h.finish_hex())
 }
 
-fn skip_rust_ws_and_non_code(b: &[u8], mut i: usize) -> usize {
+fn skip_rust_ws_and_non_code(src: &str, mut i: usize) -> usize {
+    let b = src.as_bytes();
     let n = b.len();
     while i < n {
         if b[i].is_ascii_whitespace() {
             i += 1;
             continue;
+        }
+        if b[i] >= 0x80 {
+            if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+                if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
         }
         // Only skip comments here (never skip string literals when peeking syntax tokens!).
         if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
@@ -4781,7 +5048,7 @@ fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
                 return false;
             }
             if ident == "env" {
-                let bang = skip_rust_ws_and_non_code(b, i);
+                let bang = skip_rust_ws_and_non_code(src, i);
                 if b.get(bang..bang + 2) == Some(b"as")
                     && !src
                         .get(bang + 2..)
@@ -4791,7 +5058,7 @@ fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
                     return false;
                 }
                 if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
-                    let open_p = skip_rust_ws_and_non_code(b, bang + 1);
+                    let open_p = skip_rust_ws_and_non_code(src, bang + 1);
                     if open_p >= n || !matches!(b[open_p], b'(' | b'[' | b'{') {
                         return false;
                     }
@@ -4800,7 +5067,7 @@ fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
                         b'[' => b']',
                         _ => b'}',
                     };
-                    let str_start = skip_rust_ws_and_non_code(b, open_p + 1);
+                    let str_start = skip_rust_ws_and_non_code(src, open_p + 1);
                     let tail_bytes = b.get(str_start..).unwrap_or(&[]);
                     let after_arg = if tail_bytes.starts_with(b"\"CARGO_PKG_VERSION\"") {
                         str_start + b"\"CARGO_PKG_VERSION\"".len()
@@ -4809,9 +5076,9 @@ fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
                     } else {
                         return false;
                     };
-                    let mut close_p = skip_rust_ws_and_non_code(b, after_arg);
+                    let mut close_p = skip_rust_ws_and_non_code(src, after_arg);
                     if close_p < n && b[close_p] == b',' {
-                        close_p = skip_rust_ws_and_non_code(b, close_p + 1);
+                        close_p = skip_rust_ws_and_non_code(src, close_p + 1);
                     }
                     if close_p >= n || b[close_p] != close_ch {
                         return false;
@@ -4854,9 +5121,9 @@ fn is_clean_lib_rs_for_rmeta_cache(
             continue;
         }
         if b[i] == b'#' {
-            let mut k = skip_rust_ws_and_non_code(b, i + 1);
+            let mut k = skip_rust_ws_and_non_code(src, i + 1);
             if k < n && b[k] == b'!' {
-                k = skip_rust_ws_and_non_code(b, k + 1);
+                k = skip_rust_ws_and_non_code(src, k + 1);
             }
             if k < n && b[k] == b'[' {
                 let attr_start = k + 1;
@@ -4895,9 +5162,9 @@ fn is_clean_lib_rs_for_rmeta_cache(
         if let Some((end, ident, _is_raw)) = scan_rust_ident_token(src, i) {
             i = end;
             if matches!(ident, "include" | "include_str" | "include_bytes") {
-                let bang = skip_rust_ws_and_non_code(b, i);
+                let bang = skip_rust_ws_and_non_code(src, i);
                 if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
-                    let open_p = skip_rust_ws_and_non_code(b, bang + 1);
+                    let open_p = skip_rust_ws_and_non_code(src, bang + 1);
                     if open_p >= n || !matches!(b[open_p], b'(' | b'[' | b'{') {
                         return false;
                     }
@@ -4906,7 +5173,7 @@ fn is_clean_lib_rs_for_rmeta_cache(
                         b'[' => b']',
                         _ => b'}',
                     };
-                    let lit_start = skip_rust_ws_and_non_code(b, open_p + 1);
+                    let lit_start = skip_rust_ws_and_non_code(src, open_p + 1);
                     if lit_start >= n {
                         return false;
                     }
@@ -4928,9 +5195,9 @@ fn is_clean_lib_rs_for_rmeta_cache(
                     {
                         return false;
                     }
-                    let mut close_p = skip_rust_ws_and_non_code(b, lit_end);
+                    let mut close_p = skip_rust_ws_and_non_code(src, lit_end);
                     if close_p < n && b[close_p] == b',' {
-                        close_p = skip_rust_ws_and_non_code(b, close_p + 1);
+                        close_p = skip_rust_ws_and_non_code(src, close_p + 1);
                     }
                     if close_p >= n || b[close_p] != close_ch {
                         return false;
@@ -4965,9 +5232,9 @@ fn is_self_contained_bin_root(src: &str) -> bool {
             continue;
         }
         if b[i] == b'#' {
-            let mut k = skip_rust_ws_and_non_code(b, i + 1);
+            let mut k = skip_rust_ws_and_non_code(src, i + 1);
             if k < n && b[k] == b'!' {
-                k = skip_rust_ws_and_non_code(b, k + 1);
+                k = skip_rust_ws_and_non_code(src, k + 1);
             }
             if k < n && b[k] == b'[' {
                 let attr_start = k + 1;
@@ -5014,11 +5281,11 @@ fn is_self_contained_bin_root(src: &str) -> bool {
                 return false;
             }
             if !is_raw_ident && ident == "mod" {
-                let k = skip_rust_ws_and_non_code(b, i);
+                let k = skip_rust_ws_and_non_code(src, i);
                 let Some((mod_end, _mod_name, _mod_raw)) = scan_rust_ident_token(src, k) else {
                     return false;
                 };
-                let brace_pos = skip_rust_ws_and_non_code(b, mod_end);
+                let brace_pos = skip_rust_ws_and_non_code(src, mod_end);
                 if brace_pos >= n || b[brace_pos] != b'{' {
                     return false;
                 }
@@ -5066,7 +5333,7 @@ fn is_self_contained_bin_root(src: &str) -> bool {
                         | "where"
                         | "while"
                 );
-            let bang = skip_rust_ws_and_non_code(b, i);
+            let bang = skip_rust_ws_and_non_code(src, i);
             if !is_strict_kw
                 && bang < n
                 && b[bang] == b'!'
@@ -7467,6 +7734,35 @@ mod tests {
         let parsed_r3_blk = parse_luna_response_stream(r3_t2_blk, "self").unwrap();
         let ids_r3_blk: Vec<&str> = parsed_r3_blk.iter().map(|r| r.agent_id.as_str()).collect();
         assert_eq!(ids_r3_blk, vec!["broken_blk", "good_blk"]);
+
+        // Round-4 (`59cde4c1_0002`): `broken` ends with `let s = "`, `good` has quote-free `@replace`
+        // followed by trailing prose `Patch "ready".` (or leading prose `Here is my "clean" patch:`):
+        let r4_trailing_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nPatch \"ready\".\n";
+        let parsed_r4_tp = parse_luna_response_stream(r4_trailing_prose, "self").unwrap();
+        let ids_r4_tp: Vec<&str> = parsed_r4_tp.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_tp, vec!["broken", "good"]);
+
+        let r4_leading_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\nHere is my \"clean\" patch:\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n";
+        let parsed_r4_lp = parse_luna_response_stream(r4_leading_prose, "self").unwrap();
+        let ids_r4_lp: Vec<&str> = parsed_r4_lp.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_lp, vec!["broken", "good"]);
+
+        // Block comment inside `broken` containing BOTH an incomplete `{` example AND a complete `@replace` example:
+        let r4_blk_incomplete_ex = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent ex_incomplete\n@replace src/lib.rs::run {\n    ...\n@agent ex_complete\n@replace src/lib.rs::side {\npub fn side() -> i32 { 999 }\n}\n    */\n\n@agent good\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n";
+        let parsed_r4_blk = parse_luna_response_stream(r4_blk_incomplete_ex, "self").unwrap();
+        let ids_r4_blk: Vec<&str> = parsed_r4_blk.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_blk, vec!["broken", "good"]);
+
+        // Zero-directive `@agent` string inside `broken` followed by `broken`'s own second `@replace`:
+        let r4_zero_dir_str = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent fake_note\n\";\n}\n@replace src/lib.rs::other {\npub fn other() {\n\n@agent good\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n";
+        let parsed_r4_zd = parse_luna_response_stream(r4_zero_dir_str, "self").unwrap();
+        let ids_r4_zd: Vec<&str> = parsed_r4_zd.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_zd, vec!["broken", "good"]);
+
+        // Non-ASCII Unicode whitespace between `#` / `!` / `[` and macro name / `!`:
+        assert!(!is_self_contained_bin_root(
+            "#\u{2028}!\u{3000}[doc = include_str\u{2028}!(\"../README.md\")]\nfn main() {}"
+        ));
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted
         assert!(!uses_only_pkg_meta_env_macros(
