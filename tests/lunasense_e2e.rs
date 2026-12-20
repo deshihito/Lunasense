@@ -6055,3 +6055,206 @@ fn blitz_preserves_caller_cargo_target_dir_and_seeded_host_deps_for_custom_verif
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_inheritance() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_round5_guards_{}_{}",
+        std::process::id(),
+        ts
+    ));
+
+    // 1. Spaced TOML dotted header `[source . crates-io]` + `[source . "mirror"]` pointing to an
+    //    external vendor directory outside Cleanroom MUST NOT cache external vendor crates as
+    //    immutable registry dependencies (`cc706428_0002` + `b482b798_0001`).
+    let ext_vendor = base.join("ext_vendor");
+    std::fs::create_dir_all(ext_vendor.join("ext_dep/src")).unwrap();
+    std::fs::write(
+        ext_vendor.join("ext_dep/Cargo.toml"),
+        "[package]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_vendor.join("ext_dep/src/lib.rs"),
+        "pub mod sub;\npub fn ping() -> i32 { sub::val() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_vendor.join("ext_dep/src/sub.rs"),
+        "pub fn val() -> i32 { 5 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_vendor.join("ext_dep/.cargo-checksum.json"),
+        "{\"files\":{},\"package\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}\n",
+    )
+    .unwrap();
+
+    let repo = base.join("repo_spaced_cfg");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+    let escaped_ext = ext_vendor.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        repo.join(".cargo/config.toml"),
+        format!(
+            "[source . crates-io]\nreplace-with = \"mirror\"\n\n[source . \"mirror\"]\ndirectory = \"{escaped_ext}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"spaced_cfg_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_dep = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n\n[[package]]\nname = \"spaced_cfg_app\"\nversion = \"0.1.0\"\ndependencies = [\n \"ext_dep\",\n]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn call_ext() -> i32 {\n    ext_dep::ping()\n}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let ok1 = lunasense::run_blitz(
+        &repo,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::call_ext {\npub fn call_ext() -> i32 {\n    ext_dep::ping() + 1\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("warm external mirror".to_string()),
+        },
+    )
+    .expect("initial build with external mirror should pass");
+    assert!(ok1.ok);
+
+    // Break external `ext_vendor/ext_dep/src/sub.rs` without changing `.cargo/config.toml` or `Cargo.lock`!
+    std::fs::remove_file(ext_vendor.join("ext_dep/src/sub.rs")).unwrap();
+    let broken_ext = lunasense::run_blitz(
+        &repo,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w2".to_string(),
+            raw_text: "@replace src/lib.rs::call_ext {\npub fn call_ext() -> i32 {\n    ext_dep::ping() + 2\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("must fail broken external mirror".to_string()),
+        },
+    );
+    assert!(
+        broken_ext.is_err(),
+        "spaced [source . crates-io] external directory replacement must NOT retain stale cached artifacts"
+    );
+
+    // 2. Verify `CARGO_TARGET_DIR` + `CARGO_BUILD_TARGET_DIR` simultaneously with `--no-fast-rmeta`
+    //    and a custom `--verify` command:
+    //    - Built-in `cargo check` must still populate `./target/debug` inside Cleanroom (ignoring `CARGO_BUILD_TARGET_DIR`)
+    //    - Custom `--verify` must still inherit caller's `CARGO_TARGET_DIR` (`cc706428_0001` & `cc706428_0003`)!
+    let repo_env = base.join("repo_env_verify");
+    std::fs::create_dir_all(repo_env.join("src")).unwrap();
+    std::fs::write(
+        repo_env.join("Cargo.toml"),
+        "[package]\nname = \"env_ver_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_env.join("src/lib.rs"),
+        "pub fn f() -> i32 {\n    10\n}\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_env)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let caller_ct = base.join("caller_ct");
+    let distraction_build_ct = base.join("distraction_build_ct");
+    std::fs::create_dir_all(caller_ct.join("debug")).unwrap();
+    std::fs::create_dir_all(&distraction_build_ct).unwrap();
+    std::fs::write(caller_ct.join("debug/helper.bin"), b"ok").unwrap();
+
+    let patch_env = base.join("patch_env.luna");
+    std::fs::write(
+        &patch_env,
+        "@replace src/lib.rs::f {\npub fn f() -> i32 {\n    20\n}\n}\n",
+    )
+    .unwrap();
+    let custom_both_check = if cfg!(windows) {
+        "if exist target\\debug (if exist \"%CARGO_TARGET_DIR%\\debug\\helper.bin\" (exit 0) else (exit 1)) else (exit 1)"
+    } else {
+        "test -d target/debug && test -f \"$CARGO_TARGET_DIR/debug/helper.bin\""
+    };
+
+    let cli_env_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_ct)
+        .env("CARGO_BUILD_TARGET_DIR", &distraction_build_ct)
+        .args([
+            "blitz",
+            "--repo",
+            repo_env.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--no-partial",
+            "--verify",
+            custom_both_check,
+            "--response",
+            &format!("w1={}", patch_env.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_env_out.status.success(),
+        "custom --verify with CARGO_TARGET_DIR + CARGO_BUILD_TARGET_DIR failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_env_out.stdout),
+        String::from_utf8_lossy(&cli_env_out.stderr)
+    );
+    assert!(
+        !distraction_build_ct.join("debug").exists(),
+        "built-in cargo check fallback must NOT leak artifacts into CARGO_BUILD_TARGET_DIR"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

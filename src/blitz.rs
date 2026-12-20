@@ -2033,6 +2033,78 @@ fn strip_toml_unquoted_comment(line: &str) -> &str {
     line
 }
 
+/// Parse a TOML dotted key (`a.b`, `source . crates-io`, `"source".'crates-io'`) into segments.
+/// Returns `Err(())` on any malformed quote, empty segment, or invalid bare-key character.
+fn split_toml_dotted_keys(raw: &str) -> Result<Vec<String>, ()> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut expect_seg = true;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if !expect_seg {
+            if bytes[i] != b'.' {
+                return Err(());
+            }
+            i += 1;
+            expect_seg = true;
+            continue;
+        }
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            i += 1;
+            let rest = &raw[i..];
+            let mut val = String::new();
+            let mut chars = rest.chars();
+            let mut closed = false;
+            let mut consumed = 0usize;
+            while let Some(c) = chars.next() {
+                consumed += c.len_utf8();
+                if q == b'"' && c == '\\' {
+                    let esc = chars.next().ok_or(())?;
+                    consumed += esc.len_utf8();
+                    val.push(esc);
+                    continue;
+                }
+                if c as u32 == q as u32 {
+                    closed = true;
+                    break;
+                }
+                val.push(c);
+            }
+            if !closed {
+                return Err(());
+            }
+            i += consumed;
+            segs.push(val);
+            expect_seg = false;
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if i == start {
+                return Err(());
+            }
+            segs.push(raw[start..i].to_string());
+            expect_seg = false;
+        }
+    }
+
+    if expect_seg || segs.is_empty() {
+        return Err(());
+    }
+    Ok(segs)
+}
+
 fn read_raw_cargo_pkg_name(manifest_path: &Path) -> Result<Option<String>, ()> {
     let toml = fs::read_to_string(manifest_path).map_err(|_| ())?;
     if toml.contains("\"\"\"") || toml.contains("'''") {
@@ -2043,53 +2115,55 @@ fn read_raw_cargo_pkg_name(manifest_path: &Path) -> Result<Option<String>, ()> {
     let mut saw_workspace_section = false;
     let mut pkg_name: Option<String> = None;
     for line in toml.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+        let t = strip_toml_unquoted_comment(line).trim();
+        if t.is_empty() {
             continue;
         }
         if t.starts_with('[') {
-            let header = strip_toml_unquoted_comment(t).trim();
-            if header.starts_with("[[") {
-                if header.ends_with("]]") {
-                    in_pkg = false;
-                    continue;
+            if t.starts_with("[[") {
+                let inner = t
+                    .strip_prefix("[[")
+                    .and_then(|s| s.strip_suffix("]]"))
+                    .ok_or(())?;
+                let segs = split_toml_dotted_keys(inner)?;
+                if segs[0] == "package" || segs[0] == "workspace" {
+                    return Err(());
                 }
-                return Err(());
+                in_pkg = false;
+                continue;
             }
-            let inner = header
+            let inner = t
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
-                .ok_or(())?
-                .trim();
-            in_pkg = inner == "package";
+                .ok_or(())?;
+            let segs = split_toml_dotted_keys(inner)?;
+            in_pkg = segs.len() == 1 && segs[0] == "package";
             if in_pkg {
                 saw_pkg_section = true;
-            } else if inner == "workspace" || inner.starts_with("workspace.") {
+            } else if segs[0] == "workspace" {
                 saw_workspace_section = true;
             }
             continue;
         }
+        let Some((k, val)) = t.split_once('=') else {
+            continue;
+        };
+        let key_segs = split_toml_dotted_keys(k)?;
         if !in_pkg {
-            if let Some((k, _)) = t.split_once('=') {
-                let key = k.trim();
-                if key.starts_with("package.") || key.starts_with("package ") {
-                    return Err(());
-                }
+            if key_segs[0] == "package" {
+                return Err(());
             }
             continue;
         }
-        if let Some((k, val)) = t.split_once('=') {
-            let key = k.trim();
-            if key == "name" || key.starts_with("name.") || key.starts_with("name ") {
-                if key != "name" || pkg_name.is_some() {
-                    return Err(());
-                }
-                let parsed = parse_toml_string_value(val).ok_or(())?;
-                if parsed.is_empty() {
-                    return Err(());
-                }
-                pkg_name = Some(parsed);
+        if key_segs[0] == "name" {
+            if key_segs.len() != 1 || pkg_name.is_some() {
+                return Err(());
             }
+            let parsed = parse_toml_string_value(val).ok_or(())?;
+            if parsed.is_empty() {
+                return Err(());
+            }
+            pkg_name = Some(parsed);
         }
     }
     if saw_pkg_section {
@@ -2152,30 +2226,10 @@ struct MergedCargoSourceDef {
     has_other_backing: bool,
 }
 
-fn parse_source_section_name(inner: &str) -> Result<Option<String>, ()> {
-    let Some(rest) = inner.strip_prefix("source.") else {
-        return Ok(None);
-    };
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return Err(());
-    }
-    if rest.starts_with('"') || rest.starts_with('\'') {
-        let parsed = parse_toml_string_value(rest).ok_or(())?;
-        if parsed.is_empty() {
-            return Err(());
-        }
-        return Ok(Some(parsed));
-    }
-    if rest.contains('.') || rest.contains(char::is_whitespace) {
-        return Err(());
-    }
-    Ok(Some(rest.to_string()))
-}
-
 /// Merge a single `.cargo/config*` file into `merged` using Cargo's closest-wins rule (`defining_root`
-/// is the parent of `.cargo`, or `$HOME` for `$CARGO_HOME/config*`). Returns `Err(())` on any
-/// ambiguous, multi-line, `paths = [...]`, or `[patch]` config construct so callers fail closed.
+/// is the parent of `.cargo`, or `$HOME` for `$CARGO_HOME/config*`). Tokenizes TOML dotted keys
+/// (`[source . crates-io]`, `["source".mirror]`, `source . crates-io . replace-with = ...`) and
+/// fails closed (`Err(())`) on any unrecognized or inline-table `source`/`patch`/`replace`/`paths` syntax.
 fn merge_cargo_config_sources_closest_wins(
     config_path: &Path,
     defining_root: &Path,
@@ -2188,6 +2242,34 @@ fn merge_cargo_config_sources_closest_wins(
     let mut current_source: Option<String> = None;
     let mut in_other_section = false;
 
+    let apply_source_kv = |merged: &mut BTreeMap<String, MergedCargoSourceDef>,
+                           src_name: &str,
+                           field: &str,
+                           val: &str|
+     -> Result<(), ()> {
+        let entry = merged.entry(src_name.to_string()).or_default();
+        match field {
+            "replace-with" => {
+                let v = parse_toml_string_value(val).ok_or(())?;
+                if entry.replace_with.is_none() {
+                    entry.replace_with = Some(v);
+                }
+            }
+            "directory" => {
+                let v = parse_toml_string_value(val).ok_or(())?;
+                if entry.directory.is_none() {
+                    entry.directory = Some((v, defining_root.to_path_buf()));
+                }
+            }
+            "registry" | "local-registry" | "git" | "branch" | "tag" | "rev" => {
+                let _ = parse_toml_string_value(val).ok_or(())?;
+                entry.has_other_backing = true;
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    };
+
     for line in txt.lines() {
         let cleaned = strip_toml_unquoted_comment(line).trim();
         if cleaned.is_empty() {
@@ -2195,9 +2277,13 @@ fn merge_cargo_config_sources_closest_wins(
         }
         if cleaned.starts_with('[') {
             if cleaned.starts_with("[[") {
-                let lower = cleaned.to_ascii_lowercase();
-                if lower.contains("source") || lower.contains("patch") || lower.contains("replace")
-                {
+                let inner = cleaned
+                    .strip_prefix("[[")
+                    .and_then(|s| s.strip_suffix("]]"))
+                    .ok_or(())?;
+                let segs = split_toml_dotted_keys(inner)?;
+                let root_lower = segs[0].to_ascii_lowercase();
+                if root_lower == "source" || root_lower == "patch" || root_lower == "replace" {
                     return Err(());
                 }
                 current_source = None;
@@ -2207,22 +2293,19 @@ fn merge_cargo_config_sources_closest_wins(
             let inner = cleaned
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
-                .ok_or(())?
-                .trim();
-            let lower_inner = inner.to_ascii_lowercase();
-            if lower_inner == "patch"
-                || lower_inner.starts_with("patch.")
-                || lower_inner == "replace"
-                || lower_inner.starts_with("replace.")
-            {
+                .ok_or(())?;
+            let segs = split_toml_dotted_keys(inner)?;
+            let root_lower = segs[0].to_ascii_lowercase();
+            if root_lower == "patch" || root_lower == "replace" {
                 return Err(());
             }
-            if let Some(src_name) = parse_source_section_name(inner)? {
-                merged.entry(src_name.clone()).or_default();
-                current_source = Some(src_name);
+            if root_lower == "source" {
+                if segs.len() != 2 || segs[1].is_empty() {
+                    return Err(());
+                }
+                merged.entry(segs[1].clone()).or_default();
+                current_source = Some(segs[1].clone());
                 in_other_section = false;
-            } else if lower_inner == "source" {
-                return Err(());
             } else {
                 current_source = None;
                 in_other_section = true;
@@ -2233,41 +2316,27 @@ fn merge_cargo_config_sources_closest_wins(
         let Some((k, val)) = cleaned.split_once('=') else {
             continue;
         };
-        let key = k.trim();
-        let key_lower = key.to_ascii_lowercase();
+        let key_segs = split_toml_dotted_keys(k)?;
+        let first_lower = key_segs[0].to_ascii_lowercase();
 
         if let Some(ref src_name) = current_source {
-            let entry = merged.entry(src_name.clone()).or_default();
-            match key_lower.as_str() {
-                "replace-with" => {
-                    let v = parse_toml_string_value(val).ok_or(())?;
-                    if entry.replace_with.is_none() {
-                        entry.replace_with = Some(v);
-                    }
-                }
-                "directory" => {
-                    let v = parse_toml_string_value(val).ok_or(())?;
-                    if entry.directory.is_none() {
-                        entry.directory = Some((v, defining_root.to_path_buf()));
-                    }
-                }
-                "registry" | "local-registry" | "git" | "branch" | "tag" | "rev" => {
-                    let _ = parse_toml_string_value(val).ok_or(())?;
-                    entry.has_other_backing = true;
-                }
-                _ => return Err(()),
+            if key_segs.len() != 1 {
+                return Err(());
             }
+            apply_source_kv(merged, src_name, &first_lower, val)?;
         } else {
-            if !in_other_section && key_lower == "paths" {
+            if !in_other_section && first_lower == "paths" {
                 return Err(());
             }
-            if key_lower.starts_with("source.")
-                || key_lower == "source"
-                || key_lower.starts_with("patch.")
-                || key_lower == "patch"
-                || key_lower.starts_with("replace.")
-            {
+            if first_lower == "patch" || first_lower == "replace" {
                 return Err(());
+            }
+            if first_lower == "source" {
+                if !in_other_section && key_segs.len() == 3 && !key_segs[1].is_empty() {
+                    apply_source_kv(merged, &key_segs[1], &key_segs[2].to_ascii_lowercase(), val)?;
+                } else {
+                    return Err(());
+                }
             }
         }
     }
@@ -2348,15 +2417,28 @@ fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
         return true;
     };
     for line in txt.lines() {
-        let cleaned = strip_toml_unquoted_comment(line)
-            .trim()
-            .to_ascii_lowercase();
-        if cleaned.starts_with("[patch")
-            || cleaned.starts_with("[replace")
-            || cleaned.starts_with("patch.")
-            || cleaned.starts_with("replace.")
-        {
-            return true;
+        let cleaned = strip_toml_unquoted_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.starts_with('[') && !cleaned.starts_with("[[") {
+            let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return true;
+            };
+            let Ok(segs) = split_toml_dotted_keys(inner) else {
+                return true;
+            };
+            let root = segs[0].to_ascii_lowercase();
+            if root == "patch" || root == "replace" {
+                return true;
+            }
+        } else if let Some((k, _)) = cleaned.split_once('=') {
+            if let Ok(segs) = split_toml_dotted_keys(k) {
+                let root = segs[0].to_ascii_lowercase();
+                if root == "patch" || root == "replace" {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -2701,6 +2783,30 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
 
 const VENDOR_STATE_FILENAME: &str = ".lunasense_vendor_state.tsv";
 const CACHE_OWNER_FILENAME: &str = ".lunasense_cache_owner";
+const CACHE_LOCK_FILENAME: &str = ".lunasense_cache.lock";
+
+struct SharedTargetLockGuard {
+    lock_file_path: PathBuf,
+}
+
+impl SharedTargetLockGuard {
+    fn try_acquire(ctarget: &Path) -> Option<Self> {
+        let lock_file_path = ctarget.join(CACHE_LOCK_FILENAME);
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_file_path)
+            .ok()?;
+        drop(f);
+        Some(Self { lock_file_path })
+    }
+}
+
+impl Drop for SharedTargetLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_file_path);
+    }
+}
 
 fn read_and_clear_vendor_state(
     ctarget: &Path,
@@ -2893,6 +2999,7 @@ fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Result<O
             || name == "doc"
             || name == VENDOR_STATE_FILENAME
             || name == CACHE_OWNER_FILENAME
+            || name == CACHE_LOCK_FILENAME
         {
             continue;
         }
@@ -2981,8 +3088,8 @@ fn is_shared_cargo_target_compatible_verify_cmd(verify_cmd: Option<&str>) -> boo
 }
 
 /// Atomically create or verify a Blitz-owned cache directory (`cache_root`), rejecting symlinks
-/// and any pre-existing directory not stamped with a matching `.lunasense_cache_owner` token.
-fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_token: &str) -> Option<PathBuf> {
+/// and any pre-existing directory not stamped with a matching `.lunasense_cache_owner` byte token.
+fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_bytes: &[u8]) -> Option<PathBuf> {
     let owner_file = cache_root.join(CACHE_OWNER_FILENAME);
     match fs::symlink_metadata(&cache_root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2995,7 +3102,7 @@ fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_token: &str) -> Op
                 .create_new(true)
                 .open(&owner_file)
                 .ok()?;
-            if f.write_all(owner_token.as_bytes()).is_err() {
+            if f.write_all(owner_bytes).is_err() {
                 let _ = remove_dir_all_strict(&cache_root);
                 return None;
             }
@@ -3009,8 +3116,8 @@ fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_token: &str) -> Op
             if om.file_type().is_symlink() || !om.is_file() {
                 return None;
             }
-            let recorded = fs::read_to_string(&owner_file).ok()?;
-            if recorded != owner_token {
+            let recorded = fs::read(&owner_file).ok()?;
+            if recorded != owner_bytes {
                 return None;
             }
             Some(cache_root)
@@ -3019,15 +3126,13 @@ fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_token: &str) -> Op
     }
 }
 
-/// Resolve a Blitz-owned shared Cargo target directory ONLY when this process holds the repo's
-/// `blitz_active.lock` (`cleanroom.cargo_target_dir` is `Some`) and `verify_cmd` is compatible.
-/// - When `CARGO_TARGET_DIR` is set by the caller, Blitz scopes its cache subdirectory per
-///   canonical Git directory (`<CARGO_TARGET_DIR>/lunasense_blitz_<24hex>`) matching the lock unit.
-/// - Rejects symlinks and pre-existing unowned directories via `ensure_verified_blitz_cache_dir`.
-fn resolve_blitz_owned_shared_target_dir(
+/// Resolve and lock a Blitz-owned shared Cargo target directory ONLY when this process holds the
+/// repo's `blitz_active.lock` (`cleanroom.cargo_target_dir` is `Some`), `verify_cmd` is compatible,
+/// and the cache-side exclusive lock (`.lunasense_cache.lock`) is acquired.
+fn resolve_and_lock_blitz_shared_target_dir(
     cleanroom: &CleanroomGuard,
     verify_cmd: Option<&str>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, SharedTargetLockGuard)> {
     if !is_shared_cargo_target_compatible_verify_cmd(verify_cmd) {
         return None;
     }
@@ -3041,7 +3146,7 @@ fn resolve_blitz_owned_shared_target_dir(
         return None;
     }
     let owner_canon = fs::canonicalize(lunasense_base).ok()?;
-    let owner_token = owner_canon.to_string_lossy().into_owned();
+    let owner_bytes = owner_canon.as_os_str().as_encoded_bytes();
 
     let candidate = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(val) if !val.is_empty() => {
@@ -3057,13 +3162,15 @@ fn resolve_blitz_owned_shared_target_dir(
                 }
             }
             let mut hasher = Sha256Streamer::new();
-            hasher.update(owner_token.as_bytes());
+            hasher.update(owner_bytes);
             let hex = hasher.finish_hex();
-            abs_parent.join(format!("lunasense_blitz_{}", &hex[..24]))
+            abs_parent.join(format!("lunasense_blitz_{}", &hex[..32]))
         }
         _ => default_target.clone(),
     };
-    ensure_verified_blitz_cache_dir(candidate, &owner_token)
+    let verified_dir = ensure_verified_blitz_cache_dir(candidate, owner_bytes)?;
+    let lock_guard = SharedTargetLockGuard::try_acquire(&verified_dir)?;
+    Some((verified_dir, lock_guard))
 }
 
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
@@ -3077,18 +3184,21 @@ fn verify_cleanroom(
     let pkg_meta = read_cargo_pkg_meta(cleanroom_dir);
     let can_fast_rmeta =
         fast_rmeta && pkg_meta.is_some() && is_safe_for_direct_rustc(cleanroom_dir);
+    let verify_cmd_compatible = is_shared_cargo_target_compatible_verify_cmd(verify_cmd);
     let has_non_empty_verify_cmd = verify_cmd.is_some_and(|c| !c.trim().is_empty());
-    let will_invoke_cargo = !can_fast_rmeta
-        || (has_non_empty_verify_cmd && is_shared_cargo_target_compatible_verify_cmd(verify_cmd));
-    let active_shared_target: Option<(PathBuf, Option<String>)> = if will_invoke_cargo {
-        resolve_blitz_owned_shared_target_dir(cleanroom, verify_cmd).and_then(|ctarget| {
-            prepare_shared_cargo_target(&ctarget, cleanroom_dir)
-                .ok()
-                .map(|st| (ctarget, st))
-        })
-    } else {
-        None
-    };
+    let will_invoke_cargo = !can_fast_rmeta || (has_non_empty_verify_cmd && verify_cmd_compatible);
+    let active_shared_target: Option<(PathBuf, Option<String>, SharedTargetLockGuard)> =
+        if will_invoke_cargo {
+            resolve_and_lock_blitz_shared_target_dir(cleanroom, verify_cmd).and_then(
+                |(ctarget, lock_guard)| {
+                    prepare_shared_cargo_target(&ctarget, cleanroom_dir)
+                        .ok()
+                        .map(|st| (ctarget, st, lock_guard))
+                },
+            )
+        } else {
+            None
+        };
 
     let mode = if let (true, Some((pkg_name, pkg_ver, pkg_edition))) = (can_fast_rmeta, pkg_meta) {
         let incr_ready = cleanroom
@@ -3184,14 +3294,15 @@ fn verify_cleanroom(
             "--message-format=json",
             "--quiet",
         ]);
-        if let Some((ref ctarget, _)) = active_shared_target {
+        if let Some((ref ctarget, _, _)) = active_shared_target {
             cargo_cmd
                 .env("CARGO_TARGET_DIR", ctarget)
                 .env("CARGO_INCREMENTAL", "1");
         } else {
-            // Ensure Cargo writes directly to `cleanroom_dir/target` (preserving seeded
-            // `target/debug/deps` and agreeing 100% with custom `--verify` commands).
-            cargo_cmd.env_remove("CARGO_TARGET_DIR");
+            // Explicitly pin built-in `cargo check` fallback output to `cleanroom_dir/target`
+            // (overriding `CARGO_BUILD_TARGET_DIR` and `[build] target-dir` so outputs always land
+            // inside Cleanroom alongside seeded `target/debug/deps`).
+            cargo_cmd.env("CARGO_TARGET_DIR", cleanroom_dir.join("target"));
         }
         let out = cargo_cmd
             .output()
@@ -3220,12 +3331,12 @@ fn verify_cleanroom(
                 c.current_dir(cleanroom_dir).args(["-c", trimmed]);
                 c
             };
-            if let Some((ref ctarget, _)) = active_shared_target {
+            if let Some((ref ctarget, _, _)) = active_shared_target {
                 sh_cmd
                     .env("CARGO_TARGET_DIR", ctarget)
                     .env("CARGO_INCREMENTAL", "1");
-            } else {
-                sh_cmd.env_remove("CARGO_TARGET_DIR");
+            } else if verify_cmd_compatible {
+                sh_cmd.env("CARGO_TARGET_DIR", cleanroom_dir.join("target"));
             }
             let out = sh_cmd
                 .output()
@@ -3242,7 +3353,7 @@ fn verify_cleanroom(
         }
     }
 
-    if let Some((ref ctarget, ref st)) = active_shared_target {
+    if let Some((ref ctarget, ref st, ref _lock_guard)) = active_shared_target {
         commit_shared_cargo_target_state(ctarget, st.as_deref());
     }
 
