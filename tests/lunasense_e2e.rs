@@ -6821,6 +6821,7 @@ fn blitz_compact_pack_suffix_list_stdin_multi_agent_stream_and_bidirectional_rme
         lunasense::JsonVal::parse(&String::from_utf8_lossy(&compact_out.stdout)).unwrap();
     let pkt0 = &compact_val.get("packets").unwrap().as_arr().unwrap()[0];
     assert_eq!(pkt0.get_str("file_path"), Some("src/nested/engine_core.rs"));
+    assert_eq!(pkt0.get_str("instruction"), Some("Add ten"));
     assert!(pkt0.get("current_source").is_some());
     assert!(pkt0.get("zero_tool_prompt").is_none());
 
@@ -6968,6 +6969,296 @@ pub fn beta(x: i32) -> i32 {
     assert!(
         !break_sig_child.wait_with_output().unwrap().status.success(),
         "breaking public lib signature used by src/main.rs must invalidate bin short-circuit and fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn devin_pr12_regressions_pkg_rename_external_include_unicode_eof_partial_stdin_and_compact_instruction(
+) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_pr12_devin_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn run(x: i32) -> i32 {\n    x + 1\n}\n\npub fn side(x: i32) -> i32 {\n    x * 3\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn main() {\n    println!(\"{}\", demo_pkg::run(5));\n}\n",
+    )
+    .unwrap();
+
+    let git_run = |dir: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lunasense.dev")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lunasense.dev")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    git_run(&repo, &["init", "-q", "-b", "main"]);
+    git_run(&repo, &["config", "user.email", "test@lunasense.dev"]);
+    git_run(&repo, &["config", "user.name", "Lunasense Test"]);
+    git_run(&repo, &["add", "."]);
+    git_run(&repo, &["commit", "-q", "-m", "seed demo_pkg"]);
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    // (A) Thread #7: MCP `space_pack` with `compact: true` MUST preserve `instruction` while omitting `zero_tool_prompt`.
+    let space = std::sync::Arc::new(
+        lunasense::AgentGitSpace::open_or_init(&repo, "HEAD").expect("open_or_init"),
+    );
+    let server = lunasense::McpServer::new(space, None);
+    let mcp_pack_raw = server
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"space_pack","arguments":{"compact":true,"targets":[{"agent_id":"w_mcp","file_path":"lib.rs","symbol":"run","instruction":"Preserve MCP compact task instruction"}]}}}"#,
+        )
+        .expect("mcp space_pack");
+    let mcp_pack_rpc = lunasense::JsonVal::parse(&mcp_pack_raw).unwrap();
+    let mcp_pack_text = mcp_pack_rpc
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(lunasense::JsonVal::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get_str("text"))
+        .expect("mcp content text");
+    let mcp_pack_json = lunasense::JsonVal::parse(mcp_pack_text).unwrap();
+    let mcp_pkt0 = &mcp_pack_json.get("packets").unwrap().as_arr().unwrap()[0];
+    assert_eq!(
+        mcp_pkt0.get_str("instruction"),
+        Some("Preserve MCP compact task instruction")
+    );
+    assert!(mcp_pkt0.get("zero_tool_prompt").is_none());
+
+    // (B) Thread #6: `blitz --stdin --partial` with unclosed `{` in final `@agent bad_tail` MUST still promote `@agent good_head`,
+    //     and MCP `space_blitz` with unclosed `{` in first `@agent bad_head` MUST still promote `@agent good_tail`!
+    //     Also exercises Thread #3 (invoking `blitz --repo` from outside `repo`, `current_dir(&base)`).
+    let partial_stdin = "@agent good_head\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let env設定 = 10;\n    x + env設定\n}\n}\n\n@agent bad_tail\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 4\n";
+    let mut c1 = Command::new(bin)
+        .current_dir(&base)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c1.stdin
+        .take()
+        .unwrap()
+        .write_all(partial_stdin.as_bytes())
+        .unwrap();
+    let r1 = c1.wait_with_output().unwrap();
+    assert!(
+        r1.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let r1_json = lunasense::JsonVal::parse(&String::from_utf8_lossy(&r1.stdout)).unwrap();
+    assert_eq!(r1_json.get_bool("ok"), Some(true));
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("\"promoted_agents\":[\"good_head\"]"));
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("\"isolated_agents\":[\"bad_tail\"]"));
+
+    // MCP `space_blitz` `raw_stream` where FIRST `@agent bad_head` has unclosed `{` and SECOND `@agent good_tail` is valid:
+    let mcp_blitz_raw = server
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"space_blitz","arguments":{"partial":true,"fast_rmeta":true,"sync_worktree":true,"raw_stream":"@agent bad_head\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    x + 99\n\n@agent good_tail\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 7\n}\n}\n"}}}"#,
+        )
+        .expect("mcp space_blitz");
+    assert!(
+        mcp_blitz_raw.contains(r#"\"promoted_agents\":[\"good_tail\"]"#)
+            && mcp_blitz_raw.contains(r#"\"isolated_agents\":[\"bad_head\"]"#),
+        "mcp_blitz_raw={mcp_blitz_raw}"
+    );
+
+    // (C) Thread #4 & #5: `@new_file` ending abruptly with `include!(` at EOF alongside Japanese identifier patch
+    //     MUST NOT panic in lexical scanner; `--partial` isolates `trunc_inc` and promotes `jp_ok`!
+    let eof_include_stream = "@agent jp_ok\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    let env = 2;\n    let 設定 = 5;\n    x * (env + 設定)\n}\n}\n\n@agent trunc_inc\n@file_header src/lib.rs {\npub mod broken_gen;\n}\n@new_file src/broken_gen.rs {\ninclude!(\n}\n";
+    let mut c2 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2.stdin
+        .take()
+        .unwrap()
+        .write_all(eof_include_stream.as_bytes())
+        .unwrap();
+    let r2 = c2.wait_with_output().unwrap();
+    assert!(
+        r2.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let r2_out = String::from_utf8_lossy(&r2.stdout);
+    assert!(
+        r2_out.contains("\"promoted_agents\":[\"jp_ok\"]")
+            && r2_out.contains("\"isolated_agents\":[\"trunc_inc\"]"),
+        "r2_out={r2_out}"
+    );
+
+    // (D) Thread #1: Renaming `[package] name` in `Cargo.toml` (`demo_pkg` -> `demo_pkg_cli`) while `src/main.rs`
+    //     still calls `demo_pkg::run(5)` MUST invalidate Short-Circuit B (`bin_context_digest` mismatch) even on a
+    //     signature-preserving `src/lib.rs` edit, causing `rustc src/main.rs` to run and reject!
+    assert!(repo.join(".git/lunasense/libblitz_cached.rmeta").is_file());
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_pkg_cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    git_run(&repo, &["add", "Cargo.toml"]);
+    git_run(
+        &repo,
+        &["commit", "-q", "-m", "rename package to demo_pkg_cli"],
+    );
+
+    let same_sig_lib_patch =
+        "@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 9\n}\n}\n";
+    let mut c3 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c3.stdin
+        .take()
+        .unwrap()
+        .write_all(same_sig_lib_patch.as_bytes())
+        .unwrap();
+    let r3 = c3.wait_with_output().unwrap();
+    assert!(
+        !r3.status.success(),
+        "package rename without updating main.rs extern path MUST fail bin check! stdout={} stderr={}",
+        String::from_utf8_lossy(&r3.stdout),
+        String::from_utf8_lossy(&r3.stderr)
+    );
+
+    // Fix `main.rs` to use `demo_pkg_cli`, then test Thread #2 (external absolute `include!` file mutation)!
+    let ext_dir = base.join("ext_out");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let ext_api = ext_dir.join("api.rs");
+    std::fs::write(&ext_api, "pub fn generated_ext_api() -> i32 { 77 }\n").unwrap();
+    let ext_api_slash = ext_api.to_string_lossy().replace('\\', "/");
+
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        format!(
+            "include!(\"{ext_api_slash}\");\npub fn run(x: i32) -> i32 {{ x + generated_ext_api() }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn helper() -> i32 { demo_pkg_cli::generated_ext_api() }\nfn main() { println!(\"{} {}\", demo_pkg_cli::run(1), helper()); }\n",
+    )
+    .unwrap();
+    git_run(&repo, &["add", "."]);
+    git_run(&repo, &["commit", "-q", "-m", "use external include"]);
+
+    // Seed run with valid external `api.rs`:
+    let main_ok_patch =
+        "@replace src/main.rs::helper {\nfn helper() -> i32 { demo_pkg_cli::generated_ext_api() + 1 }\n}\n";
+    let mut c4 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c4.stdin
+        .take()
+        .unwrap()
+        .write_all(main_ok_patch.as_bytes())
+        .unwrap();
+    assert!(c4.wait_with_output().unwrap().status.success());
+
+    // Now delete `generated_ext_api` from external `api.rs` and edit ONLY `src/main.rs`:
+    // Short-Circuit A MUST NOT reuse stale `libblitz_cached.rmeta` because `include!("<abs>")` is outside tracked files!
+    std::fs::write(&ext_api, "pub fn replacement_only() -> i32 { 0 }\n").unwrap();
+    let main_stale_patch =
+        "@replace src/main.rs::helper {\nfn helper() -> i32 { demo_pkg_cli::generated_ext_api() + 2 }\n}\n";
+    let mut c5 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c5.stdin
+        .take()
+        .unwrap()
+        .write_all(main_stale_patch.as_bytes())
+        .unwrap();
+    let r5 = c5.wait_with_output().unwrap();
+    assert!(
+        !r5.status.success(),
+        "external include! change MUST recompile lib.rs and fail! stdout={} stderr={}",
+        String::from_utf8_lossy(&r5.stdout),
+        String::from_utf8_lossy(&r5.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&base);

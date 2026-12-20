@@ -150,6 +150,7 @@ pub struct ZeroToolPacket {
     pub agent_id: String,
     pub file_path: String,
     pub qualified_symbol: String,
+    pub instruction: String,
     pub start_line: usize,
     pub end_line: usize,
     pub current_source: String,
@@ -402,6 +403,9 @@ fn byte_offset_to_line(src: &str, offset: usize) -> usize {
 
 fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
+    if i >= n {
+        return None;
+    }
     let is_r = b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#');
     let is_br = (b[i] == b'b' || b[i] == b'c')
         && i + 2 < n
@@ -437,6 +441,9 @@ fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
 
 fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
+    if i >= n {
+        return None;
+    }
     let c = b[i];
     if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
         let mut p = i + 2;
@@ -1212,6 +1219,7 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
             agent_id: t.agent_id.clone(),
             file_path: rel,
             qualified_symbol: sp.qualified_name.clone(),
+            instruction: t.instruction.clone(),
             start_line: sp.start_line,
             end_line: sp.end_line,
             current_source,
@@ -1413,12 +1421,96 @@ fn is_horizontal_line_start(bytes: &[u8], pos: usize) -> bool {
     true
 }
 
+/// Check if `raw_stream[pos..]` starts a horizontal-line-start `@agent <valid_id>` header.
+/// Returns `Some((agent_id, next_line_byte_idx))` when matched.
+fn match_valid_agent_header_at(raw_stream: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = raw_stream.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != b'@' || !is_horizontal_line_start(bytes, pos) {
+        return None;
+    }
+    let after_kw = raw_stream.get(pos..)?.strip_prefix("@agent")?;
+    if !(after_kw.is_empty()
+        || after_kw.starts_with(' ')
+        || after_kw.starts_with('\t')
+        || after_kw.starts_with('\r')
+        || after_kw.starts_with('\n'))
+    {
+        return None;
+    }
+    let line_rel_end = after_kw.find('\n').unwrap_or(after_kw.len());
+    let id_raw = after_kw[..line_rel_end].trim_end_matches('\r').trim();
+    let aid = validate_stream_agent_id(id_raw).ok()?;
+    let mut next_idx = pos + 6 + line_rel_end;
+    if next_idx < bytes.len() && bytes[next_idx] == b'\n' {
+        next_idx += 1;
+    }
+    Some((aid, next_idx))
+}
+
+fn is_stream_patch_directive_at(raw_stream: &str, pos: usize) -> Option<(&'static str, usize)> {
+    let tail = raw_stream.get(pos..)?;
+    if tail.starts_with("@replace ") || tail.starts_with("@replace\t") {
+        Some(("@replace", 8usize))
+    } else if tail.starts_with("@insert_after ") || tail.starts_with("@insert_after\t") {
+        Some(("@insert_after", 13usize))
+    } else if tail.starts_with("@file_header ") || tail.starts_with("@file_header\t") {
+        Some(("@file_header", 12usize))
+    } else if tail.starts_with("@new_file ") || tail.starts_with("@new_file\t") {
+        Some(("@new_file", 9usize))
+    } else {
+        None
+    }
+}
+
+/// Recovery scan used ONLY when `find_matching_brace` returned `None` (an agent left an unclosed
+/// `{` block). Finds the start of the next top-level `@agent <valid_id>` header (ignoring single-line
+/// `//` comments and stopping string skips at newlines so truncated strings cannot swallow later agents).
+fn find_next_agent_header_for_unclosed_recovery(raw_stream: &str, start: usize) -> usize {
+    let bytes = raw_stream.as_bytes();
+    let n = bytes.len();
+    let mut p = start;
+    while p < n {
+        if bytes[p] == b'@' && match_valid_agent_header_at(raw_stream, p).is_some() {
+            return p;
+        }
+        if bytes[p] == b'/' && p + 1 < n && bytes[p + 1] == b'/' {
+            p += 2;
+            while p < n && bytes[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if bytes[p] == b'"' {
+            p += 1;
+            while p < n && bytes[p] != b'\n' {
+                if bytes[p] == b'\\' {
+                    p = (p + 2).min(n);
+                } else if bytes[p] == b'"' {
+                    p += 1;
+                    break;
+                } else {
+                    p += 1;
+                }
+            }
+            continue;
+        }
+        p += raw_stream
+            .get(p..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+    }
+    n
+}
+
 /// Parse a raw multi-agent `@luna` stream (or JSON responses array/object) from `--stdin` or MCP
 /// `raw_stream` into ordered [`BlitzResponseInput`] items without requiring JSON string escaping.
 ///
 /// Recognizes optional top-level `@agent <agent_id>` section headers strictly outside `{ ... }`
-/// patch bodies (so `@agent` inside Rust string literals, comments, or function bodies never splits
-/// a patch), defaulting to `default_agent_id` before any `@agent` header appears.
+/// patch bodies (so `@agent` inside balanced Rust string literals, comments, or function bodies
+/// never splits a patch), defaulting to `default_agent_id` before any `@agent` header appears.
+/// Agent-attributable malformed directives (such as a missing or unclosed `{`) are preserved in
+/// that agent's `raw_text` entry so `run_blitz` can isolate just the faulty agent under `--partial`
+/// while still promoting healthy agents (or fail closed under `--no-partial`).
 pub fn parse_luna_response_stream(
     raw_stream: &str,
     default_agent_id: &str,
@@ -1486,46 +1578,71 @@ pub fn parse_luna_response_stream(
         }
 
         if bytes[i] == b'@' {
-            let tail = &raw_stream[i..];
-            let directive = if tail.starts_with("@replace ") || tail.starts_with("@replace\t") {
-                Some(("@replace", 8usize))
-            } else if tail.starts_with("@insert_after ") || tail.starts_with("@insert_after\t") {
-                Some(("@insert_after", 13usize))
-            } else if tail.starts_with("@file_header ") || tail.starts_with("@file_header\t") {
-                Some(("@file_header", 12usize))
-            } else if tail.starts_with("@new_file ") || tail.starts_with("@new_file\t") {
-                Some(("@new_file", 9usize))
-            } else {
-                None
-            };
-
-            if let Some((kind, kw_len)) = directive {
+            if let Some((_kind, kw_len)) = is_stream_patch_directive_at(raw_stream, i) {
                 let aid = current_agent.clone().unwrap_or_else(|| default_id.clone());
                 let header_start = i + kw_len;
-                let Some(rel_open) = raw_stream[header_start..].find('{') else {
-                    return Err(format!(
-                        "agent `{aid}`: missing opening `{{` for `{kind}` directive"
-                    ));
-                };
-                let open_idx = header_start + rel_open;
-                let target_spec = raw_stream[header_start..open_idx].trim();
-                let Some(close_idx) = find_matching_brace(raw_stream, open_idx) else {
-                    return Err(format!(
-                        "agent `{aid}`: unclosed `{{` block for `{kind} {target_spec}`"
-                    ));
-                };
+                // Search for `{` before any subsequent line-start `@agent` or patch directive.
+                let mut probe = header_start;
+                let mut found_open: Option<usize> = None;
+                let mut boundary_idx = n;
+                while probe < n {
+                    if bytes[probe] == b'{' {
+                        found_open = Some(probe);
+                        break;
+                    }
+                    if bytes[probe] == b'@' && is_horizontal_line_start(bytes, probe) {
+                        let is_agent_hdr =
+                            raw_stream[probe..]
+                                .strip_prefix("@agent")
+                                .is_some_and(|rest| {
+                                    rest.is_empty()
+                                        || rest.starts_with(' ')
+                                        || rest.starts_with('\t')
+                                        || rest.starts_with('\r')
+                                        || rest.starts_with('\n')
+                                });
+                        if is_agent_hdr || is_stream_patch_directive_at(raw_stream, probe).is_some()
+                        {
+                            boundary_idx = probe;
+                            break;
+                        }
+                    }
+                    probe += raw_stream
+                        .get(probe..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(1, char::len_utf8);
+                }
+
                 if !by_agent.contains_key(&aid) {
                     order.push(aid.clone());
                 }
                 let buf = by_agent.entry(aid).or_default();
-                buf.push_str(&raw_stream[i..=close_idx]);
-                buf.push('\n');
-                i = close_idx + 1;
-                continue;
+                if let Some(open_idx) = found_open {
+                    if let Some(close_idx) = find_matching_brace(raw_stream, open_idx) {
+                        buf.push_str(&raw_stream[i..=close_idx]);
+                        buf.push('\n');
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    let cut_idx =
+                        find_next_agent_header_for_unclosed_recovery(raw_stream, open_idx + 1);
+                    buf.push_str(&raw_stream[i..cut_idx]);
+                    buf.push('\n');
+                    i = cut_idx;
+                    continue;
+                } else {
+                    buf.push_str(&raw_stream[i..boundary_idx]);
+                    buf.push('\n');
+                    i = boundary_idx;
+                    continue;
+                }
             }
         }
 
-        i += 1;
+        i += raw_stream
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
     }
 
     if order.is_empty() {
@@ -4097,30 +4214,31 @@ struct SavedFastRmetaState {
     lib_rmeta_sha256: String,
     bin_verified_lib_rmeta_sha256: String,
     bin_verified_main_sha256: String,
+    bin_verified_context_digest: String,
 }
 
 struct FastRmetaCleanroomSnapshot {
     non_main_digest: String,
+    bin_context_digest: String,
     main_sha256: Option<String>,
     main_self_contained: bool,
     can_cache_lib: bool,
 }
 
-fn query_rustc_vv_fingerprint() -> Option<String> {
-    static BASE_VV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let base = BASE_VV
-        .get_or_init(|| {
-            let out = Command::new("rustc").arg("-vV").output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let mut h = Sha256Streamer::new();
-            h.update(&out.stdout);
-            Some(h.finish_hex())
-        })
-        .clone()?;
+/// Query the live `rustc -vV` fingerprint inside `work_dir` (matching `lib_cmd` / `bin_cmd` CWD
+/// and environment so per-directory `rustup` overrides, `rust-toolchain*`, and toolchain upgrades
+/// during long-lived MCP sessions immediately reflect in cache digests).
+fn query_rustc_vv_fingerprint(work_dir: &Path) -> Option<String> {
+    let out = Command::new("rustc")
+        .current_dir(work_dir)
+        .arg("-vV")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let mut h = Sha256Streamer::new();
-    h.update(base.as_bytes());
+    h.update(&out.stdout);
     if let Some(boot) = std::env::var_os("RUSTC_BOOTSTRAP") {
         h.update(b"\0RUSTC_BOOTSTRAP=");
         h.update(boot.to_string_lossy().as_bytes());
@@ -4154,8 +4272,116 @@ fn skip_rust_ws_and_non_code(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn is_rust_ident_start_char(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphabetic() || (ch > '\x7f' && !ch.is_whitespace())
+}
+
+fn is_rust_ident_continue_char(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphanumeric() || (ch > '\x7f' && !ch.is_whitespace())
+}
+
+/// Scan a full Rust identifier (ASCII or Unicode, with optional `r#` raw prefix) starting at a
+/// valid UTF-8 byte boundary `i`. Returns `(end_byte_idx, ident_without_raw_prefix, is_raw_ident)`.
+fn scan_rust_ident_token(src: &str, i: usize) -> Option<(usize, &str, bool)> {
+    let rest = src.get(i..)?;
+    let (is_raw, ident_offset) = if let Some(after_raw) = rest.strip_prefix("r#") {
+        let first = after_raw.chars().next()?;
+        if !is_rust_ident_start_char(first) {
+            return None;
+        }
+        (true, i + 2)
+    } else {
+        let first = rest.chars().next()?;
+        if !is_rust_ident_start_char(first) {
+            return None;
+        }
+        (false, i)
+    };
+    let mut len = 0usize;
+    for ch in src[ident_offset..].chars() {
+        if is_rust_ident_continue_char(ch) {
+            len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    let end = ident_offset + len;
+    Some((end, &src[ident_offset..end], is_raw))
+}
+
+fn advance_one_utf8_char(src: &str, i: usize) -> usize {
+    i + src
+        .get(i..)
+        .and_then(|s| s.chars().next())
+        .map_or(1, char::len_utf8)
+}
+
+fn attr_contains_ident_token(attr_src: &str, target_ident: &str) -> bool {
+    let b = attr_src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if let Some((end, ident, _is_raw)) = scan_rust_ident_token(attr_src, i) {
+            if ident == target_ident {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        i = advance_one_utf8_char(attr_src, i);
+    }
+    false
+}
+
+/// Resolve a plain unescaped relative string literal `"..."` inside `include*!(...)` against
+/// `caller_rel_file`'s parent directory within `cleanroom_dir`. Rejects raw/escaped/absolute/drive
+/// paths or `..` traversal escaping `cleanroom_dir`.
+fn resolve_cleanroom_include_rel_path(caller_rel_file: &str, raw_lit: &str) -> Option<String> {
+    if raw_lit.len() < 2 || !raw_lit.starts_with('"') || !raw_lit.ends_with('"') {
+        return None;
+    }
+    let inner = &raw_lit[1..raw_lit.len() - 1];
+    if inner.is_empty()
+        || inner.contains('\\')
+        || inner.contains(':')
+        || inner.contains('\0')
+        || inner.starts_with('/')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = match caller_rel_file.rsplit_once('/') {
+        Some((dir_part, _)) if !dir_part.is_empty() => dir_part.split('/').collect(),
+        _ => Vec::new(),
+    };
+    for seg in inner.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 /// Verify that `src` has well-formed comments/literals and that every `env!` / `option_env!`
-/// invocation only reads `CARGO_PKG_VERSION` or `CARGO_PKG_NAME`.
+/// invocation only reads `CARGO_PKG_VERSION` or `CARGO_PKG_NAME` (and `env` is not aliased via `as`).
 fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
     if crate::verify::try_rust_semantic_fingerprint_hex(src).is_none() {
         return false;
@@ -4172,54 +4398,37 @@ fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
             i = next;
             continue;
         }
-        // Raw identifier prefix `r#`
-        if b[i] == b'r'
-            && i + 2 < n
-            && b[i + 1] == b'#'
-            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
-        {
-            i += 2;
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            // Handle `c"..."` C-string literals so content inside `c"..."` is skipped as a literal
-            if (b[i] == b'b' || b[i] == b'c') && i + 1 < n && b[i + 1] == b'"' {
-                if let Some(next) = try_skip_non_code_token(b, i + 1) {
-                    i = next;
-                    continue;
-                }
-                return false;
-            }
-            let s = i;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let ident = &src[s..i];
+        if let Some((end, ident, _is_raw)) = scan_rust_ident_token(src, i) {
+            i = end;
             if ident == "option_env" {
                 return false;
             }
             if ident == "env" {
                 let bang = skip_rust_ws_and_non_code(b, i);
-                if bang + 2 <= n
-                    && &src[bang..bang + 2] == "as"
-                    && !b
-                        .get(bang + 2)
-                        .copied()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                if b.get(bang..bang + 2) == Some(b"as")
+                    && !src
+                        .get(bang + 2..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(is_rust_ident_continue_char)
                 {
                     return false;
                 }
                 if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
                     let open_p = skip_rust_ws_and_non_code(b, bang + 1);
-                    if open_p >= n || (b[open_p] != b'(' && b[open_p] != b'[') {
+                    if open_p >= n || !matches!(b[open_p], b'(' | b'[' | b'{') {
                         return false;
                     }
-                    let close_ch = if b[open_p] == b'(' { b')' } else { b']' };
+                    let close_ch = match b[open_p] {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
                     let str_start = skip_rust_ws_and_non_code(b, open_p + 1);
-                    let tail = &src[str_start..];
-                    let after_arg = if tail.starts_with("\"CARGO_PKG_VERSION\"") {
-                        str_start + "\"CARGO_PKG_VERSION\"".len()
-                    } else if tail.starts_with("\"CARGO_PKG_NAME\"") {
-                        str_start + "\"CARGO_PKG_NAME\"".len()
+                    let tail_bytes = b.get(str_start..).unwrap_or(&[]);
+                    let after_arg = if tail_bytes.starts_with(b"\"CARGO_PKG_VERSION\"") {
+                        str_start + b"\"CARGO_PKG_VERSION\"".len()
+                    } else if tail_bytes.starts_with(b"\"CARGO_PKG_NAME\"") {
+                        str_start + b"\"CARGO_PKG_NAME\"".len()
                     } else {
                         return false;
                     };
@@ -4235,18 +4444,23 @@ fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
             }
             continue;
         }
-        i += 1;
+        i = advance_one_utf8_char(src, i);
     }
     true
 }
 
-/// Verify that `src/main.rs` cannot load any external filesystem file beyond `src/main.rs` and
-/// `--extern <pkg>=lib.rmeta` (all `mod` items are inline `mod <ident> { ... }`, no `#[path]` /
-/// `include*!` / `macro_rules!`, and all macro invocations belong to the pure built-in std set).
-/// Lexically inspect non-comment, non-string Rust code tokens of a library source file to ensure
-/// it exports no `#[macro_export]` macros, uses only `CARGO_PKG_VERSION`/`CARGO_PKG_NAME` in `env!`,
-/// and does not reference `main.rs` or `debug/deps` via `#[path = ...]` or `include*!(...)`.
-fn is_clean_lib_rs_for_rmeta_cache(src: &str) -> bool {
+/// Lexically inspect non-comment, non-string Rust code tokens of a library source file (`rel_file`)
+/// to ensure:
+/// - no `#[macro_export]` or `#[path = ...]` attributes are used,
+/// - `env!` only reads `CARGO_PKG_VERSION`/`CARGO_PKG_NAME` (no `option_env!` or `env as ...`), and
+/// - every `include!` / `include_str!` / `include_bytes!` target is a single relative plain string
+///   literal that resolves strictly inside `tracked_files` (excluding `src/main.rs`), and for
+///   `include!` specifically resolves to a scanned `src/**/*.rs` module.
+fn is_clean_lib_rs_for_rmeta_cache(
+    src: &str,
+    rel_file: &str,
+    tracked_files: &BTreeMap<String, PathBuf>,
+) -> bool {
     if !uses_only_pkg_meta_env_macros(src) {
         return false;
     }
@@ -4278,22 +4492,20 @@ fn is_clean_lib_rs_for_rmeta_cache(src: &str) -> bool {
                     }
                     if b[p] == b'[' {
                         depth += 1;
+                        p += 1;
                     } else if b[p] == b']' {
                         depth -= 1;
+                        p += 1;
+                    } else {
+                        p = advance_one_utf8_char(src, p);
                     }
-                    p += 1;
                 }
                 if depth != 0 {
                     return false;
                 }
                 let attr_inner = &src[attr_start..p - 1];
-                if attr_inner.contains("macro_export")
-                    || (attr_inner.contains("path")
-                        && (attr_inner.contains("main.rs")
-                            || attr_inner.contains("debug/deps")
-                            || attr_inner.contains("..")
-                            || attr_inner.contains("bin/")
-                            || attr_inner.contains("bin\\")))
+                if attr_contains_ident_token(attr_inner, "macro_export")
+                    || attr_contains_ident_token(attr_inner, "path")
                 {
                     return false;
                 }
@@ -4301,50 +4513,62 @@ fn is_clean_lib_rs_for_rmeta_cache(src: &str) -> bool {
                 continue;
             }
         }
-        if b[i] == b'r'
-            && i + 2 < n
-            && b[i + 1] == b'#'
-            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
-        {
-            i += 2;
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let st = i;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let ident = &src[st..i];
+        if let Some((end, ident, _is_raw)) = scan_rust_ident_token(src, i) {
+            i = end;
             if matches!(ident, "include" | "include_str" | "include_bytes") {
                 let bang = skip_rust_ws_and_non_code(b, i);
                 if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
-                    // Reject any `include*!` macro in lib files conservatively unless its string
-                    // literal clearly does not reference `main.rs` or `debug/deps`.
                     let open_p = skip_rust_ws_and_non_code(b, bang + 1);
-                    if open_p >= n {
+                    if open_p >= n || !matches!(b[open_p], b'(' | b'[' | b'{') {
                         return false;
                     }
+                    let close_ch = match b[open_p] {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
                     let lit_start = skip_rust_ws_and_non_code(b, open_p + 1);
+                    if lit_start >= n {
+                        return false;
+                    }
                     let Some(lit_end) = try_skip_non_code_token(b, lit_start) else {
                         return false;
                     };
-                    let lit_slice = &src[lit_start..lit_end];
-                    if lit_slice.contains("main.rs")
-                        || lit_slice.contains("debug/deps")
-                        || lit_slice.contains("..")
-                        || lit_slice.contains("bin/")
-                        || lit_slice.contains("bin\\")
+                    let Some(lit_slice) = src.get(lit_start..lit_end) else {
+                        return false;
+                    };
+                    let Some(resolved) = resolve_cleanroom_include_rel_path(rel_file, lit_slice)
+                    else {
+                        return false;
+                    };
+                    if resolved == "src/main.rs" || !tracked_files.contains_key(&resolved) {
+                        return false;
+                    }
+                    if ident == "include"
+                        && (!resolved.starts_with("src/") || !resolved.ends_with(".rs"))
                     {
                         return false;
                     }
+                    let mut close_p = skip_rust_ws_and_non_code(b, lit_end);
+                    if close_p < n && b[close_p] == b',' {
+                        close_p = skip_rust_ws_and_non_code(b, close_p + 1);
+                    }
+                    if close_p >= n || b[close_p] != close_ch {
+                        return false;
+                    }
+                    i = close_p + 1;
                 }
             }
             continue;
         }
-        i += 1;
+        i = advance_one_utf8_char(src, i);
     }
     true
 }
 
+/// Verify that `src/main.rs` cannot load any external filesystem file beyond `src/main.rs` and
+/// `--extern <pkg>=lib.rmeta` (all `mod` items are inline `mod <ident> { ... }`, no `#[path]` /
+/// `include*!` / `macro_rules!`, and all macro invocations belong to the pure built-in std set).
 fn is_self_contained_bin_root(src: &str) -> bool {
     if !uses_only_pkg_meta_env_macros(src) {
         return false;
@@ -4377,66 +4601,41 @@ fn is_self_contained_bin_root(src: &str) -> bool {
                     }
                     if b[p] == b'[' {
                         depth += 1;
+                        p += 1;
                     } else if b[p] == b']' {
                         depth -= 1;
+                        p += 1;
+                    } else {
+                        p = advance_one_utf8_char(src, p);
                     }
-                    p += 1;
                 }
                 if depth != 0 {
                     return false;
                 }
                 let attr_inner = &src[attr_start..p - 1];
-                if attr_inner.contains("path") || attr_inner.contains("include") {
+                if attr_contains_ident_token(attr_inner, "path")
+                    || attr_contains_ident_token(attr_inner, "include")
+                {
                     return false;
                 }
                 i = p;
                 continue;
             }
         }
-        if (b[i] == b'b' || b[i] == b'c') && i + 1 < n && b[i + 1] == b'"' {
-            if let Some(next) = try_skip_non_code_token(b, i + 1) {
-                i = next;
-                continue;
-            }
-            return false;
-        }
-        let mut is_raw_ident = false;
-        if b[i] == b'r'
-            && i + 2 < n
-            && b[i + 1] == b'#'
-            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
-        {
-            is_raw_ident = true;
-            i += 2;
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let s = i;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let ident = &src[s..i];
+        if let Some((end, ident, is_raw_ident)) = scan_rust_ident_token(src, i) {
+            i = end;
             if matches!(
                 ident,
                 "macro_rules" | "include" | "include_str" | "include_bytes"
             ) {
                 return false;
             }
-            if ident == "mod" {
-                let mut k = skip_rust_ws_and_non_code(b, i);
-                if k + 2 < n
-                    && b[k] == b'r'
-                    && b[k + 1] == b'#'
-                    && (b[k + 2].is_ascii_alphabetic() || b[k + 2] == b'_')
-                {
-                    k += 2;
-                }
-                if k >= n || !(b[k].is_ascii_alphabetic() || b[k] == b'_') {
+            if !is_raw_ident && ident == "mod" {
+                let k = skip_rust_ws_and_non_code(b, i);
+                let Some((mod_end, _mod_name, _mod_raw)) = scan_rust_ident_token(src, k) else {
                     return false;
-                }
-                while k < n && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
-                    k += 1;
-                }
-                let brace_pos = skip_rust_ws_and_non_code(b, k);
+                };
+                let brace_pos = skip_rust_ws_and_non_code(b, mod_end);
                 if brace_pos >= n || b[brace_pos] != b'{' {
                     return false;
                 }
@@ -4528,7 +4727,7 @@ fn is_self_contained_bin_root(src: &str) -> bool {
             }
             continue;
         }
-        i += 1;
+        i = advance_one_utf8_char(src, i);
     }
     true
 }
@@ -4539,7 +4738,7 @@ fn snapshot_cleanroom_for_fast_rmeta(
     pkg_ver: &str,
     pkg_edition: &str,
 ) -> Option<FastRmetaCleanroomSnapshot> {
-    let rustc_fp = query_rustc_vv_fingerprint()?;
+    let rustc_fp = query_rustc_vv_fingerprint(cleanroom_dir)?;
     let rel_fb = resolve_cleanroom_fallback_target_rel(cleanroom_dir);
     let fb_deps_prefix = format!("{rel_fb}/debug/deps");
 
@@ -4579,15 +4778,21 @@ fn snapshot_cleanroom_for_fast_rmeta(
         }
     }
 
+    let mut bin_ctx_hasher = Sha256Streamer::new();
+    bin_ctx_hasher.update(b"lunasense_fast_rmeta_bin_ctx_v2\0");
+    bin_ctx_hasher.update(rustc_fp.as_bytes());
+    bin_ctx_hasher.update(b"\0");
+    bin_ctx_hasher.update(&(pkg_name.len() as u64).to_le_bytes());
+    bin_ctx_hasher.update(pkg_name.as_bytes());
+    bin_ctx_hasher.update(&(pkg_ver.len() as u64).to_le_bytes());
+    bin_ctx_hasher.update(pkg_ver.as_bytes());
+    bin_ctx_hasher.update(&(pkg_edition.len() as u64).to_le_bytes());
+    bin_ctx_hasher.update(pkg_edition.as_bytes());
+    let bin_context_digest = bin_ctx_hasher.finish_hex();
+
     let mut non_main_hasher = Sha256Streamer::new();
-    non_main_hasher.update(b"lunasense_fast_rmeta_v1\0");
-    non_main_hasher.update(rustc_fp.as_bytes());
-    non_main_hasher.update(b"\0");
-    non_main_hasher.update(pkg_name.as_bytes());
-    non_main_hasher.update(b"\0");
-    non_main_hasher.update(pkg_ver.as_bytes());
-    non_main_hasher.update(b"\0");
-    non_main_hasher.update(pkg_edition.as_bytes());
+    non_main_hasher.update(b"lunasense_fast_rmeta_v2\0");
+    non_main_hasher.update(bin_context_digest.as_bytes());
     non_main_hasher.update(b"\0");
 
     let mut main_sha256: Option<String> = None;
@@ -4606,14 +4811,10 @@ fn snapshot_cleanroom_for_fast_rmeta(
         non_main_hasher.update(rel.as_bytes());
         non_main_hasher.update(f_sha.as_bytes());
         non_main_hasher.update(b"\n");
-        if can_cache_lib
-            && rel.starts_with("src/")
-            && !rel.starts_with("src/bin/")
-            && rel.ends_with(".rs")
-        {
+        if can_cache_lib && rel.starts_with("src/") && rel.ends_with(".rs") {
             match fs::read_to_string(path) {
                 Ok(rs_txt) => {
-                    if !is_clean_lib_rs_for_rmeta_cache(&rs_txt) {
+                    if !is_clean_lib_rs_for_rmeta_cache(&rs_txt, rel, &files) {
                         can_cache_lib = false;
                     }
                 }
@@ -4626,6 +4827,7 @@ fn snapshot_cleanroom_for_fast_rmeta(
 
     Some(FastRmetaCleanroomSnapshot {
         non_main_digest: non_main_hasher.finish_hex(),
+        bin_context_digest,
         main_sha256,
         main_self_contained,
         can_cache_lib,
@@ -4645,6 +4847,7 @@ fn load_saved_fast_rmeta_state(base_dir: &Path) -> Option<SavedFastRmetaState> {
     let lib_rmeta_sha256 = cols.next()?.trim().to_string();
     let bin_verified_lib_rmeta_sha256 = cols.next()?.trim().to_string();
     let bin_verified_main_sha256 = cols.next()?.trim().to_string();
+    let bin_verified_context_digest = cols.next()?.trim().to_string();
     if non_main_digest.len() != 64 || lib_rmeta_sha256.len() != 64 {
         return None;
     }
@@ -4653,6 +4856,7 @@ fn load_saved_fast_rmeta_state(base_dir: &Path) -> Option<SavedFastRmetaState> {
         lib_rmeta_sha256,
         bin_verified_lib_rmeta_sha256,
         bin_verified_main_sha256,
+        bin_verified_context_digest,
     })
 }
 
@@ -4660,10 +4864,7 @@ fn save_fast_rmeta_state(
     base_dir: &Path,
     active_lib_rmeta: &Path,
     reused_cached_lib: bool,
-    non_main_digest: &str,
-    lib_rmeta_sha: &str,
-    bin_lib_sha: &str,
-    bin_main_sha: &str,
+    state: &SavedFastRmetaState,
 ) {
     let cached_rmeta = base_dir.join(RMETA_CACHED_LIB_FILENAME);
     let state_path = base_dir.join(RMETA_CACHE_STATE_FILENAME);
@@ -4686,7 +4887,14 @@ fn save_fast_rmeta_state(
             }
         }
     }
-    let payload = format!("{non_main_digest}\t{lib_rmeta_sha}\t{bin_lib_sha}\t{bin_main_sha}\n");
+    let payload = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        state.non_main_digest,
+        state.lib_rmeta_sha256,
+        state.bin_verified_lib_rmeta_sha256,
+        state.bin_verified_main_sha256,
+        state.bin_verified_context_digest
+    );
     let _ = fs::write(&state_path, payload);
 }
 
@@ -4804,7 +5012,10 @@ fn verify_cleanroom(
                 actual_lib_rmeta_sha.as_deref(),
             ) {
                 (Some(snap), Some(prev), Some(cur_lib_sha)) => {
-                    snap.main_self_contained
+                    snap.can_cache_lib
+                        && snap.main_self_contained
+                        && prev.bin_verified_context_digest.len() == 64
+                        && snap.bin_context_digest == prev.bin_verified_context_digest
                         && cur_lib_sha == prev.bin_verified_lib_rmeta_sha256
                         && snap.main_sha256.as_deref()
                             == Some(prev.bin_verified_main_sha256.as_str())
@@ -4854,19 +5065,26 @@ fn verify_cleanroom(
                 (cache_base, &rmeta_snap, &actual_lib_rmeta_sha)
             {
                 if snap.can_cache_lib {
-                    let (b_lib, b_main) = if has_main_rs {
-                        (lib_sha.as_str(), snap.main_sha256.as_deref().unwrap_or("-"))
+                    let (b_lib, b_main, b_ctx) = if has_main_rs {
+                        (
+                            lib_sha.as_str(),
+                            snap.main_sha256.as_deref().unwrap_or("-"),
+                            snap.bin_context_digest.as_str(),
+                        )
                     } else {
-                        ("-", "-")
+                        ("-", "-", "-")
                     };
                     save_fast_rmeta_state(
                         base_dir,
                         lib_rmeta,
                         reused_cached_lib,
-                        &snap.non_main_digest,
-                        lib_sha,
-                        b_lib,
-                        b_main,
+                        &SavedFastRmetaState {
+                            non_main_digest: snap.non_main_digest.clone(),
+                            lib_rmeta_sha256: lib_sha.clone(),
+                            bin_verified_lib_rmeta_sha256: b_lib.to_string(),
+                            bin_verified_main_sha256: b_main.to_string(),
+                            bin_verified_context_digest: b_ctx.to_string(),
+                        },
                     );
                 }
             }
@@ -6457,6 +6675,10 @@ pub fn pack_report_to_json_with_options(
                     "qualified_symbol".to_string(),
                     JsonVal::Str(p.qualified_symbol.clone()),
                 ),
+                (
+                    "instruction".to_string(),
+                    JsonVal::Str(p.instruction.clone()),
+                ),
                 ("start_line".to_string(), JsonVal::Num(p.start_line as f64)),
                 ("end_line".to_string(), JsonVal::Num(p.end_line as f64)),
                 (
@@ -6728,20 +6950,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rmeta_cache_lexical_scanner_accepts_lunasense_own_sources_and_rejects_aliased_env() {
-        assert!(is_clean_lib_rs_for_rmeta_cache(include_str!("blitz.rs")));
-        assert!(is_clean_lib_rs_for_rmeta_cache(include_str!("lib.rs")));
-        let main_src = std::fs::read_to_string("src/main.rs").unwrap();
-        assert!(is_self_contained_bin_root(&main_src));
+    fn rmeta_cache_lexical_scanner_handles_unicode_eof_external_includes_and_own_sources() {
+        let mut tracked: BTreeMap<String, PathBuf> = BTreeMap::new();
         for entry in std::fs::read_dir("src").unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().and_then(|s| s.to_str()) == Some("rs")
-                && path.file_name().and_then(|s| s.to_str()) != Some("main.rs")
-            {
-                let s = std::fs::read_to_string(&path).unwrap();
-                assert!(is_clean_lib_rs_for_rmeta_cache(&s), "failed on {:?}", path);
+            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let rel = format!("src/{}", path.file_name().unwrap().to_str().unwrap());
+                tracked.insert(rel, path);
             }
         }
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            include_str!("blitz.rs"),
+            "src/blitz.rs",
+            &tracked
+        ));
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            include_str!("lib.rs"),
+            "src/lib.rs",
+            &tracked
+        ));
+        let main_src = std::fs::read_to_string("src/main.rs").unwrap();
+        assert!(is_self_contained_bin_root(&main_src));
+        for (rel, path) in &tracked {
+            if rel != "src/main.rs" {
+                let s = std::fs::read_to_string(path).unwrap();
+                assert!(
+                    is_clean_lib_rs_for_rmeta_cache(&s, rel, &tracked),
+                    "failed on {rel}"
+                );
+            }
+        }
+
+        // Thread #4: Non-ASCII / Japanese identifiers (`env設定`, `env` followed by multibyte char) MUST NOT panic!
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            "pub fn f() -> i32 { let env設定 = 41; let r#env設定2 = 1; env設定 + r#env設定2 }",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            "pub fn f() -> i32 { let env = 1; let 設定 = 2; env/*日本語*/+設定 }",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(is_self_contained_bin_root(
+            "fn main() { let env設定 = 1; let if設定 = true; if !if設定 { println!(\"{}\", env設定); } }"
+        ));
+
+        // Thread #5: Truncated `include!(` / `include_str!(` / `env!(` at EOF MUST return false without panicking!
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(",
+            "src/generated.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "pub fn x() {} include_str!(   ",
+            "src/generated.rs",
+            &tracked
+        ));
+        assert!(!uses_only_pkg_meta_env_macros("pub fn x() { let _ = env!("));
+
+        // Thread #2: External/absolute/untracked `include*!` and any `#[path = ...]` MUST return false!
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(\"/tmp/external_gen/api.rs\");",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(\"C:\\\\gen\\\\api.rs\");",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(\"nonexistent_untracked.rs\");",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "#[path = \"/tmp/ext.rs\"] mod ext;",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "#[cfg_attr(unix, path = \"other.rs\")] mod ext;",
+            "src/lib.rs",
+            &tracked
+        ));
+
+        // Aliased `env as` still rejected, string literal `"env as x"` still accepted
         assert!(!uses_only_pkg_meta_env_macros(
             "use std::env as e; fn f() { let _ = e!(\"HOME\"); }"
         ));
