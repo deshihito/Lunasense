@@ -6655,3 +6655,1145 @@ fn blitz_pass2_rollback_preserves_nested_target_ci_deps_and_tracked_uppercase_ta
     let _ = std::fs::remove_dir_all(&victim_outside);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blitz_compact_pack_suffix_list_stdin_multi_agent_stream_and_bidirectional_rmeta_cache() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = std::env::temp_dir().join(format!("lunasense_pr11_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src/nested")).unwrap();
+    std::fs::create_dir_all(repo.join("src/dup_a")).unwrap();
+    std::fs::create_dir_all(repo.join("src/dup_b")).unwrap();
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"fast_ux_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/nested/engine_core.rs"),
+        "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n\npub fn beta(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/dup_a/common.rs"),
+        "pub fn ca() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/dup_b/common.rs"),
+        "pub fn cb() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod nested { pub mod engine_core; }\npub mod dup_a { pub mod common; }\npub mod dup_b { pub mod common; }\npub fn entry(v: i32) -> i32 { nested::engine_core::alpha(v) + nested::engine_core::beta(v) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn cli_helper(v: i32) -> i32 {\n    fast_ux_demo::entry(v)\n}\n\nfn main() {\n    println!(\"{} {}\", env!(\"CARGO_PKG_VERSION\"), cli_helper(3));\n}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.dev"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "seed fast ux demo"][..],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    // 1. `pack --list <unique_suffix> --filter <substr>` resolves `engine_core.rs` -> `src/nested/engine_core.rs`
+    let list_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--list",
+            "engine_core.rs",
+            "--filter",
+            "BET",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json = lunasense::JsonVal::parse(&String::from_utf8_lossy(&list_out.stdout)).unwrap();
+    assert_eq!(list_json.get_u64("total_symbols"), Some(2));
+    assert_eq!(list_json.get_u64("matched_symbols"), Some(1));
+    let syms = list_json.get("symbols").unwrap().as_arr().unwrap();
+    assert_eq!(
+        syms[0].get_str("file_path"),
+        Some("src/nested/engine_core.rs")
+    );
+    assert_eq!(syms[0].get_str("qualified_symbol"), Some("beta"));
+
+    // Ambiguous suffix `common.rs` MUST fail closed with both candidates listed!
+    let ambig_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--list",
+            "common.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ambig_out.status.success());
+    let ambig_err = String::from_utf8_lossy(&ambig_out.stderr);
+    assert!(
+        ambig_err.contains("ambiguous target file suffix")
+            && ambig_err.contains("src/dup_a/common.rs")
+            && ambig_err.contains("src/dup_b/common.rs"),
+        "ambig_err={ambig_err}"
+    );
+
+    // Symlink at exact path `evil_link.rs` MUST NOT be masked by `src/nested/evil_link.rs`!
+    #[cfg(unix)]
+    {
+        std::fs::write(repo.join("src/nested/evil_link.rs"), "pub fn ok() {}\n").unwrap();
+        std::os::unix::fs::symlink(
+            repo.join("src/nested/evil_link.rs"),
+            repo.join("evil_link.rs"),
+        )
+        .unwrap();
+        let sym_out = Command::new(bin)
+            .args([
+                "pack",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--target",
+                "w1=evil_link.rs::ok",
+            ])
+            .output()
+            .unwrap();
+        assert!(!sym_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&sym_out.stderr).contains("symlink"),
+            "symlink at exact path must fail closed"
+        );
+        std::fs::remove_file(repo.join("evil_link.rs")).unwrap();
+        std::fs::remove_file(repo.join("src/nested/evil_link.rs")).unwrap();
+    }
+
+    // 2. `pack --compact` omits `zero_tool_prompt` and cuts JSON payload size by > 45%
+    let full_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--target",
+            "w1=engine_core.rs::alpha::Add ten",
+        ])
+        .output()
+        .unwrap();
+    let compact_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--compact",
+            "--target",
+            "w1=engine_core.rs::alpha::Add ten",
+        ])
+        .output()
+        .unwrap();
+    assert!(full_out.status.success() && compact_out.status.success());
+    assert!(compact_out.stdout.len() * 100 < full_out.stdout.len() * 65);
+    let compact_val =
+        lunasense::JsonVal::parse(&String::from_utf8_lossy(&compact_out.stdout)).unwrap();
+    let pkt0 = &compact_val.get("packets").unwrap().as_arr().unwrap()[0];
+    assert_eq!(pkt0.get_str("file_path"), Some("src/nested/engine_core.rs"));
+    assert_eq!(pkt0.get_str("instruction"), Some("Add ten"));
+    assert!(pkt0.get("current_source").is_some());
+    assert!(pkt0.get("zero_tool_prompt").is_none());
+
+    // 3. `blitz --stdin` with multi-agent `@agent` headers, embedded `@agent` inside a Rust string
+    //    literal (must NOT split patch!), and partial fault isolation (`w_bad` isolated, `w_good` promoted)!
+    let raw_stream = r#"
+@agent w_good
+@replace src/nested/engine_core.rs::alpha {
+pub fn alpha(x: i32) -> i32 {
+    let _literal_guard = "@agent must_not_hijack_inside_rust_body";
+    x + 10
+}
+}
+
+@agent w_bad
+@replace src/nested/engine_core.rs::beta {
+pub fn beta(x: i32) -> i32 {
+    "type_error_in_beta"
+}
+}
+"#;
+    let mut child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw_stream.as_bytes())
+        .unwrap();
+    let stream_res = child.wait_with_output().unwrap();
+    assert!(
+        stream_res.status.success(),
+        "blitz --stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stream_res.stdout),
+        String::from_utf8_lossy(&stream_res.stderr)
+    );
+    let stream_stdout = String::from_utf8_lossy(&stream_res.stdout);
+    assert!(
+        stream_stdout.contains("\"promoted_agents\":[\"w_good\"]"),
+        "{stream_stdout}"
+    );
+    assert!(
+        stream_stdout.contains("\"isolated_agents\":[\"w_bad\"]"),
+        "{stream_stdout}"
+    );
+    assert!(repo.join(".git/lunasense/libblitz_cached.rmeta").is_file());
+    assert!(repo.join(".git/lunasense/blitz_rmeta_cache.tsv").is_file());
+
+    // 4. `src/main.rs`-only edit via `--stdin` hits cached `libblitz_cached.rmeta` (Short-Circuit A),
+    //    while STILL catching a real compile error in `src/main.rs` first!
+    let bad_main_stream =
+        "@replace src/main.rs::cli_helper {\nfn cli_helper(v: i32) -> i32 { \"bad_main\" }\n}\n";
+    let mut bad_main_child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bad_main_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(bad_main_stream.as_bytes())
+        .unwrap();
+    assert!(
+        !bad_main_child.wait_with_output().unwrap().status.success(),
+        "compile error in src/main.rs must still be caught when reusing libblitz_cached.rmeta"
+    );
+
+    let good_main_stream = "@replace src/main.rs::cli_helper {\nfn cli_helper(v: i32) -> i32 { fast_ux_demo::entry(v) + 100 }\n}\n";
+    let mut good_main_child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--agent",
+            "main_editor",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    good_main_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(good_main_stream.as_bytes())
+        .unwrap();
+    let good_main_res = good_main_child.wait_with_output().unwrap();
+    assert!(
+        good_main_res.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&good_main_res.stdout),
+        String::from_utf8_lossy(&good_main_res.stderr)
+    );
+    assert!(String::from_utf8_lossy(&good_main_res.stdout)
+        .contains("\"promoted_agents\":[\"main_editor\"]"));
+
+    // Breaking a public signature in `src/lib.rs` (changing `entry(v: i32)` -> `entry(v: i32, y: i32)`)
+    // MUST change `lib.rmeta`, invalidate Short-Circuit B, run `bin_cmd` on `src/main.rs`, and reject!
+    let break_sig_stream = "@replace src/lib.rs::entry {\npub fn entry(v: i32, y: i32) -> i32 { nested::engine_core::alpha(v) + nested::engine_core::beta(y) }\n}\n";
+    let mut break_sig_child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    break_sig_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(break_sig_stream.as_bytes())
+        .unwrap();
+    assert!(
+        !break_sig_child.wait_with_output().unwrap().status.success(),
+        "breaking public lib signature used by src/main.rs must invalidate bin short-circuit and fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn devin_pr12_regressions_pkg_rename_external_include_unicode_eof_partial_stdin_and_compact_instruction(
+) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_pr12_devin_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn run(x: i32) -> i32 {\n    x + 1\n}\n\npub fn side(x: i32) -> i32 {\n    x * 3\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn main() {\n    println!(\"{}\", demo_pkg::run(5));\n}\n",
+    )
+    .unwrap();
+
+    let git_run = |dir: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lunasense.dev")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lunasense.dev")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    git_run(&repo, &["init", "-q", "-b", "main"]);
+    git_run(&repo, &["config", "user.email", "test@lunasense.dev"]);
+    git_run(&repo, &["config", "user.name", "Lunasense Test"]);
+    git_run(&repo, &["add", "."]);
+    git_run(&repo, &["commit", "-q", "-m", "seed demo_pkg"]);
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    // (A) Thread #7: MCP `space_pack` with `compact: true` MUST preserve `instruction` while omitting `zero_tool_prompt`.
+    let space = std::sync::Arc::new(
+        lunasense::AgentGitSpace::open_or_init(&repo, "HEAD").expect("open_or_init"),
+    );
+    let server = lunasense::McpServer::new(space, None);
+    let mcp_pack_raw = server
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"space_pack","arguments":{"compact":true,"targets":[{"agent_id":"w_mcp","file_path":"lib.rs","symbol":"run","instruction":"Preserve MCP compact task instruction"}]}}}"#,
+        )
+        .expect("mcp space_pack");
+    let mcp_pack_rpc = lunasense::JsonVal::parse(&mcp_pack_raw).unwrap();
+    let mcp_pack_text = mcp_pack_rpc
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(lunasense::JsonVal::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get_str("text"))
+        .expect("mcp content text");
+    let mcp_pack_json = lunasense::JsonVal::parse(mcp_pack_text).unwrap();
+    let mcp_pkt0 = &mcp_pack_json.get("packets").unwrap().as_arr().unwrap()[0];
+    assert_eq!(
+        mcp_pkt0.get_str("instruction"),
+        Some("Preserve MCP compact task instruction")
+    );
+    assert!(mcp_pkt0.get("zero_tool_prompt").is_none());
+
+    // (B) Thread #6: `blitz --stdin --partial` with unclosed `{` in final `@agent bad_tail` MUST still promote `@agent good_head`,
+    //     and MCP `space_blitz` with unclosed `{` in first `@agent bad_head` MUST still promote `@agent good_tail`!
+    //     Also exercises Thread #3 (invoking `blitz --repo` from outside `repo`, `current_dir(&base)`).
+    let partial_stdin = "@agent good_head\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let env設定 = 10;\n    x + env設定\n}\n}\n\n@agent bad_tail\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 4\n";
+    let mut c1 = Command::new(bin)
+        .current_dir(&base)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c1.stdin
+        .take()
+        .unwrap()
+        .write_all(partial_stdin.as_bytes())
+        .unwrap();
+    let r1 = c1.wait_with_output().unwrap();
+    assert!(
+        r1.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let r1_json = lunasense::JsonVal::parse(&String::from_utf8_lossy(&r1.stdout)).unwrap();
+    assert_eq!(r1_json.get_bool("ok"), Some(true));
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("\"promoted_agents\":[\"good_head\"]"));
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("\"isolated_agents\":[\"bad_tail\"]"));
+
+    // MCP `space_blitz` `raw_stream` where FIRST `@agent bad_head` has unclosed `{` and SECOND `@agent good_tail` is valid:
+    let mcp_blitz_raw = server
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"space_blitz","arguments":{"partial":true,"fast_rmeta":true,"sync_worktree":true,"raw_stream":"@agent bad_head\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    x + 99\n\n@agent good_tail\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 7\n}\n}\n"}}}"#,
+        )
+        .expect("mcp space_blitz");
+    assert!(
+        mcp_blitz_raw.contains(r#"\"promoted_agents\":[\"good_tail\"]"#)
+            && mcp_blitz_raw.contains(r#"\"isolated_agents\":[\"bad_head\"]"#),
+        "mcp_blitz_raw={mcp_blitz_raw}"
+    );
+
+    // (C) Thread #4 & #5: `@new_file` ending abruptly with `include!(` at EOF alongside Japanese identifier patch
+    //     MUST NOT panic in lexical scanner; `--partial` isolates `trunc_inc` and promotes `jp_ok`!
+    let eof_include_stream = "@agent jp_ok\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    let env = 2;\n    let 設定 = 5;\n    x * (env + 設定)\n}\n}\n\n@agent trunc_inc\n@file_header src/lib.rs {\npub mod broken_gen;\n}\n@new_file src/broken_gen.rs {\ninclude!(\n}\n";
+    let mut c2 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2.stdin
+        .take()
+        .unwrap()
+        .write_all(eof_include_stream.as_bytes())
+        .unwrap();
+    let r2 = c2.wait_with_output().unwrap();
+    assert!(
+        r2.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let r2_out = String::from_utf8_lossy(&r2.stdout);
+    assert!(
+        r2_out.contains("\"promoted_agents\":[\"jp_ok\"]")
+            && r2_out.contains("\"isolated_agents\":[\"trunc_inc\"]"),
+        "r2_out={r2_out}"
+    );
+
+    // (D) Thread #1: Renaming `[package] name` in `Cargo.toml` (`demo_pkg` -> `demo_pkg_cli`) while `src/main.rs`
+    //     still calls `demo_pkg::run(5)` MUST invalidate Short-Circuit B (`bin_context_digest` mismatch) even on a
+    //     signature-preserving `src/lib.rs` edit, causing `rustc src/main.rs` to run and reject!
+    assert!(repo.join(".git/lunasense/libblitz_cached.rmeta").is_file());
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo_pkg_cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    git_run(&repo, &["add", "Cargo.toml"]);
+    git_run(
+        &repo,
+        &["commit", "-q", "-m", "rename package to demo_pkg_cli"],
+    );
+
+    let same_sig_lib_patch =
+        "@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 9\n}\n}\n";
+    let mut c3 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c3.stdin
+        .take()
+        .unwrap()
+        .write_all(same_sig_lib_patch.as_bytes())
+        .unwrap();
+    let r3 = c3.wait_with_output().unwrap();
+    assert!(
+        !r3.status.success(),
+        "package rename without updating main.rs extern path MUST fail bin check! stdout={} stderr={}",
+        String::from_utf8_lossy(&r3.stdout),
+        String::from_utf8_lossy(&r3.stderr)
+    );
+
+    // Fix `main.rs` to use `demo_pkg_cli`, then test Thread #2 (external absolute `include!` file mutation)!
+    let ext_dir = base.join("ext_out");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let ext_api = ext_dir.join("api.rs");
+    std::fs::write(&ext_api, "pub fn generated_ext_api() -> i32 { 77 }\n").unwrap();
+    let ext_api_slash = ext_api.to_string_lossy().replace('\\', "/");
+
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        format!(
+            "include!(\"{ext_api_slash}\");\npub fn run(x: i32) -> i32 {{ x + generated_ext_api() }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn helper() -> i32 { demo_pkg_cli::generated_ext_api() }\nfn main() { println!(\"{} {}\", demo_pkg_cli::run(1), helper()); }\n",
+    )
+    .unwrap();
+    git_run(&repo, &["add", "."]);
+    git_run(&repo, &["commit", "-q", "-m", "use external include"]);
+
+    // Seed run with valid external `api.rs`:
+    let main_ok_patch =
+        "@replace src/main.rs::helper {\nfn helper() -> i32 { demo_pkg_cli::generated_ext_api() + 1 }\n}\n";
+    let mut c4 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c4.stdin
+        .take()
+        .unwrap()
+        .write_all(main_ok_patch.as_bytes())
+        .unwrap();
+    assert!(c4.wait_with_output().unwrap().status.success());
+
+    // Now delete `generated_ext_api` from external `api.rs` and edit ONLY `src/main.rs`:
+    // Short-Circuit A MUST NOT reuse stale `libblitz_cached.rmeta` because `include!("<abs>")` is outside tracked files!
+    std::fs::write(&ext_api, "pub fn replacement_only() -> i32 { 0 }\n").unwrap();
+    let main_stale_patch =
+        "@replace src/main.rs::helper {\nfn helper() -> i32 { demo_pkg_cli::generated_ext_api() + 2 }\n}\n";
+    let mut c5 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c5.stdin
+        .take()
+        .unwrap()
+        .write_all(main_stale_patch.as_bytes())
+        .unwrap();
+    let r5 = c5.wait_with_output().unwrap();
+    assert!(
+        !r5.status.success(),
+        "external include! change MUST recompile lib.rs and fail! stdout={} stderr={}",
+        String::from_utf8_lossy(&r5.stdout),
+        String::from_utf8_lossy(&r5.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regressions() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_pr12_r2_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"r2_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "# R2 Demo Crate\n").unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn run(x: i32) -> i32 {\n    x + 1\n}\n\npub fn side(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "#![doc = include_str!(\"../README.md\")]\nfn main() {\n    println!(\"{}\", r2_demo::run(1));\n}\n",
+    )
+    .unwrap();
+
+    let git_run = |dir: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lunasense.dev")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lunasense.dev")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    git_run(&repo, &["init", "-q", "-b", "main"]);
+    git_run(&repo, &["config", "user.email", "test@lunasense.dev"]);
+    git_run(&repo, &["config", "user.name", "Lunasense Test"]);
+    git_run(&repo, &["add", "."]);
+    git_run(&repo, &["commit", "-q", "-m", "seed r2 demo"]);
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    // 1. Round-2 Thread #1: Unclosed `@agent bad_outer` containing `@agent example` + valid `@replace src/lib.rs::side`
+    //    inside block comment, raw string, and multiline string MUST NOT commit the example `side` replacement!
+    let r2_t1_stream = "@agent bad_outer\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    /*\n@agent comment_example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99991 }\n}\n    */\n    let _raw_ex = r#\"\n@agent raw_example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99992 }\n}\n\"#;\n    let _str_ex = \"\n@agent str_example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99993 }\n}\n\";\n    x + 5\n\n@agent real_good\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    x + 100\n}\n}\n";
+    let mut c1 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c1.stdin
+        .take()
+        .unwrap()
+        .write_all(r2_t1_stream.as_bytes())
+        .unwrap();
+    let res1 = c1.wait_with_output().unwrap();
+    assert!(res1.status.success());
+    let out1 = String::from_utf8_lossy(&res1.stdout);
+    assert!(
+        out1.contains("\"promoted_agents\":[\"real_good\"]")
+            && out1.contains("\"isolated_agents\":[\"bad_outer\"]"),
+        "out1={out1}"
+    );
+    let lib_after_t1 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(
+        lib_after_t1.contains("x * 2") && !lib_after_t1.contains("9999"),
+        "example patches inside comments/strings MUST NOT be committed: {lib_after_t1}"
+    );
+
+    // 2. Round-2 Thread #3: Unclosed patch whose string ends in `\` + LF right before `@agent good_bs`
+    //    MUST NOT skip the LF or drop `@agent good_bs`!
+    let r2_t3_stream = "@agent bad_bs\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = \"abc\\\n@agent good_bs\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 50\n}\n}\n";
+    let mut c2 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2.stdin
+        .take()
+        .unwrap()
+        .write_all(r2_t3_stream.as_bytes())
+        .unwrap();
+    let res2 = c2.wait_with_output().unwrap();
+    assert!(res2.status.success());
+    let out2 = String::from_utf8_lossy(&res2.stdout);
+    assert!(
+        out2.contains("\"promoted_agents\":[\"good_bs\"]")
+            && out2.contains("\"isolated_agents\":[\"bad_bs\"]"),
+        "out2={out2}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 50"));
+
+    // 2b. Round-3 Thread #1: `broken` (missing `}`) with `\` line-continued closed string containing `@agent example`
+    //     + `@replace src/lib.rs::side`, followed by `@agent good_mid`, followed by `@agent broken_tail` (unterminated string at EOF):
+    //     ONLY `good_mid` may be promoted, `broken` & `broken_tail` isolated, and `example` MUST NOT touch `side`!
+    let r3_t1_stream = "@agent broken\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _doc = \"\\\n@agent example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 77777 }\n}\n\";\n    x + 1\n\n@agent good_mid\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    x + 321\n}\n}\n\n@agent broken_tail\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    let _u = \"unterminated_eof\n";
+    let mut c2b = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2b.stdin
+        .take()
+        .unwrap()
+        .write_all(r3_t1_stream.as_bytes())
+        .unwrap();
+    let res2b = c2b.wait_with_output().unwrap();
+    assert!(res2b.status.success());
+    let out2b = String::from_utf8_lossy(&res2b.stdout);
+    assert!(
+        out2b.contains("\"promoted_agents\":[\"good_mid\"]")
+            && out2b.contains("\"isolated_agents\":[\"broken\",\"broken_tail\"]"),
+        "out2b={out2b}"
+    );
+    let lib_after_r3_t1 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(
+        lib_after_r3_t1.contains("x + 321")
+            && lib_after_r3_t1.contains("x * 50")
+            && !lib_after_r3_t1.contains("77777"),
+        "lib_after_r3_t1={lib_after_r3_t1}"
+    );
+
+    // 2c. Round-3 Thread #2: `broken_raw` truncated at `let s = r#"`, followed by `@agent good_raw` returning `r#"ok"#`:
+    //     `good_raw` MUST NOT be swallowed by `broken_raw`'s unclosed `r#"`!
+    let r3_t2_stream = "@agent broken_raw\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = r#\"\n@agent good_raw\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    let _tag = r#\"ok\"#;\n    x * 70 + _tag.len() as i32\n}\n}\n";
+    let mut c2c = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2c.stdin
+        .take()
+        .unwrap()
+        .write_all(r3_t2_stream.as_bytes())
+        .unwrap();
+    let res2c = c2c.wait_with_output().unwrap();
+    assert!(res2c.status.success());
+    let out2c = String::from_utf8_lossy(&res2c.stdout);
+    assert!(
+        out2c.contains("\"promoted_agents\":[\"good_raw\"]")
+            && out2c.contains("\"isolated_agents\":[\"broken_raw\"]"),
+        "out2c={out2c}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 70"));
+
+    // 2d. Round-4 (`59cde4c1_0002`): `broken_prose_q` truncated at `let s = "`, followed by `@agent good_prose_q`
+    //     emitting a quote-free `@replace` and trailing prose `Patch "ready".`: `good_prose_q` MUST be promoted!
+    let r4_prose_stream = "@agent broken_prose_q\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = \"\n@agent good_prose_q\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 91\n}\n}\nPatch \"ready\".\n";
+    let mut c2d = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2d.stdin
+        .take()
+        .unwrap()
+        .write_all(r4_prose_stream.as_bytes())
+        .unwrap();
+    let res2d = c2d.wait_with_output().unwrap();
+    assert!(res2d.status.success());
+    let out2d = String::from_utf8_lossy(&res2d.stdout);
+    assert!(
+        out2d.contains("\"promoted_agents\":[\"good_prose_q\"]")
+            && out2d.contains("\"isolated_agents\":[\"broken_prose_q\"]"),
+        "out2d={out2d}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 91"));
+
+    // 2e. Round-5 (`2eeadccc_0002`): `@agent docs` adding `@new_file src/template.rs` with a closed raw string
+    //     containing `@agent sample` + `@replace src/lib.rs::side` + directive-less `@agent notes` MUST create
+    //     `src/template.rs` under `docs` and MUST NOT modify `src/lib.rs::side`!
+    let r5_docs_stream = "@agent docs\n@new_file src/template.rs {\npub const TEMPLATE: &str = r#\"\n@agent sample\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99 }\n}\n@agent notes\n\"#;\n}\n";
+    let mut c2e = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2e.stdin
+        .take()
+        .unwrap()
+        .write_all(r5_docs_stream.as_bytes())
+        .unwrap();
+    let res2e = c2e.wait_with_output().unwrap();
+    assert!(res2e.status.success());
+    let out2e = String::from_utf8_lossy(&res2e.stdout);
+    assert!(
+        out2e.contains("\"promoted_agents\":[\"docs\"]")
+            && out2e.contains("\"isolated_agents\":[]"),
+        "out2e={out2e}"
+    );
+    assert!(repo.join("src/template.rs").is_file());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 91"));
+
+    // 2f. Round-6 (`6debf6a6_0002`, `_0003`, `_0004`):
+    //     - `@agent docs_blk` adding `@new_file src/doc_blk.rs` with `/* @agent sample ... // end of example */`
+    //     - `@agent broken_q2` (`let s = "`) + `@agent good_q2` (`Use ";" as the separator.`) + `@agent tail_q2` (`// The "ready" state`)
+    let r6_stream = "@agent docs_blk\n@new_file src/doc_blk.rs {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99999 } }\n// end of example */\npub fn doc_blk() -> i32 { 7 }\n}\n\n@agent broken_q2\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = \"\n@agent good_q2\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 93\n}\n}\nUse \";\" as the separator.\n@agent tail_q2\n// The \"ready\" state is now the default\n@insert_after src/lib.rs::side {\npub fn tail_added() -> i32 {\n    11\n}\n}\n";
+    let mut c2f = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2f.stdin
+        .take()
+        .unwrap()
+        .write_all(r6_stream.as_bytes())
+        .unwrap();
+    let res2f = c2f.wait_with_output().unwrap();
+    assert!(res2f.status.success());
+    let out2f = String::from_utf8_lossy(&res2f.stdout);
+    assert!(
+        out2f.contains("\"promoted_agents\":[\"docs_blk\",\"good_q2\",\"tail_q2\"]")
+            && out2f.contains("\"isolated_agents\":[\"broken_q2\"]"),
+        "out2f={out2f}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 93"));
+    assert!(repo.join("src/doc_blk.rs").is_file());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("fn tail_added()"));
+
+    // 2g. Round-9 (`59232869_0001` / T11+T18 combined E2E):
+    //     - `broken_r9` contains a closed example string with `@agent example` (`x * 99999`) AND an unclosed string `let _u = "`
+    //     - `good_r9` updates `src/lib.rs::side` cleanly to `x * 97`
+    //     - `broken_tail_r9` opens `let x = "` right before EOF!
+    //     Under `--partial`, ONLY `good_r9` may be promoted (`example` must NEVER be committed!).
+    let r9_stream = "@agent broken_r9\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _ex = \"\\\n@agent example\n@replace src/lib.rs::tail_added {\npub fn tail_added() -> i32 { 99999 }\n}\n\";\n    let _u = \"\n@agent good_r9\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 97\n}\n}\n@agent broken_tail_r9\n@replace src/lib.rs::tail_added {\npub fn tail_added() -> i32 {\n    let x = \"";
+    let mut c2g = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2g.stdin
+        .take()
+        .unwrap()
+        .write_all(r9_stream.as_bytes())
+        .unwrap();
+    let res2g = c2g.wait_with_output().unwrap();
+    assert!(res2g.status.success());
+    let out2g = String::from_utf8_lossy(&res2g.stdout);
+    assert!(
+        out2g.contains("\"promoted_agents\":[\"good_r9\"]")
+            && out2g.contains("\"isolated_agents\":[\"broken_r9\",\"broken_tail_r9\"]"),
+        "out2g={out2g}"
+    );
+    let lib_after_r9 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(lib_after_r9.contains("x * 97"), "lib={lib_after_r9}");
+    assert!(
+        !lib_after_r9.contains("99999"),
+        "illustrative @agent example must never be committed! lib={lib_after_r9}"
+    );
+
+    // 2h. Round-10 (`7f74cbf0_0001` & `7f74cbf0_0002` E2E):
+    //     - `broken_r10` closes a multi-line string containing `@agent sample_expr` with `" + "unterminated`
+    //       and also contains a hashless raw string `r"...\n@agent sample_jp\nC:\設定\パス\"`
+    //     - `good_r10` updates `src/lib.rs::side` cleanly to `x * 101`
+    let r10_stream = "@agent broken_r10\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _p = r\"\n@agent sample_jp\n@replace src/lib.rs::tail_added { pub fn tail_added() -> i32 { 77777 } }\nC:\\設定\\パス\\\";\n    let _s = String::new() + \"\n@agent sample_expr\n@replace src/lib.rs::tail_added { pub fn tail_added() -> i32 { 88888 } }\n\" + \"unclosed_rhs\n@agent good_r10\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 101\n}\n}\n";
+    let mut c2h = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2h.stdin
+        .take()
+        .unwrap()
+        .write_all(r10_stream.as_bytes())
+        .unwrap();
+    let res2h = c2h.wait_with_output().unwrap();
+    assert!(res2h.status.success());
+    let out2h = String::from_utf8_lossy(&res2h.stdout);
+    assert!(
+        out2h.contains("\"promoted_agents\":[\"good_r10\"]")
+            && out2h.contains("\"isolated_agents\":[\"broken_r10\"]"),
+        "out2h={out2h}"
+    );
+    let lib_after_r10 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(lib_after_r10.contains("x * 101"), "lib={lib_after_r10}");
+    assert!(
+        !lib_after_r10.contains("77777") && !lib_after_r10.contains("88888"),
+        "sample_jp / sample_expr must never be committed! lib={lib_after_r10}"
+    );
+
+    // 2i. Round-12 (`59586bae_0002` / T19 & `59586bae_0003` / T20 E2E):
+    let r12_stream = "@agent docs_r12\n@new_file src/docs_r12.rs {\npub const EXAMPLE: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample_evil.rs { pub fn sample() {} }\nDone!\n\", \"//\",\n);\npub fn is_comment_prefix(s: &str) -> bool {\n    s == \"\n@agent sample2\n@new_file src/sample_evil2.rs { pub fn sample2() {} }\n\" || *\"\n@agent sample3\n@new_file src/sample_evil3.rs { pub fn sample3() {} }\n\" == *\"//\"\n}\n}\n";
+    let mut c2i = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2i.stdin
+        .take()
+        .unwrap()
+        .write_all(r12_stream.as_bytes())
+        .unwrap();
+    let res2i = c2i.wait_with_output().unwrap();
+    assert!(res2i.status.success());
+    let out2i = String::from_utf8_lossy(&res2i.stdout);
+    assert!(
+        out2i.contains("\"promoted_agents\":[\"docs_r12\"]")
+            && out2i.contains("\"isolated_agents\":[]"),
+        "out2i={out2i}"
+    );
+    assert!(repo.join("src/docs_r12.rs").is_file());
+    assert!(!repo.join("src/sample_evil.rs").exists());
+    assert!(!repo.join("src/sample_evil2.rs").exists());
+    assert!(!repo.join("src/sample_evil3.rs").exists());
+
+    // 2j. Round-13 (`a770d202_0002` E2E): `broken_r13` with unclosed quote followed by `good_r13`
+    //     having a valid `@replace` and a trailing `Note:\n"` supplementary heading + lone quote:
+    let r13_stream = "@agent broken_r13\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = \"\n@agent good_r13\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 103\n}\n}\nNote:\n\"\n";
+    let mut c2j = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2j.stdin
+        .take()
+        .unwrap()
+        .write_all(r13_stream.as_bytes())
+        .unwrap();
+    let res2j = c2j.wait_with_output().unwrap();
+    assert!(res2j.status.success());
+    let out2j = String::from_utf8_lossy(&res2j.stdout);
+    assert!(
+        out2j.contains("\"promoted_agents\":[\"good_r13\"]")
+            && out2j.contains("\"isolated_agents\":[\"broken_r13\"]"),
+        "out2j={out2j}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 103"));
+
+    // 2k. Round-14 comprehensive E2E across T13, T15, T18, T19, T20:
+    //     - `docs_r14` creates `src/docs_r14.rs` containing multi-sample `/* ... // ここまで */`,
+    //       `", " //",`, and `*"..." == *"x //"` without splitting out any fake `@agent`
+    //     - `broken_r14` leaves an unclosed quote
+    //     - `good_r14` updates `src/lib.rs::side` to `x * 107` with Japanese prose `設定 ".env"を更新`
+    //     - `broken_tail_r14` opens `@new_file src/tail_r14.rs { pub fn ok() {} "` at depth 1
+    let r14_stream = "@agent docs_r14\n@new_file src/docs_r14.rs {\n/*\n@agent sample_blk1\n@new_file src/evil_blk1.rs { pub fn e1() {} }\n@agent sample_blk2\n@replace src/lib.rs::side {\n    pub fn side(x: i32) -> i32 {\n// ここまで */\npub const EX: (&str, &str) = (\n    \"\n@agent sample_tup\n@new_file src/evil_tup.rs { pub fn e2() {} }\nDone!\n\",\n    // second element\n    \" //\",\n);\npub fn cmp_deref() -> bool {\n    *\"\n@agent sample_cmp\n@new_file src/evil_cmp.rs { pub fn e3() {} }\n\" == /* multi\n    // cmt */ *\"x //\"\n}\n}\n@agent broken_r14\n@new_file src/broken_r14.rs {\npub const A: &str = \"\n@agent good_r14\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 107\n}\n}\n設定ファイル \".env\" ({}) を更新しました。\n@agent broken_tail_r14\n@new_file src/tail_r14.rs {\n    pub fn ok() {}\n    \"\n}\n";
+    let mut c2k = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2k.stdin
+        .take()
+        .unwrap()
+        .write_all(r14_stream.as_bytes())
+        .unwrap();
+    let res2k = c2k.wait_with_output().unwrap();
+    assert!(res2k.status.success());
+    let out2k = String::from_utf8_lossy(&res2k.stdout);
+    assert!(
+        out2k.contains("\"promoted_agents\":[\"docs_r14\",\"good_r14\"]")
+            && out2k.contains("\"isolated_agents\":[\"broken_r14\",\"broken_tail_r14\"]"),
+        "out2k={out2k}"
+    );
+    assert!(repo.join("src/docs_r14.rs").is_file());
+    assert!(!repo.join("src/evil_blk1.rs").exists());
+    assert!(!repo.join("src/evil_tup.rs").exists());
+    assert!(!repo.join("src/evil_cmp.rs").exists());
+    assert!(!repo.join("src/tail_r14.rs").exists());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 107"));
+
+    // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
+    //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
+    //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
+    git_run(&repo, &["mv", "README.md", "README_OLD.md"]);
+    git_run(&repo, &["commit", "-q", "-m", "rename README.md"]);
+
+    let r2_t2_stream = "@new_file notes/extra.txt {\nhello\n}\n";
+    let mut c3 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c3.stdin
+        .take()
+        .unwrap()
+        .write_all(r2_t2_stream.as_bytes())
+        .unwrap();
+    let res3 = c3.wait_with_output().unwrap();
+    assert!(
+        !res3.status.success(),
+        "deleted doc include_str! target in src/main.rs MUST fail bin check! stdout={} stderr={}",
+        String::from_utf8_lossy(&res3.stdout),
+        String::from_utf8_lossy(&res3.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

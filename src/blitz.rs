@@ -150,6 +150,7 @@ pub struct ZeroToolPacket {
     pub agent_id: String,
     pub file_path: String,
     pub qualified_symbol: String,
+    pub instruction: String,
     pub start_line: usize,
     pub end_line: usize,
     pub current_source: String,
@@ -167,6 +168,26 @@ pub struct PackReport {
     pub compression_ratio: f64,
     pub elapsed_ms: f64,
     pub packets: Vec<ZeroToolPacket>,
+}
+
+/// Compact symbol metadata entry returned by [`run_list_symbols`] (`lunasense pack --list`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolListEntry {
+    pub file_path: String,
+    pub qualified_symbol: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+}
+
+/// Summary report returned by [`run_list_symbols`].
+#[derive(Clone, Debug)]
+pub struct SymbolListReport {
+    pub scanned_files: usize,
+    pub total_symbols: usize,
+    pub matched_symbols: usize,
+    pub elapsed_ms: f64,
+    pub symbols: Vec<SymbolListEntry>,
 }
 
 /// Operation kind parsed from `@luna-patch` wire syntax.
@@ -382,9 +403,14 @@ fn byte_offset_to_line(src: &str, offset: usize) -> usize {
 
 fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
+    if i >= n {
+        return None;
+    }
     let is_r = b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#');
-    let is_br =
-        b[i] == b'b' && i + 2 < n && b[i + 1] == b'r' && (b[i + 2] == b'"' || b[i + 2] == b'#');
+    let is_br = (b[i] == b'b' || b[i] == b'c')
+        && i + 2 < n
+        && b[i + 1] == b'r'
+        && (b[i + 2] == b'"' || b[i + 2] == b'#');
     if !is_r && !is_br {
         return None;
     }
@@ -415,6 +441,9 @@ fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
 
 fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
+    if i >= n {
+        return None;
+    }
     let c = b[i];
     if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
         let mut p = i + 2;
@@ -442,8 +471,8 @@ fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
     if let Some(next) = try_skip_raw_string(b, i) {
         return Some(next);
     }
-    if c == b'"' || (c == b'b' && i + 1 < n && b[i + 1] == b'"') {
-        let mut p = if c == b'b' { i + 2 } else { i + 1 };
+    if c == b'"' || ((c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'"') {
+        let mut p = if c == b'"' { i + 1 } else { i + 2 };
         while p < n {
             if b[p] == b'\\' {
                 p = (p + 2).min(n);
@@ -932,8 +961,185 @@ pub fn find_symbol_span<'a>(
     find_symbol_span_in_source(spans, file_path, None, symbol)
 }
 
-/// Stage 1 (`lunasense pack`): lazily scan only the unique target files (rejecting symlinks and
-/// out-of-repo escapes) and generate self-contained Zero-Tool 1-Turn prompt packets.
+const MAX_REPO_SUFFIX_SCAN_ENTRIES: usize = 50_000;
+
+/// Resolve a validated repository-relative file path or a unique trailing path suffix (such as
+/// `"blitz.rs"` -> `"src/blitz.rs"` or `"cli/main.rs"` -> `"crates/cli/src/main.rs"`) without
+/// ever following symlinks.
+///
+/// If `repo_root.join(&rel)` (or any intermediate component of `rel`) exists on disk — including
+/// as a symlink or non-directory — returns `rel` directly so [`read_repo_file_no_symlink`]
+/// enforces its strict symlink/type rejection instead of masking it with a suffix fallback.
+pub fn resolve_unique_repo_file_path(
+    canon_repo: &Path,
+    repo_root: &Path,
+    raw_path: &str,
+) -> Result<String, String> {
+    let rel = validate_repo_rel_path(raw_path)?;
+    let segs: Vec<&str> = rel.split('/').collect();
+    let mut cur = repo_root.to_path_buf();
+    let mut missing = false;
+    for (idx, seg) in segs.iter().enumerate() {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Ok(rel);
+                }
+                if idx + 1 < segs.len() && !m.is_dir() {
+                    return Ok(rel);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                break;
+            }
+            Err(_) => return Ok(rel),
+        }
+    }
+    if !missing {
+        return Ok(rel);
+    }
+
+    let suffix_needle = format!("/{rel}");
+    let mut matches: Vec<String> = Vec::new();
+    let mut scanned: usize = 0;
+    let mut stack: Vec<(PathBuf, String)> = vec![(repo_root.to_path_buf(), String::new())];
+
+    while let Some((dir, prefix)) = stack.pop() {
+        let rd = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to scan repository `{}`: {e}", dir.display()))?;
+        for ent_res in rd {
+            let Ok(ent) = ent_res else {
+                continue;
+            };
+            scanned = scanned.saturating_add(1);
+            if scanned > MAX_REPO_SUFFIX_SCAN_ENTRIES {
+                return Err(format!(
+                    "target file `{rel}` not found directly and repository exceeds {MAX_REPO_SUFFIX_SCAN_ENTRIES} entries for suffix scan; pass exact repo-relative path"
+                ));
+            }
+            let fname = ent.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if name_str == ".git" || name_str == "target" || name_str == "node_modules" {
+                continue;
+            }
+            let ep = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let child_rel = if prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if meta.is_dir() {
+                stack.push((ep, child_rel));
+            } else if meta.is_file() && child_rel.ends_with(&suffix_needle) {
+                if let Ok(canon_f) = fs::canonicalize(&ep) {
+                    if canon_f.starts_with(canon_repo) {
+                        matches.push(child_rel);
+                    }
+                }
+            }
+        }
+    }
+
+    matches.sort();
+    match matches.len() {
+        0 => Err(format!("target file `{rel}` not found")),
+        1 => Ok(matches.remove(0)),
+        n => {
+            let preview = matches
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "ambiguous target file suffix `{rel}` ({n} matches: {preview}); specify exact repo-relative path"
+            ))
+        }
+    }
+}
+
+/// Fast lexical symbol discovery (`lunasense pack --list <file_or_suffix> [--filter <substr>]`).
+pub fn run_list_symbols(
+    repo_root: &Path,
+    file_specs: &[String],
+    filter: Option<&str>,
+) -> Result<SymbolListReport, String> {
+    let t0 = Instant::now();
+    if file_specs.is_empty() {
+        return Err("`pack --list` requires at least one file path or suffix".to_string());
+    }
+    let canon_repo = fs::canonicalize(repo_root)
+        .map_err(|e| format!("failed to canonicalize repo `{}`: {e}", repo_root.display()))?;
+    let needle_lower = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut ordered_rels: Vec<String> = Vec::new();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for raw in file_specs {
+        let rel = resolve_unique_repo_file_path(&canon_repo, repo_root, raw)?;
+        if !files.contains_key(&rel) {
+            let txt = read_repo_file_no_symlink(&canon_repo, repo_root, &rel)?;
+            files.insert(rel.clone(), txt);
+            ordered_rels.push(rel);
+        }
+    }
+
+    let mut total_symbols = 0usize;
+    let mut symbols = Vec::new();
+    for rel in &ordered_rels {
+        let Some(src) = files.get(rel) else {
+            continue;
+        };
+        let spans = extract_symbol_spans(rel, src);
+        total_symbols += spans.len();
+        for sp in spans {
+            let keep = match needle_lower.as_deref() {
+                None => true,
+                Some(n) => {
+                    sp.qualified_name.to_ascii_lowercase().contains(n)
+                        || sp.signature_preview.to_ascii_lowercase().contains(n)
+                        || sp
+                            .trait_qualified_name
+                            .as_ref()
+                            .is_some_and(|tq| tq.to_ascii_lowercase().contains(n))
+                }
+            };
+            if keep {
+                symbols.push(SymbolListEntry {
+                    file_path: sp.file_path,
+                    qualified_symbol: sp.qualified_name,
+                    start_line: sp.start_line,
+                    end_line: sp.end_line,
+                    signature: sp.signature_preview,
+                });
+            }
+        }
+    }
+
+    Ok(SymbolListReport {
+        scanned_files: files.len(),
+        total_symbols,
+        matched_symbols: symbols.len(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        symbols,
+    })
+}
+
+/// Stage 1 (`lunasense pack`): lazily scan only the unique target files (resolving unique trailing
+/// path suffixes while rejecting symlinks and out-of-repo escapes) and generate self-contained
+/// Zero-Tool 1-Turn prompt packets.
 pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, String> {
     let t0 = Instant::now();
     if targets.is_empty() {
@@ -942,13 +1148,15 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     let canon_repo = fs::canonicalize(repo_root)
         .map_err(|e| format!("failed to canonicalize repo `{}`: {e}", repo_root.display()))?;
 
+    let mut resolved_rels: Vec<String> = Vec::with_capacity(targets.len());
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for t in targets {
-        let rel = validate_repo_rel_path(&t.file_path)?;
-        if let std::collections::btree_map::Entry::Vacant(ent) = files.entry(rel) {
+        let rel = resolve_unique_repo_file_path(&canon_repo, repo_root, &t.file_path)?;
+        if let std::collections::btree_map::Entry::Vacant(ent) = files.entry(rel.clone()) {
             let txt = read_repo_file_no_symlink(&canon_repo, repo_root, ent.key())?;
             ent.insert(txt);
         }
+        resolved_rels.push(rel);
     }
 
     let mut spans_by_file: HashMap<String, Vec<SymbolSpan>> = HashMap::new();
@@ -963,8 +1171,7 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     let mut packets = Vec::with_capacity(targets.len());
     let mut packed_prompts_bytes = 0usize;
 
-    for t in targets {
-        let rel = validate_repo_rel_path(&t.file_path)?;
+    for (t, rel) in targets.iter().zip(resolved_rels) {
         touched_files.insert(rel.clone());
         let src = files
             .get(&rel)
@@ -1012,6 +1219,7 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
             agent_id: t.agent_id.clone(),
             file_path: rel,
             qualified_symbol: sp.qualified_name.clone(),
+            instruction: t.instruction.clone(),
             start_line: sp.start_line,
             end_line: sp.end_line,
             current_source,
@@ -1178,6 +1386,1757 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
         ));
     }
     Ok(out)
+}
+
+fn validate_stream_agent_id(raw_id: &str) -> Result<String, String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!(
+            "invalid `@agent` identifier `{trimmed}` (must be 1..=128 ASCII chars)"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "invalid `@agent` identifier `{trimmed}` (allowed characters: `[A-Za-z0-9_.-]`)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_horizontal_line_start(bytes: &[u8], pos: usize) -> bool {
+    let mut k = pos;
+    while k > 0 {
+        let prev = bytes[k - 1];
+        if prev == b'\n' {
+            return true;
+        }
+        if prev != b' ' && prev != b'\t' {
+            return false;
+        }
+        k -= 1;
+    }
+    true
+}
+
+/// Check if `raw_stream[pos..]` starts a horizontal-line-start `@agent <valid_id>` header.
+/// Returns `Some((agent_id, next_line_byte_idx))` when matched.
+fn match_valid_agent_header_at(raw_stream: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = raw_stream.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != b'@' || !is_horizontal_line_start(bytes, pos) {
+        return None;
+    }
+    let after_kw = raw_stream.get(pos..)?.strip_prefix("@agent")?;
+    if !(after_kw.is_empty()
+        || after_kw.starts_with(' ')
+        || after_kw.starts_with('\t')
+        || after_kw.starts_with('\r')
+        || after_kw.starts_with('\n'))
+    {
+        return None;
+    }
+    let line_rel_end = after_kw.find('\n').unwrap_or(after_kw.len());
+    let id_raw = after_kw[..line_rel_end].trim_end_matches('\r').trim();
+    let aid = validate_stream_agent_id(id_raw).ok()?;
+    let mut next_idx = pos + 6 + line_rel_end;
+    if next_idx < bytes.len() && bytes[next_idx] == b'\n' {
+        next_idx += 1;
+    }
+    Some((aid, next_idx))
+}
+
+fn is_stream_patch_directive_at(raw_stream: &str, pos: usize) -> Option<(&'static str, usize)> {
+    let tail = raw_stream.get(pos..)?;
+    if tail.starts_with("@replace ") || tail.starts_with("@replace\t") {
+        Some(("@replace", 8usize))
+    } else if tail.starts_with("@insert_after ") || tail.starts_with("@insert_after\t") {
+        Some(("@insert_after", 13usize))
+    } else if tail.starts_with("@file_header ") || tail.starts_with("@file_header\t") {
+        Some(("@file_header", 12usize))
+    } else if tail.starts_with("@new_file ") || tail.starts_with("@new_file\t") {
+        Some(("@new_file", 9usize))
+    } else {
+        None
+    }
+}
+
+fn try_skip_closed_block_comment(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    if i + 1 >= n || b[i] != b'/' || b[i + 1] != b'*' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut p = i + 2;
+    while p < n && depth > 0 {
+        if p + 1 < n && b[p] == b'/' && b[p + 1] == b'*' {
+            depth += 1;
+            p += 2;
+        } else if p + 1 < n && b[p] == b'*' && b[p + 1] == b'/' {
+            depth -= 1;
+            p += 2;
+        } else {
+            p += 1;
+        }
+    }
+    if depth == 0 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn try_skip_closed_raw_string(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    if i >= n {
+        return None;
+    }
+    let is_r = b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#');
+    let is_br = (b[i] == b'b' || b[i] == b'c')
+        && i + 2 < n
+        && b[i + 1] == b'r'
+        && (b[i + 2] == b'"' || b[i + 2] == b'#');
+    if !is_r && !is_br {
+        return None;
+    }
+    let mut k = if is_br { i + 2 } else { i + 1 };
+    let mut hashes = 0usize;
+    while k < n && b[k] == b'#' {
+        hashes += 1;
+        k += 1;
+    }
+    if k >= n || b[k] != b'"' {
+        return None;
+    }
+    let mut pos = k + 1;
+    while pos < n {
+        if b[pos] == b'"' {
+            let mut h = 0usize;
+            while pos + 1 + h < n && h < hashes && b[pos + 1 + h] == b'#' {
+                h += 1;
+            }
+            if h == hashes {
+                return Some(pos + 1 + hashes);
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn try_skip_closed_quoted_string(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    if i >= n {
+        return None;
+    }
+    let c = b[i];
+    let mut p = if c == b'"' {
+        i + 1
+    } else if (c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'"' {
+        i + 2
+    } else {
+        return None;
+    };
+    while p < n {
+        if b[p] == b'\\' {
+            if p + 1 >= n {
+                return None;
+            }
+            p += 2;
+        } else if b[p] == b'"' {
+            return Some(p + 1);
+        } else {
+            p += 1;
+        }
+    }
+    None
+}
+
+fn try_skip_char_literal_only(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    if i >= n {
+        return None;
+    }
+    if b[i] == b'\'' || (b[i] == b'b' && i + 1 < n && b[i + 1] == b'\'') {
+        let q = if b[i] == b'b' { i + 1 } else { i };
+        if q + 2 < n && b[q + 1] != b'\\' && b[q + 2] == b'\'' {
+            return Some(q + 3);
+        }
+        if q + 3 < n && b[q + 1] == b'\\' {
+            let mut p = q + 2;
+            while p < n && p < q + 12 {
+                if b[p] == b'\'' {
+                    return Some(p + 1);
+                }
+                if b[p] == b'\n' {
+                    break;
+                }
+                p += 1;
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamLiteralKind {
+    BlockComment,
+    RawString,
+    QuotedString,
+}
+
+/// Check whether `slice` (`raw_stream[last_agent..sec_end]`, scanned fresh from top-level `Code`
+/// state at `last_agent`) closes every comment, raw string, and quoted string cleanly before
+/// `sec_end` with zero unmatched `*/` AND proves that `rel_end = end - last_agent` fell inside one
+/// of `slice`'s own comments, strings, raw strings, or char literals (evidence that an unclosed
+/// delimiter in an earlier broken section borrowed/stole `end` from `slice`).
+fn is_rust_expr_opener_end_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'=' | b'('
+            | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'>'
+            | b'<'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'|'
+            | b'&'
+            | b'!'
+    )
+}
+
+/// Forward-lex `b` (`inner_q` between two `"`) from byte 0 so nested/multi-line `/* ... */`
+/// comments containing `//` on continuation lines never mis-trigger line-comment stripping.
+/// Returns `None` if `b` enters an unclosed `//` or `/*` comment before its end (meaning the
+/// second `"` itself sits inside an outer comment after the first `"` closed an outer string).
+fn strip_comments_from_rust_fragment(b: &[u8]) -> Option<Vec<u8>> {
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut p = 0usize;
+    while p < n {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            p += 2;
+            while p < n && b[p] != b'\n' {
+                p += 1;
+            }
+            if p >= n {
+                return None;
+            }
+            out.push(b'\n');
+            p += 1;
+            continue;
+        }
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+            let end = try_skip_closed_block_comment(b, p)?;
+            out.push(b' ');
+            p = end;
+            continue;
+        }
+        if let Some(end) = try_skip_char_literal_only(b, p) {
+            out.extend_from_slice(&b[p..end]);
+            p = end;
+            continue;
+        }
+        out.push(b[p]);
+        p += 1;
+    }
+    Some(out)
+}
+
+fn strip_trailing_lit_prefix(mut s: &[u8]) -> &[u8] {
+    s = s.trim_ascii_end();
+    let mut hash_trimmed = s;
+    while hash_trimmed.ends_with(b"#") {
+        hash_trimmed = &hash_trimmed[..hash_trimmed.len() - 1];
+    }
+    let had_hashes = hash_trimmed.len() < s.len();
+    let prefixes: &[&[u8]] = if had_hashes {
+        &[b"br", b"cr", b"r"]
+    } else {
+        &[b"br", b"cr", b"b", b"c", b"r"]
+    };
+    for pfx in prefixes {
+        if hash_trimmed.ends_with(pfx) {
+            let rem = hash_trimmed.len() - pfx.len();
+            if rem > 0
+                && !hash_trimmed[rem - 1].is_ascii_alphanumeric()
+                && hash_trimmed[rem - 1] != b'_'
+                && hash_trimmed[rem - 1] != b'\''
+            {
+                return hash_trimmed[..rem].trim_ascii_end();
+            }
+        }
+    }
+    s
+}
+
+fn ends_with_rust_expr_opener(raw_bytes: &[u8]) -> bool {
+    let Some(cleaned) = strip_comments_from_rust_fragment(raw_bytes) else {
+        return true;
+    };
+    let trimmed = strip_trailing_lit_prefix(&cleaned);
+    let Some(&last) = trimmed.last() else {
+        return false;
+    };
+    if trimmed.ends_with(b"..") {
+        return true;
+    }
+    if is_rust_expr_opener_end_byte(last) {
+        if last == b':' && trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == b':' {
+            return false;
+        }
+        if trimmed.len() == 1 && !matches!(last, b',' | b'=' | b'(' | b'[' | b'{') {
+            return false;
+        }
+        return true;
+    }
+    for kw in [
+        b"return".as_slice(),
+        b"break".as_slice(),
+        b"match".as_slice(),
+        b"in".as_slice(),
+        b"if".as_slice(),
+        b"while".as_slice(),
+        b"else".as_slice(),
+        b"let".as_slice(),
+    ] {
+        if trimmed.ends_with(kw) {
+            let prefix_len = trimmed.len() - kw.len();
+            if prefix_len == 0
+                || (!trimmed[prefix_len - 1].is_ascii_alphanumeric()
+                    && trimmed[prefix_len - 1] != b'_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_rust_post_quote_continuation(inner_q: &[u8]) -> bool {
+    let mut s = inner_q;
+    while s.starts_with(b"#") {
+        s = &s[1..];
+    }
+    let trimmed_iq = s.trim_ascii_start();
+    trimmed_iq.first().is_some_and(|&ch| {
+        matches!(
+            ch,
+            b';' | b','
+                | b'.'
+                | b')'
+                | b']'
+                | b'}'
+                | b'{'
+                | b'?'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'%'
+                | b'^'
+                | b'='
+                | b'!'
+                | b'<'
+                | b'>'
+                | b':'
+                | b'&'
+                | b'|'
+                | b'/'
+        )
+    }) || trimmed_iq.starts_with(b"as ")
+        || trimmed_iq.starts_with(b"as\t")
+}
+
+fn is_quote_at_outer_close_pos(b: &[u8], token_start: usize, q_open: usize) -> bool {
+    is_horizontal_line_start(b, q_open)
+        || (b[token_start] == b'"'
+            && q_open > 0
+            && !matches!(
+                b[q_open - 1],
+                b' ' | b'\t' | b'(' | b'[' | b'{' | b'=' | b',' | b';' | b'`'
+            ))
+}
+
+fn is_inner_span_rust_bridge_glue(inner_q: &[u8]) -> bool {
+    if inner_q.starts_with(b"//") || inner_q.starts_with(b"/*") {
+        return false;
+    }
+    let is_multiline = inner_q.contains(&b'\n');
+    (inner_q.starts_with(b";") && inner_q.trim_ascii_end().len() > 1)
+        || (is_multiline && ends_with_rust_expr_opener(inner_q))
+        || (!is_multiline
+            && starts_with_rust_post_quote_continuation(inner_q)
+            && ends_with_rust_expr_opener(inner_q))
+}
+
+fn is_outer_quote_bridge_glue(b: &[u8], token_start: usize, q_open: usize, inner_q: &[u8]) -> bool {
+    is_quote_at_outer_close_pos(b, token_start, q_open) && is_inner_span_rust_bridge_glue(inner_q)
+}
+
+/// Detect when a fake quoted string `q_open..end` (formed by pairing an outer string's closing `"`
+/// with the opening `"` of a subsequent string literal like `"//"`, `" //"`, `"header\n//"`, or `"/*"`)
+/// exposes `//` or `/*` inside that second string literal before its real closing `"`, flipping
+/// quote parity by hiding the second string literal's real closing `"`.
+fn post_quote_exposes_parity_flipping_comment(b: &[u8], after_quote: usize) -> bool {
+    let n = b.len();
+    let mut k = after_quote;
+    while k < n && b[k] != b'\n' {
+        if b[k] == b'\\' {
+            k = (k + 2).min(n);
+            continue;
+        }
+        if b[k] == b'"' {
+            return false;
+        }
+        if b[k] == b'/' && k + 1 < n && b[k + 1] == b'/' {
+            let rest_line = b[k + 2..].split(|&c| c == b'\n').next().unwrap_or(&[]);
+            return rest_line.contains(&b'"');
+        }
+        if b[k] == b'/' && k + 1 < n && b[k + 1] == b'*' {
+            if let Some(ce) = try_skip_closed_block_comment(b, k) {
+                let q_cnt = b[k + 2..ce - 2].iter().filter(|&&c| c == b'"').count();
+                if q_cnt % 2 == 1 {
+                    return true;
+                }
+                k = ce;
+                continue;
+            }
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn section_evidences_stolen_delimiter(
+    slice: &str,
+    rel_end: usize,
+    kind: StreamLiteralKind,
+) -> bool {
+    let b = slice.as_bytes();
+    let n = b.len();
+    if rel_end == 0 || rel_end > n {
+        return false;
+    }
+    let mut p = 0usize;
+    let mut slice_brace_depth = 0usize;
+    let mut matched_stolen_role = false;
+    while p < n {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            let line_cmt_start = p;
+            p += 2;
+            while p < n && b[p] != b'\n' {
+                p += 1;
+            }
+            if kind != StreamLiteralKind::BlockComment && line_cmt_start < rel_end && rel_end <= p {
+                let slice_has_directive = slice.contains("@replace ")
+                    || slice.contains("@replace\t")
+                    || slice.contains("@insert_after ")
+                    || slice.contains("@insert_after\t")
+                    || slice.contains("@file_header ")
+                    || slice.contains("@file_header\t")
+                    || slice.contains("@new_file ")
+                    || slice.contains("@new_file\t");
+                let is_close_on_cmt = (kind == StreamLiteralKind::RawString
+                    && b[rel_end - 1] == b'#'
+                    && is_plausible_post_close_tail(b, rel_end, true))
+                    || (!slice_has_directive
+                        && is_valid_post_string_close_byte(b.get(rel_end).copied())
+                        && has_rust_continuation_on_same_line(b, rel_end));
+                if !is_close_on_cmt {
+                    matched_stolen_role = true;
+                }
+            }
+            continue;
+        }
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+            let Some(end) = try_skip_closed_block_comment(b, p) else {
+                return false;
+            };
+            if kind != StreamLiteralKind::BlockComment && p < rel_end && rel_end <= end {
+                let is_raw_hash_close_in_blk = kind == StreamLiteralKind::RawString
+                    && b[rel_end - 1] == b'#'
+                    && is_plausible_post_close_tail(b, rel_end, true);
+                if !is_raw_hash_close_in_blk {
+                    matched_stolen_role = true;
+                }
+            }
+            p = end;
+            continue;
+        }
+        if b[p] == b'*' && p + 1 < n && b[p + 1] == b'/' {
+            return false;
+        }
+        if let Some(end) = try_skip_char_literal_only(b, p) {
+            if p < rel_end && rel_end <= end {
+                matched_stolen_role = true;
+            }
+            p = end;
+            continue;
+        }
+        if (b[p] == b'r' && p + 1 < n && (b[p + 1] == b'"' || b[p + 1] == b'#'))
+            || ((b[p] == b'b' || b[p] == b'c')
+                && p + 2 < n
+                && b[p + 1] == b'r'
+                && (b[p + 2] == b'"' || b[p + 2] == b'#'))
+        {
+            let mut k = if b[p] == b'r' { p + 1 } else { p + 2 };
+            while k < n && b[k] == b'#' {
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                let Some(end) = try_skip_closed_raw_string(b, p) else {
+                    return false;
+                };
+                if (kind == StreamLiteralKind::RawString && end == rel_end)
+                    || (kind != StreamLiteralKind::RawString && p < rel_end && rel_end <= end)
+                {
+                    matched_stolen_role = true;
+                }
+                p = end;
+                continue;
+            }
+        }
+        if b[p] == b'"' || ((b[p] == b'b' || b[p] == b'c') && p + 1 < n && b[p + 1] == b'"') {
+            let q_open = if b[p] == b'"' { p } else { p + 1 };
+            let Some(end) = try_skip_closed_quoted_string(b, p) else {
+                return false;
+            };
+            let inner_span = &b[q_open + 1..end - 1];
+            if is_inner_span_rust_bridge_glue(inner_span)
+                && post_quote_exposes_parity_flipping_comment(b, end)
+            {
+                return false;
+            }
+            let is_outer_close_bridge = is_outer_quote_bridge_glue(b, p, q_open, inner_span);
+            if (kind == StreamLiteralKind::QuotedString || kind == StreamLiteralKind::RawString)
+                && q_open + 1 == rel_end
+            {
+                if !is_outer_close_bridge {
+                    matched_stolen_role = true;
+                }
+            } else if kind != StreamLiteralKind::QuotedString && q_open < rel_end && rel_end < end {
+                let q1_at_close_pos = is_quote_at_outer_close_pos(b, p, q_open);
+                let q2_ascii_glued = q1_at_close_pos
+                    && b.get(end)
+                        .is_some_and(|&ch| ch == b'"' || ch == b'_' || ch.is_ascii_alphanumeric());
+                let raw_hash_span = &b[q_open + 1..rel_end];
+                let all_hashes =
+                    !raw_hash_span.is_empty() && raw_hash_span.iter().all(|&c| c == b'#');
+                let after_hashes = b.get(rel_end).copied();
+                let is_raw_close_bridge = q2_ascii_glued
+                    || (all_hashes
+                        && matches!(
+                            after_hashes,
+                            None | Some(
+                                b';' | b','
+                                    | b'.'
+                                    | b')'
+                                    | b']'
+                                    | b'}'
+                                    | b'?'
+                                    | b' '
+                                    | b'\t'
+                                    | b'\n'
+                                    | b'\r'
+                                    | b'+'
+                                    | b'='
+                                    | b'!'
+                                    | b'&'
+                                    | b'|'
+                                    | b'/'
+                            )
+                        ));
+                if !inner_span.contains(&b'\n') && !is_raw_close_bridge {
+                    matched_stolen_role = true;
+                }
+            }
+            p = end;
+            continue;
+        }
+        if b[p] == b'{' {
+            slice_brace_depth += 1;
+            p += 1;
+            continue;
+        }
+        if b[p] == b'}' {
+            if slice_brace_depth == 0 {
+                return false;
+            }
+            slice_brace_depth -= 1;
+            p += 1;
+            continue;
+        }
+        p = advance_one_utf8_char(slice, p);
+    }
+    matched_stolen_role
+}
+
+/// Check whether `slice` (`cand_agent..next_agent`) is a self-contained, lexically and
+/// brace-balanced standalone `@agent` section with at least one valid patch directive and zero
+/// leaked outer closing braces or parity-flipping fake-comment string bridges.
+fn is_clean_bridged_agent_section(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let n = b.len();
+    let mut p = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pending_directive_open = false;
+    let mut in_directive_body = false;
+    let mut saw_closed_directive = false;
+    while p < n {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            p += 2;
+            while p < n && b[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+            let Some(end) = try_skip_closed_block_comment(b, p) else {
+                return false;
+            };
+            p = end;
+            continue;
+        }
+        if b[p] == b'*' && p + 1 < n && b[p + 1] == b'/' {
+            return false;
+        }
+        if let Some(end) = try_skip_char_literal_only(b, p) {
+            p = end;
+            continue;
+        }
+        if (b[p] == b'r' && p + 1 < n && (b[p + 1] == b'"' || b[p + 1] == b'#'))
+            || ((b[p] == b'b' || b[p] == b'c')
+                && p + 2 < n
+                && b[p + 1] == b'r'
+                && (b[p + 2] == b'"' || b[p + 2] == b'#'))
+        {
+            let mut k = if b[p] == b'r' { p + 1 } else { p + 2 };
+            while k < n && b[k] == b'#' {
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                let Some(end) = try_skip_closed_raw_string(b, p) else {
+                    return false;
+                };
+                p = end;
+                continue;
+            }
+        }
+        if b[p] == b'"' || ((b[p] == b'b' || b[p] == b'c') && p + 1 < n && b[p + 1] == b'"') {
+            let q_open = if b[p] == b'"' { p } else { p + 1 };
+            let Some(end) = try_skip_closed_quoted_string(b, p) else {
+                return false;
+            };
+            let inner_span = &b[q_open + 1..end - 1];
+            if is_inner_span_rust_bridge_glue(inner_span)
+                && post_quote_exposes_parity_flipping_comment(b, end)
+            {
+                return false;
+            }
+            p = end;
+            continue;
+        }
+        if brace_depth == 0 && b[p] == b'@' && is_stream_patch_directive_at(slice, p).is_some() {
+            pending_directive_open = true;
+        }
+        if b[p] == b'{' {
+            if brace_depth == 0 && pending_directive_open {
+                in_directive_body = true;
+                pending_directive_open = false;
+            }
+            brace_depth += 1;
+            p += 1;
+            continue;
+        }
+        if b[p] == b'}' {
+            if brace_depth == 0 {
+                return false;
+            }
+            brace_depth -= 1;
+            if brace_depth == 0 && in_directive_body {
+                in_directive_body = false;
+                saw_closed_directive = true;
+            }
+            p += 1;
+            continue;
+        }
+        p = advance_one_utf8_char(slice, p);
+    }
+    if brace_depth != 0 || pending_directive_open || !saw_closed_directive {
+        return false;
+    }
+    parse_luna_patches("probe", slice).is_ok()
+}
+
+fn raw_string_opening_hashes(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    if i >= n {
+        return None;
+    }
+    let is_r = b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#');
+    let is_br = (b[i] == b'b' || b[i] == b'c')
+        && i + 2 < n
+        && b[i + 1] == b'r'
+        && (b[i + 2] == b'"' || b[i + 2] == b'#');
+    if !is_r && !is_br {
+        return None;
+    }
+    let mut k = if is_br { i + 2 } else { i + 1 };
+    let mut hashes = 0usize;
+    while k < n && b[k] == b'#' {
+        hashes += 1;
+        k += 1;
+    }
+    if k < n && b[k] == b'"' {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+struct PrefixCodeState {
+    saw_any_code: bool,
+    saw_directive: bool,
+    saw_closed_directive: bool,
+    unclosed_directive_brace: bool,
+    saw_tokens_after_directive_close: bool,
+    code_brace_depth: usize,
+    prev_non_ws: Option<u8>,
+    last_non_ws: Option<u8>,
+    last_word_is_expr_kw: bool,
+    touches_string_prefix: bool,
+}
+
+enum PrefixLexOutcome {
+    InsideInnerRawString {
+        same_line_as_delim: bool,
+    },
+    InsideInnerConstruct {
+        same_line_as_delim: bool,
+    },
+    InLineComment {
+        unclosed_directive_brace: bool,
+        code_brace_depth: usize,
+    },
+    InUnclosedQuotedBeforeRawClose,
+    Code(PrefixCodeState),
+}
+
+/// Lex `raw_stream` from the start of `last_agent`'s body up to `delim_pos` (the start of the
+/// candidate closing delimiter `*/`, `"###`, or `"`) so we can distinguish a genuine outer
+/// closing delimiter from an opening delimiter in a subsequent `@agent` section (even when that
+/// subsequent `@agent` section itself hits EOF inside an unclosed string/comment).
+fn lex_prefix_before_closing_delim(
+    raw_stream: &str,
+    last_agent: usize,
+    delim_pos: usize,
+    kind: StreamLiteralKind,
+    allow_backslash_escapes: bool,
+) -> PrefixLexOutcome {
+    let Some((_, body_start)) = match_valid_agent_header_at(raw_stream, last_agent) else {
+        return PrefixLexOutcome::InsideInnerConstruct {
+            same_line_as_delim: true,
+        };
+    };
+    if body_start > delim_pos {
+        return PrefixLexOutcome::InsideInnerConstruct {
+            same_line_as_delim: true,
+        };
+    }
+    let full_b = raw_stream.as_bytes();
+    let sub = &raw_stream[body_start..delim_pos];
+    let b = sub.as_bytes();
+    let m = b.len();
+
+    let mut p = 0usize;
+    let mut saw_any_code = false;
+    let mut saw_directive = false;
+    let mut saw_closed_directive = false;
+    let mut saw_tokens_after_directive_close = false;
+    let mut code_brace_depth = 0usize;
+    let mut pending_directive_open = false;
+    let mut directive_brace_depths: Vec<usize> = Vec::new();
+    let mut prev_non_ws: Option<u8> = None;
+    let mut last_non_ws: Option<u8> = None;
+    let mut last_word_is_expr_kw = false;
+    let mut touches_string_prefix = false;
+
+    while p < m {
+        if b[p].is_ascii_whitespace() {
+            p += 1;
+            continue;
+        }
+        if b[p] >= 0x80 && sub[p..].chars().next().is_some_and(char::is_whitespace) {
+            p = advance_one_utf8_char(sub, p);
+            continue;
+        }
+        if b[p] == b'/' && p + 1 < m && b[p + 1] == b'/' {
+            if let Some(rel_nl) = b[p + 2..m].iter().position(|&ch| ch == b'\n') {
+                p = p + 2 + rel_nl + 1;
+                continue;
+            }
+            return PrefixLexOutcome::InLineComment {
+                unclosed_directive_brace: !directive_brace_depths.is_empty(),
+                code_brace_depth,
+            };
+        }
+        if b[p] == b'/' && p + 1 < m && b[p + 1] == b'*' {
+            let Some(end) = try_skip_closed_block_comment(b, p) else {
+                return PrefixLexOutcome::InsideInnerConstruct {
+                    same_line_as_delim: !b[p..m].contains(&b'\n'),
+                };
+            };
+            p = end;
+            continue;
+        }
+        if allow_backslash_escapes && b[p] == b'\\' {
+            if p + 1 >= m {
+                return PrefixLexOutcome::InsideInnerConstruct {
+                    same_line_as_delim: true,
+                };
+            }
+            if b[p + 1] == b'\n' {
+                p += 2;
+                continue;
+            }
+            if b[p + 1] == b'\r' && p + 2 < m && b[p + 2] == b'\n' {
+                p += 3;
+                continue;
+            }
+            let next_p = advance_one_utf8_char(sub, p + 1);
+            saw_any_code = true;
+            prev_non_ws = last_non_ws;
+            last_non_ws = Some(b[next_p - 1]);
+            last_word_is_expr_kw = false;
+            p = next_p;
+            continue;
+        }
+        let full_pos = body_start + p;
+        if let Some(full_end) = try_skip_char_literal_only(full_b, full_pos) {
+            if full_end > delim_pos {
+                return PrefixLexOutcome::InsideInnerConstruct {
+                    same_line_as_delim: true,
+                };
+            }
+            saw_any_code = true;
+            prev_non_ws = last_non_ws;
+            last_non_ws = Some(b'\'');
+            last_word_is_expr_kw = false;
+            p = full_end - body_start;
+            continue;
+        }
+        if raw_string_opening_hashes(full_b, full_pos).is_some() {
+            let mut q = if full_b[full_pos] == b'r' {
+                full_pos + 1
+            } else {
+                full_pos + 2
+            };
+            while q < full_b.len() && full_b[q] == b'#' {
+                q += 1;
+            }
+            let after_double_colon = last_non_ws == Some(b':') && prev_non_ws == Some(b':');
+            if q == delim_pos && !after_double_colon {
+                return PrefixLexOutcome::InsideInnerRawString {
+                    same_line_as_delim: true,
+                };
+            }
+            if q < delim_pos {
+                let Some(end_sub) = try_skip_closed_raw_string(b, p) else {
+                    return PrefixLexOutcome::InsideInnerRawString {
+                        same_line_as_delim: !b[p..m].contains(&b'\n'),
+                    };
+                };
+                saw_any_code = true;
+                prev_non_ws = last_non_ws;
+                last_non_ws = Some(b'"');
+                last_word_is_expr_kw = false;
+                p = end_sub;
+                continue;
+            }
+        }
+        if b[p] == b'"' || ((b[p] == b'b' || b[p] == b'c') && p + 1 < m && b[p + 1] == b'"') {
+            match try_skip_closed_quoted_string(b, p) {
+                Some(end_sub) => {
+                    saw_any_code = true;
+                    prev_non_ws = last_non_ws;
+                    last_non_ws = Some(b'"');
+                    last_word_is_expr_kw = false;
+                    p = end_sub;
+                    continue;
+                }
+                None => {
+                    return if kind == StreamLiteralKind::RawString {
+                        PrefixLexOutcome::InUnclosedQuotedBeforeRawClose
+                    } else {
+                        PrefixLexOutcome::InsideInnerConstruct {
+                            same_line_as_delim: !b[p..m].contains(&b'\n'),
+                        }
+                    };
+                }
+            }
+        }
+        if b[p] == b'@' && is_stream_patch_directive_at(sub, p).is_some() {
+            saw_directive = true;
+            pending_directive_open = true;
+            saw_tokens_after_directive_close = false;
+        }
+        if b[p] == b'{' {
+            code_brace_depth += 1;
+            if pending_directive_open {
+                directive_brace_depths.push(code_brace_depth);
+                pending_directive_open = false;
+            }
+            saw_any_code = true;
+            prev_non_ws = last_non_ws;
+            last_non_ws = Some(b'{');
+            last_word_is_expr_kw = false;
+            p += 1;
+            continue;
+        }
+        if b[p] == b'}' {
+            let closed_outermost_dir = if directive_brace_depths.last() == Some(&code_brace_depth) {
+                directive_brace_depths.pop();
+                directive_brace_depths.is_empty()
+            } else {
+                false
+            };
+            code_brace_depth = code_brace_depth.saturating_sub(1);
+            if closed_outermost_dir {
+                saw_closed_directive = true;
+                saw_tokens_after_directive_close = false;
+            }
+            saw_any_code = true;
+            prev_non_ws = last_non_ws;
+            last_non_ws = Some(b'}');
+            last_word_is_expr_kw = false;
+            p += 1;
+            continue;
+        }
+        if saw_closed_directive && directive_brace_depths.is_empty() && !pending_directive_open {
+            saw_tokens_after_directive_close = true;
+        }
+        if let Some((id_end, word, is_raw_ident)) = scan_rust_ident_token(sub, p) {
+            let after_double_colon = last_non_ws == Some(b':') && prev_non_ws == Some(b':');
+            if !is_raw_ident
+                && id_end == m
+                && matches!(word, "b" | "c" | "r" | "br" | "cr")
+                && !after_double_colon
+            {
+                touches_string_prefix = true;
+            }
+            saw_any_code = true;
+            prev_non_ws = last_non_ws;
+            last_non_ws = Some(b[id_end - 1]);
+            last_word_is_expr_kw = matches!(
+                word,
+                "return" | "break" | "match" | "in" | "if" | "while" | "else"
+            );
+            p = id_end;
+            continue;
+        }
+        let next_p = advance_one_utf8_char(sub, p);
+        saw_any_code = true;
+        prev_non_ws = last_non_ws;
+        last_non_ws = Some(b[p]);
+        last_word_is_expr_kw = false;
+        p = next_p;
+    }
+
+    PrefixLexOutcome::Code(PrefixCodeState {
+        saw_any_code,
+        saw_directive,
+        saw_closed_directive,
+        unclosed_directive_brace: !directive_brace_depths.is_empty(),
+        saw_tokens_after_directive_close,
+        code_brace_depth,
+        prev_non_ws,
+        last_non_ws,
+        last_word_is_expr_kw,
+        touches_string_prefix,
+    })
+}
+
+fn is_valid_post_string_close_byte(b_opt: Option<u8>) -> bool {
+    match b_opt {
+        None => true,
+        Some(ch) => {
+            !matches!(ch, b'"' | b'\'' | b'_' | b'\\') && !ch.is_ascii_alphanumeric() && ch < 0x80
+        }
+    }
+}
+
+fn has_rust_continuation_on_same_line(bytes: &[u8], mut k: usize) -> bool {
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    let Some(&ch) = bytes.get(k) else {
+        return false;
+    };
+    if matches!(
+        ch,
+        b';' | b','
+            | b')'
+            | b']'
+            | b'}'
+            | b'.'
+            | b'?'
+            | b'+'
+            | b'='
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'/'
+            | b':'
+            | b'<'
+            | b'>'
+    ) {
+        return true;
+    }
+    bytes[k..].starts_with(b"as ") || bytes[k..].starts_with(b"as\t")
+}
+
+fn is_rest_of_line_blank(bytes: &[u8], mut k: usize) -> bool {
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    matches!(bytes.get(k).copied(), None | Some(b'\n' | b'\r'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_string_close_in_code_state(
+    raw_stream: &str,
+    delim_pos: usize,
+    end: usize,
+    sec_end: usize,
+    outer_is_balanced: bool,
+    has_clean_outer: bool,
+    is_hashed_raw: bool,
+    st: &PrefixCodeState,
+) -> bool {
+    let bytes = raw_stream.as_bytes();
+    let post_byte = bytes.get(end).copied();
+    if st.touches_string_prefix || !is_valid_post_string_close_byte(post_byte) {
+        return false;
+    }
+    let is_line_start = is_horizontal_line_start(bytes, delim_pos);
+    let in_open_dir = st.unclosed_directive_brace;
+    let has_same_line_cont = has_rust_continuation_on_same_line(bytes, end);
+    let tail_after = raw_stream
+        .get(end..sec_end)
+        .map_or("", str::trim_ascii_start);
+    let has_next_line_cont = has_rust_continuation_on_same_line(tail_after.as_bytes(), 0);
+    let is_single_colon = st.last_non_ws == Some(b':') && st.prev_non_ws != Some(b':');
+    let raw_expr_open = st.last_word_is_expr_kw
+        || is_single_colon
+        || matches!(
+            st.last_non_ws,
+            Some(b'=' | b'(' | b'[' | b',' | b'>' | b'<' | b'+' | b'-' | b'*' | b'|' | b'&')
+        );
+    let is_non_brace_expr_open =
+        (in_open_dir || (!outer_is_balanced && !has_same_line_cont)) && raw_expr_open;
+
+    if matches!(post_byte, Some(b' ' | b'\t'))
+        && !is_rest_of_line_blank(bytes, end)
+        && !has_same_line_cont
+    {
+        return false;
+    }
+
+    if in_open_dir {
+        if is_non_brace_expr_open || st.code_brace_depth >= 2 {
+            return false;
+        }
+        if is_line_start && !is_hashed_raw && !has_same_line_cont {
+            return false;
+        }
+        if !is_line_start
+            && !is_hashed_raw
+            && !has_same_line_cont
+            && (st.last_non_ws == Some(b'{')
+                || (delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t')))
+        {
+            return false;
+        }
+    } else if is_non_brace_expr_open {
+        return false;
+    }
+
+    if !outer_is_balanced
+        && has_clean_outer
+        && sec_end == bytes.len()
+        && tail_after.is_empty()
+        && !has_same_line_cont
+    {
+        return false;
+    }
+
+    if is_line_start && !outer_is_balanced && !in_open_dir && !has_same_line_cont {
+        if st.saw_tokens_after_directive_close {
+            return false;
+        }
+        if st.saw_closed_directive
+            && tail_after.is_empty()
+            && (sec_end == bytes.len() || has_clean_outer)
+        {
+            return false;
+        }
+    }
+
+    if is_hashed_raw && is_line_start {
+        return true;
+    }
+
+    if is_line_start
+        && matches!(
+            post_byte,
+            Some(b';' | b',' | b')' | b']' | b'}' | b'.' | b'?')
+        )
+    {
+        return outer_is_balanced
+            || st.saw_any_code
+            || matches!(post_byte, Some(b';' | b',' | b')' | b']'));
+    }
+
+    if is_line_start {
+        (outer_is_balanced || st.saw_directive)
+            && (has_same_line_cont || is_rest_of_line_blank(bytes, end))
+    } else if delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t') {
+        has_same_line_cont
+            || (outer_is_balanced && !in_open_dir && is_rest_of_line_blank(bytes, end))
+    } else {
+        !(!outer_is_balanced
+            && !has_same_line_cont
+            && tail_after.is_empty()
+            && ((!in_open_dir && st.saw_tokens_after_directive_close && sec_end == bytes.len())
+                || (has_clean_outer && !has_next_line_cont)))
+    }
+}
+
+fn is_plausible_post_close_tail(bytes: &[u8], end: usize, outer_is_balanced: bool) -> bool {
+    let post_byte = bytes.get(end).copied();
+    if !is_valid_post_string_close_byte(post_byte) {
+        return false;
+    }
+    let has_cont = has_rust_continuation_on_same_line(bytes, end);
+    let rest_blank = is_rest_of_line_blank(bytes, end);
+    if matches!(post_byte, Some(b' ' | b'\t')) && !rest_blank && !has_cont {
+        return false;
+    }
+    has_cont || (outer_is_balanced && rest_blank)
+}
+
+/// Verify whether the closing delimiter of `p..end` at `end` structurally terminates an outer
+/// comment/raw-string/quoted-string started at `p` (as opposed to opening a new literal or sitting
+/// inside a comment/literal of `last_agent`).
+#[allow(clippy::too_many_arguments)]
+fn span_closes_outer_literal(
+    raw_stream: &str,
+    p: usize,
+    end: usize,
+    sec_end: usize,
+    last_agent: usize,
+    outer_is_balanced: bool,
+    has_clean_outer: bool,
+    kind: StreamLiteralKind,
+) -> bool {
+    let bytes = raw_stream.as_bytes();
+    match kind {
+        StreamLiteralKind::BlockComment => {
+            if end < last_agent + 2 || bytes[end - 2] != b'*' || bytes[end - 1] != b'/' {
+                return false;
+            }
+            match lex_prefix_before_closing_delim(raw_stream, last_agent, end - 2, kind, false) {
+                PrefixLexOutcome::InsideInnerRawString { same_line_as_delim }
+                | PrefixLexOutcome::InsideInnerConstruct { same_line_as_delim } => {
+                    !same_line_as_delim
+                }
+                PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
+                PrefixLexOutcome::InLineComment {
+                    unclosed_directive_brace,
+                    code_brace_depth,
+                } => outer_is_balanced || !(unclosed_directive_brace && code_brace_depth >= 2),
+                PrefixLexOutcome::Code(_) => true,
+            }
+        }
+        StreamLiteralKind::RawString => {
+            let hashes = raw_string_opening_hashes(bytes, p).unwrap_or(0);
+            let close_len = 1 + hashes;
+            if end < last_agent + close_len {
+                return false;
+            }
+            let delim_pos = end - close_len;
+            let lex_kind = if hashes == 0 {
+                StreamLiteralKind::QuotedString
+            } else {
+                StreamLiteralKind::RawString
+            };
+            match lex_prefix_before_closing_delim(
+                raw_stream, last_agent, delim_pos, lex_kind, false,
+            ) {
+                PrefixLexOutcome::InsideInnerRawString { .. } => false,
+                PrefixLexOutcome::InsideInnerConstruct { .. } => {
+                    hashes >= 1
+                        && outer_is_balanced
+                        && is_plausible_post_close_tail(bytes, end, outer_is_balanced)
+                }
+                PrefixLexOutcome::InLineComment {
+                    unclosed_directive_brace,
+                    code_brace_depth,
+                } => {
+                    is_plausible_post_close_tail(bytes, end, outer_is_balanced)
+                        && !(unclosed_directive_brace
+                            && (code_brace_depth >= 2 || !outer_is_balanced))
+                }
+                PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => {
+                    hashes >= 1
+                        && is_valid_post_string_close_byte(bytes.get(end).copied())
+                        && (is_plausible_post_close_tail(bytes, end, outer_is_balanced)
+                            || (is_horizontal_line_start(bytes, delim_pos)
+                                && is_rest_of_line_blank(bytes, end)))
+                }
+                PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
+                    raw_stream,
+                    delim_pos,
+                    end,
+                    sec_end,
+                    outer_is_balanced,
+                    has_clean_outer,
+                    hashes >= 1,
+                    st,
+                ),
+            }
+        }
+        StreamLiteralKind::QuotedString => {
+            if end <= last_agent || bytes[end - 1] != b'"' {
+                return false;
+            }
+            let delim_pos = end - 1;
+            match lex_prefix_before_closing_delim(
+                raw_stream,
+                last_agent,
+                delim_pos,
+                StreamLiteralKind::QuotedString,
+                true,
+            ) {
+                PrefixLexOutcome::InsideInnerRawString { .. }
+                | PrefixLexOutcome::InsideInnerConstruct { .. }
+                | PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
+                PrefixLexOutcome::InLineComment {
+                    unclosed_directive_brace,
+                    code_brace_depth,
+                } => {
+                    (outer_is_balanced || has_rust_continuation_on_same_line(bytes, end))
+                        && !unclosed_directive_brace
+                        && code_brace_depth == 0
+                        && is_plausible_post_close_tail(bytes, end, outer_is_balanced)
+                }
+                PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
+                    raw_stream,
+                    delim_pos,
+                    end,
+                    sec_end,
+                    outer_is_balanced,
+                    has_clean_outer,
+                    false,
+                    st,
+                ),
+            }
+        }
+    }
+}
+
+fn find_raw_next_agent_header(raw_stream: &str, start: usize) -> usize {
+    let bytes = raw_stream.as_bytes();
+    let n = bytes.len();
+    let mut p = start;
+    while p < n {
+        if bytes[p] == b'@' && match_valid_agent_header_at(raw_stream, p).is_some() {
+            return p;
+        }
+        p = advance_one_utf8_char(raw_stream, p);
+    }
+    n
+}
+
+fn has_unmatched_closing_brace_in_code(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let n = b.len();
+    let mut p = 0usize;
+    let mut depth = 0isize;
+    while p < n {
+        if let Some(next) = try_skip_non_code_token(b, p) {
+            p = next;
+            continue;
+        }
+        if b[p] == b'{' {
+            depth += 1;
+        } else if b[p] == b'}' {
+            depth -= 1;
+            if depth < 0 {
+                return true;
+            }
+        }
+        p = advance_one_utf8_char(slice, p);
+    }
+    false
+}
+
+/// Unified bridge detector for both balanced stream directives (`outer_close_idx = Some(close_idx)`)
+/// and unclosed-brace recovery (`outer_close_idx = None`).
+fn detect_bridged_agent_in_literal_span(
+    raw_stream: &str,
+    p: usize,
+    end: usize,
+    kind: StreamLiteralKind,
+    outer_close_idx: Option<usize>,
+) -> Option<usize> {
+    let bytes = raw_stream.as_bytes();
+    let mut scan = p + 1;
+    let mut outer_agents: Vec<usize> = Vec::new();
+    while scan < end {
+        if bytes[scan] == b'@' && match_valid_agent_header_at(raw_stream, scan).is_some() {
+            outer_agents.push(scan);
+        }
+        scan += 1;
+    }
+    let &last_agent = outer_agents.last()?;
+
+    let mut sec_end = end;
+    while sec_end < bytes.len() {
+        if bytes[sec_end] == b'@' && match_valid_agent_header_at(raw_stream, sec_end).is_some() {
+            break;
+        }
+        sec_end = advance_one_utf8_char(raw_stream, sec_end);
+    }
+
+    let first_clean_outer = (0..outer_agents.len()).find_map(|idx| {
+        let c_start = outer_agents[idx];
+        let c_end = if idx + 1 < outer_agents.len() {
+            agents_next(&outer_agents, idx, sec_end)
+        } else {
+            sec_end
+        };
+        is_clean_bridged_agent_section(&raw_stream[c_start..c_end]).then_some(c_start)
+    });
+
+    if outer_close_idx.is_some() && first_clean_outer.is_none() {
+        return None;
+    }
+    let rescued_target = first_clean_outer.unwrap_or(outer_agents[0]);
+
+    let last_slice = &raw_stream[last_agent..sec_end];
+    if section_evidences_stolen_delimiter(last_slice, end - last_agent, kind) {
+        return Some(rescued_target);
+    }
+
+    if is_clean_bridged_agent_section(last_slice) {
+        let mut cur = last_agent;
+        while cur < end {
+            if bytes[cur] == b'@' {
+                if let Some((_dk, kw_len)) = is_stream_patch_directive_at(raw_stream, cur) {
+                    let hdr = cur + kw_len;
+                    if let Some(rel_open) = raw_stream[hdr..end].find('{') {
+                        let g_open = hdr + rel_open;
+                        if let Some(g_close) = find_matching_brace(raw_stream, g_open) {
+                            let stole_outer_close = outer_close_idx.is_some_and(|oc| {
+                                g_close == oc
+                                    && end <= oc
+                                    && !has_unmatched_closing_brace_in_code(&raw_stream[end..oc])
+                            });
+                            if g_close >= end && !stole_outer_close {
+                                return Some(rescued_target);
+                            }
+                            cur = g_close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            cur = advance_one_utf8_char(raw_stream, cur);
+        }
+    }
+
+    if !span_closes_outer_literal(
+        raw_stream,
+        p,
+        end,
+        sec_end,
+        last_agent,
+        outer_close_idx.is_some(),
+        first_clean_outer.is_some(),
+        kind,
+    ) {
+        return Some(rescued_target);
+    }
+
+    None
+}
+
+#[inline]
+fn agents_next(agents: &[usize], idx: usize, fallback: usize) -> usize {
+    agents.get(idx + 1).copied().unwrap_or(fallback)
+}
+
+fn check_closed_literal_span_for_recovery(
+    raw_stream: &str,
+    p: usize,
+    end: usize,
+    kind: StreamLiteralKind,
+) -> Result<(), usize> {
+    match detect_bridged_agent_in_literal_span(raw_stream, p, end, kind, None) {
+        Some(rescued) => Err(rescued),
+        None => Ok(()),
+    }
+}
+
+fn literal_bridged_real_agent_in_balanced_stream(
+    s: &str,
+    lit_start: usize,
+    lit_end: usize,
+    kind: StreamLiteralKind,
+    close_idx: usize,
+) -> bool {
+    detect_bridged_agent_in_literal_span(s, lit_start, lit_end, kind, Some(close_idx)).is_some()
+}
+
+/// Brace matcher for top-level stream directives in `parse_luna_response_stream`.
+fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usize> {
+    let close_idx = find_matching_brace(s, open_brace_idx)?;
+    let b = s.as_bytes();
+    let mut i = open_brace_idx + 1;
+    while i < close_idx {
+        if b[i] == b'/' && i + 1 < close_idx && b[i + 1] == b'/' {
+            i += 2;
+            while i < close_idx && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < close_idx && b[i + 1] == b'*' {
+            let end = try_skip_closed_block_comment(b, i)?;
+            if literal_bridged_real_agent_in_balanced_stream(
+                s,
+                i,
+                end,
+                StreamLiteralKind::BlockComment,
+                close_idx,
+            ) {
+                return None;
+            }
+            i = end;
+            continue;
+        }
+        if let Some(end) = try_skip_char_literal_only(b, i) {
+            i = end;
+            continue;
+        }
+        if (b[i] == b'r' && i + 1 < close_idx && (b[i + 1] == b'"' || b[i + 1] == b'#'))
+            || ((b[i] == b'b' || b[i] == b'c')
+                && i + 2 < close_idx
+                && b[i + 1] == b'r'
+                && (b[i + 2] == b'"' || b[i + 2] == b'#'))
+        {
+            let mut k = if b[i] == b'r' { i + 1 } else { i + 2 };
+            while k < close_idx && b[k] == b'#' {
+                k += 1;
+            }
+            if k < close_idx && b[k] == b'"' {
+                let end = try_skip_closed_raw_string(b, i)?;
+                if literal_bridged_real_agent_in_balanced_stream(
+                    s,
+                    i,
+                    end,
+                    StreamLiteralKind::RawString,
+                    close_idx,
+                ) {
+                    return None;
+                }
+                i = end;
+                continue;
+            }
+        }
+        if b[i] == b'"' || ((b[i] == b'b' || b[i] == b'c') && i + 1 < close_idx && b[i + 1] == b'"')
+        {
+            let end = try_skip_closed_quoted_string(b, i)?;
+            if literal_bridged_real_agent_in_balanced_stream(
+                s,
+                i,
+                end,
+                StreamLiteralKind::QuotedString,
+                close_idx,
+            ) {
+                return None;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    Some(close_idx)
+}
+
+/// Recovery scan used ONLY when `find_matching_brace_for_stream` returned `None` (an agent left an
+/// unclosed `{` block). Skips closed comments/strings belonging to the broken agent, and jumps
+/// directly to the rescued `@agent` boundary as soon as an unterminated literal is encountered
+/// (never re-lexing subsequent lines of an unterminated multi-line literal as Rust code).
+fn find_next_agent_header_for_unclosed_recovery(raw_stream: &str, start: usize) -> usize {
+    let bytes = raw_stream.as_bytes();
+    let n = bytes.len();
+    let mut p = start;
+    while p < n {
+        if bytes[p] == b'@' && match_valid_agent_header_at(raw_stream, p).is_some() {
+            return p;
+        }
+        if bytes[p] == b'/' && p + 1 < n && bytes[p + 1] == b'/' {
+            p += 2;
+            while p < n && bytes[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+        if bytes[p] == b'/' && p + 1 < n && bytes[p + 1] == b'*' {
+            match try_skip_closed_block_comment(bytes, p) {
+                Some(end) => match check_closed_literal_span_for_recovery(
+                    raw_stream,
+                    p,
+                    end,
+                    StreamLiteralKind::BlockComment,
+                ) {
+                    Ok(()) => {
+                        p = end;
+                        continue;
+                    }
+                    Err(rescued) => return rescued,
+                },
+                None => return find_raw_next_agent_header(raw_stream, p + 2),
+            }
+        }
+        if let Some(end) = try_skip_char_literal_only(bytes, p) {
+            p = end;
+            continue;
+        }
+        if (bytes[p] == b'r' && p + 1 < n && (bytes[p + 1] == b'"' || bytes[p + 1] == b'#'))
+            || ((bytes[p] == b'b' || bytes[p] == b'c')
+                && p + 2 < n
+                && bytes[p + 1] == b'r'
+                && (bytes[p + 2] == b'"' || bytes[p + 2] == b'#'))
+        {
+            let mut k = if bytes[p] == b'r' { p + 1 } else { p + 2 };
+            while k < n && bytes[k] == b'#' {
+                k += 1;
+            }
+            if k < n && bytes[k] == b'"' {
+                match try_skip_closed_raw_string(bytes, p) {
+                    Some(end) => match check_closed_literal_span_for_recovery(
+                        raw_stream,
+                        p,
+                        end,
+                        StreamLiteralKind::RawString,
+                    ) {
+                        Ok(()) => {
+                            p = end;
+                            continue;
+                        }
+                        Err(rescued) => return rescued,
+                    },
+                    None => return find_raw_next_agent_header(raw_stream, k + 1),
+                }
+            }
+        }
+        if bytes[p] == b'"'
+            || ((bytes[p] == b'b' || bytes[p] == b'c') && p + 1 < n && bytes[p + 1] == b'"')
+        {
+            let q_len = if bytes[p] == b'"' { 1 } else { 2 };
+            match try_skip_closed_quoted_string(bytes, p) {
+                Some(end) => match check_closed_literal_span_for_recovery(
+                    raw_stream,
+                    p,
+                    end,
+                    StreamLiteralKind::QuotedString,
+                ) {
+                    Ok(()) => {
+                        p = end;
+                        continue;
+                    }
+                    Err(rescued) => return rescued,
+                },
+                None => return find_raw_next_agent_header(raw_stream, p + q_len),
+            }
+        }
+        p = advance_one_utf8_char(raw_stream, p);
+    }
+    n
+}
+
+/// Parse a raw multi-agent `@luna` stream (or JSON responses array/object) from `--stdin` or MCP
+/// `raw_stream` into ordered [`BlitzResponseInput`] items without requiring JSON string escaping.
+///
+/// Recognizes optional top-level `@agent <agent_id>` section headers strictly outside `{ ... }`
+/// patch bodies (so `@agent` inside balanced Rust string literals, comments, or function bodies
+/// never splits a patch), defaulting to `default_agent_id` before any `@agent` header appears.
+/// Agent-attributable malformed directives (such as a missing or unclosed `{`) are preserved in
+/// that agent's `raw_text` entry so `run_blitz` can isolate just the faulty agent under `--partial`
+/// while still promoting healthy agents (or fail closed under `--no-partial`).
+pub fn parse_luna_response_stream(
+    raw_stream: &str,
+    default_agent_id: &str,
+) -> Result<Vec<BlitzResponseInput>, String> {
+    let trimmed_all = raw_stream.trim();
+    if trimmed_all.is_empty() {
+        return Err("empty blitz input stream".to_string());
+    }
+    if trimmed_all.starts_with('[') || trimmed_all.starts_with('{') {
+        let val = JsonVal::parse(trimmed_all)
+            .map_err(|e| format!("invalid JSON in blitz stream: {e}"))?;
+        let arr = val
+            .as_arr()
+            .or_else(|| val.get("responses").and_then(JsonVal::as_arr))
+            .ok_or("JSON blitz stream must be an array or object with `responses` array")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let agent_id = item
+                .get_str("agent_id")
+                .ok_or("missing `agent_id` in JSON stream")?
+                .to_string();
+            let raw_text = item
+                .get_str("raw_text")
+                .or_else(|| item.get_str("patch"))
+                .ok_or("missing `raw_text` in JSON stream")?
+                .to_string();
+            out.push(BlitzResponseInput { agent_id, raw_text });
+        }
+        return Ok(out);
+    }
+
+    let default_id = validate_stream_agent_id(default_agent_id)?;
+    let bytes = raw_stream.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut current_agent: Option<String> = None;
+    let mut order: Vec<String> = Vec::new();
+    let mut by_agent: BTreeMap<String, String> = BTreeMap::new();
+
+    while i < n {
+        if bytes[i] == b'@' && is_horizontal_line_start(bytes, i) {
+            let tail = &raw_stream[i..];
+            if let Some(after_kw) = tail.strip_prefix("@agent") {
+                if after_kw.is_empty()
+                    || after_kw.starts_with(' ')
+                    || after_kw.starts_with('\t')
+                    || after_kw.starts_with('\r')
+                    || after_kw.starts_with('\n')
+                {
+                    let line_rel_end = after_kw.find('\n').unwrap_or(after_kw.len());
+                    let id_raw = after_kw[..line_rel_end].trim_end_matches('\r').trim();
+                    let aid = validate_stream_agent_id(id_raw)?;
+                    if !by_agent.contains_key(&aid) {
+                        order.push(aid.clone());
+                        by_agent.insert(aid.clone(), String::new());
+                    }
+                    current_agent = Some(aid);
+                    i += 6 + line_rel_end;
+                    if i < n && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'@' {
+            if let Some((_kind, kw_len)) = is_stream_patch_directive_at(raw_stream, i) {
+                let aid = current_agent.clone().unwrap_or_else(|| default_id.clone());
+                let header_start = i + kw_len;
+                // Search for `{` before any subsequent line-start `@agent` or patch directive.
+                let mut probe = header_start;
+                let mut found_open: Option<usize> = None;
+                let mut boundary_idx = n;
+                while probe < n {
+                    if bytes[probe] == b'{' {
+                        found_open = Some(probe);
+                        break;
+                    }
+                    if bytes[probe] == b'@' && is_horizontal_line_start(bytes, probe) {
+                        let is_agent_hdr =
+                            raw_stream[probe..]
+                                .strip_prefix("@agent")
+                                .is_some_and(|rest| {
+                                    rest.is_empty()
+                                        || rest.starts_with(' ')
+                                        || rest.starts_with('\t')
+                                        || rest.starts_with('\r')
+                                        || rest.starts_with('\n')
+                                });
+                        if is_agent_hdr || is_stream_patch_directive_at(raw_stream, probe).is_some()
+                        {
+                            boundary_idx = probe;
+                            break;
+                        }
+                    }
+                    probe += raw_stream
+                        .get(probe..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(1, char::len_utf8);
+                }
+
+                if !by_agent.contains_key(&aid) {
+                    order.push(aid.clone());
+                }
+                let buf = by_agent.entry(aid).or_default();
+                if let Some(open_idx) = found_open {
+                    if let Some(close_idx) = find_matching_brace_for_stream(raw_stream, open_idx) {
+                        buf.push_str(&raw_stream[i..=close_idx]);
+                        buf.push('\n');
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    let cut_idx =
+                        find_next_agent_header_for_unclosed_recovery(raw_stream, open_idx + 1);
+                    buf.push_str(&raw_stream[i..cut_idx]);
+                    buf.push('\n');
+                    i = cut_idx;
+                    continue;
+                } else {
+                    buf.push_str(&raw_stream[i..boundary_idx]);
+                    buf.push('\n');
+                    i = boundary_idx;
+                    continue;
+                }
+            }
+        }
+
+        i += raw_stream
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+    }
+
+    if order.is_empty() {
+        return Err(
+            "blitz stream contained no `@replace`, `@insert_after`, `@file_header`, `@new_file`, or `@agent` directives"
+                .to_string(),
+        );
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|aid| {
+            let raw_text = by_agent.remove(&aid).unwrap_or_default();
+            BlitzResponseInput {
+                agent_id: aid,
+                raw_text,
+            }
+        })
+        .collect())
 }
 
 fn is_case_insensitive_dir(dir: &Path) -> bool {
@@ -3721,6 +5680,714 @@ fn resolve_and_lock_blitz_shared_target_dir(
     Some((verified_dir, lock_guard))
 }
 
+const RMETA_CACHE_STATE_FILENAME: &str = "blitz_rmeta_cache.tsv";
+const RMETA_CACHED_LIB_FILENAME: &str = "libblitz_cached.rmeta";
+
+#[derive(Clone, Debug)]
+struct SavedFastRmetaState {
+    non_main_digest: String,
+    lib_rmeta_sha256: String,
+    bin_verified_lib_rmeta_sha256: String,
+    bin_verified_main_sha256: String,
+    bin_verified_context_digest: String,
+}
+
+struct FastRmetaCleanroomSnapshot {
+    non_main_digest: String,
+    bin_context_digest: String,
+    main_sha256: Option<String>,
+    main_self_contained: bool,
+    can_cache_lib: bool,
+}
+
+/// Query the live `rustc -vV` fingerprint inside `work_dir` (matching `lib_cmd` / `bin_cmd` CWD
+/// and environment so per-directory `rustup` overrides, `rust-toolchain*`, and toolchain upgrades
+/// during long-lived MCP sessions immediately reflect in cache digests).
+fn query_rustc_vv_fingerprint(work_dir: &Path) -> Option<String> {
+    let out = Command::new("rustc")
+        .current_dir(work_dir)
+        .arg("-vV")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut h = Sha256Streamer::new();
+    h.update(&out.stdout);
+    if let Some(boot) = std::env::var_os("RUSTC_BOOTSTRAP") {
+        h.update(b"\0RUSTC_BOOTSTRAP=");
+        h.update(boot.to_string_lossy().as_bytes());
+    }
+    Some(h.finish_hex())
+}
+
+fn skip_rust_ws_and_non_code(src: &str, mut i: usize) -> usize {
+    let b = src.as_bytes();
+    let n = b.len();
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b[i] >= 0x80 {
+            if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+                if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        // Only skip comments here (never skip string literals when peeking syntax tokens!).
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            if let Some(next) = try_skip_non_code_token(b, i) {
+                i = next;
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+fn is_rust_ident_start_char(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphabetic() || (ch > '\x7f' && !ch.is_whitespace())
+}
+
+fn is_rust_ident_continue_char(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphanumeric() || (ch > '\x7f' && !ch.is_whitespace())
+}
+
+/// Scan a full Rust identifier (ASCII or Unicode, with optional `r#` raw prefix) starting at a
+/// valid UTF-8 byte boundary `i`. Returns `(end_byte_idx, ident_without_raw_prefix, is_raw_ident)`.
+fn scan_rust_ident_token(src: &str, i: usize) -> Option<(usize, &str, bool)> {
+    let rest = src.get(i..)?;
+    let (is_raw, ident_offset) = if let Some(after_raw) = rest.strip_prefix("r#") {
+        let first = after_raw.chars().next()?;
+        if !is_rust_ident_start_char(first) {
+            return None;
+        }
+        (true, i + 2)
+    } else {
+        let first = rest.chars().next()?;
+        if !is_rust_ident_start_char(first) {
+            return None;
+        }
+        (false, i)
+    };
+    let mut len = 0usize;
+    for ch in src[ident_offset..].chars() {
+        if is_rust_ident_continue_char(ch) {
+            len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    let end = ident_offset + len;
+    Some((end, &src[ident_offset..end], is_raw))
+}
+
+fn advance_one_utf8_char(src: &str, i: usize) -> usize {
+    i + src
+        .get(i..)
+        .and_then(|s| s.chars().next())
+        .map_or(1, char::len_utf8)
+}
+
+fn attr_contains_ident_token(attr_src: &str, target_ident: &str) -> bool {
+    let b = attr_src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if let Some((end, ident, _is_raw)) = scan_rust_ident_token(attr_src, i) {
+            if ident == target_ident {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        i = advance_one_utf8_char(attr_src, i);
+    }
+    false
+}
+
+/// Resolve a plain unescaped relative string literal `"..."` inside `include*!(...)` against
+/// `caller_rel_file`'s parent directory within `cleanroom_dir`. Rejects raw/escaped/absolute/drive
+/// paths or `..` traversal escaping `cleanroom_dir`.
+fn resolve_cleanroom_include_rel_path(caller_rel_file: &str, raw_lit: &str) -> Option<String> {
+    if raw_lit.len() < 2 || !raw_lit.starts_with('"') || !raw_lit.ends_with('"') {
+        return None;
+    }
+    let inner = &raw_lit[1..raw_lit.len() - 1];
+    if inner.is_empty()
+        || inner.contains('\\')
+        || inner.contains(':')
+        || inner.contains('\0')
+        || inner.starts_with('/')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = match caller_rel_file.rsplit_once('/') {
+        Some((dir_part, _)) if !dir_part.is_empty() => dir_part.split('/').collect(),
+        _ => Vec::new(),
+    };
+    for seg in inner.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Verify that `src` has well-formed comments/literals and that every `env!` / `option_env!`
+/// invocation only reads `CARGO_PKG_VERSION` or `CARGO_PKG_NAME` (and `env` is not aliased via `as`).
+fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
+    if crate::verify::try_rust_semantic_fingerprint_hex(src).is_none() {
+        return false;
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if let Some((end, ident, _is_raw)) = scan_rust_ident_token(src, i) {
+            i = end;
+            if ident == "option_env" {
+                return false;
+            }
+            if ident == "env" {
+                let bang = skip_rust_ws_and_non_code(src, i);
+                if b.get(bang..bang + 2) == Some(b"as")
+                    && !src
+                        .get(bang + 2..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(is_rust_ident_continue_char)
+                {
+                    return false;
+                }
+                if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
+                    let open_p = skip_rust_ws_and_non_code(src, bang + 1);
+                    if open_p >= n || !matches!(b[open_p], b'(' | b'[' | b'{') {
+                        return false;
+                    }
+                    let close_ch = match b[open_p] {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
+                    let str_start = skip_rust_ws_and_non_code(src, open_p + 1);
+                    let tail_bytes = b.get(str_start..).unwrap_or(&[]);
+                    let after_arg = if tail_bytes.starts_with(b"\"CARGO_PKG_VERSION\"") {
+                        str_start + b"\"CARGO_PKG_VERSION\"".len()
+                    } else if tail_bytes.starts_with(b"\"CARGO_PKG_NAME\"") {
+                        str_start + b"\"CARGO_PKG_NAME\"".len()
+                    } else {
+                        return false;
+                    };
+                    let mut close_p = skip_rust_ws_and_non_code(src, after_arg);
+                    if close_p < n && b[close_p] == b',' {
+                        close_p = skip_rust_ws_and_non_code(src, close_p + 1);
+                    }
+                    if close_p >= n || b[close_p] != close_ch {
+                        return false;
+                    }
+                    i = close_p + 1;
+                }
+            }
+            continue;
+        }
+        i = advance_one_utf8_char(src, i);
+    }
+    true
+}
+
+/// Lexically inspect non-comment, non-string Rust code tokens of a library source file (`rel_file`)
+/// to ensure:
+/// - no `#[macro_export]` or `#[path = ...]` attributes are used,
+/// - `env!` only reads `CARGO_PKG_VERSION`/`CARGO_PKG_NAME` (no `option_env!` or `env as ...`), and
+/// - every `include!` / `include_str!` / `include_bytes!` target is a single relative plain string
+///   literal that resolves strictly inside `tracked_files` (excluding `src/main.rs`), and for
+///   `include!` specifically resolves to a scanned `src/**/*.rs` module.
+fn is_clean_lib_rs_for_rmeta_cache(
+    src: &str,
+    rel_file: &str,
+    tracked_files: &BTreeMap<String, PathBuf>,
+) -> bool {
+    if !uses_only_pkg_meta_env_macros(src) {
+        return false;
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == b'#' {
+            let mut k = skip_rust_ws_and_non_code(src, i + 1);
+            if k < n && b[k] == b'!' {
+                k = skip_rust_ws_and_non_code(src, k + 1);
+            }
+            if k < n && b[k] == b'[' {
+                let attr_start = k + 1;
+                let mut depth = 1usize;
+                let mut p = attr_start;
+                while p < n && depth > 0 {
+                    if let Some(next) = try_skip_non_code_token(b, p) {
+                        p = next;
+                        continue;
+                    }
+                    if b[p] == b'[' {
+                        depth += 1;
+                        p += 1;
+                    } else if b[p] == b']' {
+                        depth -= 1;
+                        p += 1;
+                    } else {
+                        p = advance_one_utf8_char(src, p);
+                    }
+                }
+                if depth != 0 {
+                    return false;
+                }
+                let attr_inner = &src[attr_start..p - 1];
+                if attr_contains_ident_token(attr_inner, "macro_export")
+                    || attr_contains_ident_token(attr_inner, "path")
+                {
+                    return false;
+                }
+                // Advance to `attr_start` (not `p`) so macros inside attributes such as
+                // `#![doc = include_str!(...)]` are also inspected and resolved by the outer loop!
+                i = attr_start;
+                continue;
+            }
+        }
+        if let Some((end, ident, _is_raw)) = scan_rust_ident_token(src, i) {
+            i = end;
+            if matches!(ident, "include" | "include_str" | "include_bytes") {
+                let bang = skip_rust_ws_and_non_code(src, i);
+                if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
+                    let open_p = skip_rust_ws_and_non_code(src, bang + 1);
+                    if open_p >= n || !matches!(b[open_p], b'(' | b'[' | b'{') {
+                        return false;
+                    }
+                    let close_ch = match b[open_p] {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
+                    let lit_start = skip_rust_ws_and_non_code(src, open_p + 1);
+                    if lit_start >= n {
+                        return false;
+                    }
+                    let Some(lit_end) = try_skip_non_code_token(b, lit_start) else {
+                        return false;
+                    };
+                    let Some(lit_slice) = src.get(lit_start..lit_end) else {
+                        return false;
+                    };
+                    let Some(resolved) = resolve_cleanroom_include_rel_path(rel_file, lit_slice)
+                    else {
+                        return false;
+                    };
+                    if resolved == "src/main.rs" || !tracked_files.contains_key(&resolved) {
+                        return false;
+                    }
+                    if ident == "include"
+                        && (!resolved.starts_with("src/") || !resolved.ends_with(".rs"))
+                    {
+                        return false;
+                    }
+                    let mut close_p = skip_rust_ws_and_non_code(src, lit_end);
+                    if close_p < n && b[close_p] == b',' {
+                        close_p = skip_rust_ws_and_non_code(src, close_p + 1);
+                    }
+                    if close_p >= n || b[close_p] != close_ch {
+                        return false;
+                    }
+                    i = close_p + 1;
+                }
+            }
+            continue;
+        }
+        i = advance_one_utf8_char(src, i);
+    }
+    true
+}
+
+/// Verify that `src/main.rs` cannot load any external filesystem file beyond `src/main.rs` and
+/// `--extern <pkg>=lib.rmeta` (all `mod` items are inline `mod <ident> { ... }`, no `#[path]` /
+/// `include*!` / `macro_rules!`, and all macro invocations belong to the pure built-in std set).
+fn is_self_contained_bin_root(src: &str) -> bool {
+    if !uses_only_pkg_meta_env_macros(src) {
+        return false;
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == b'#' {
+            let mut k = skip_rust_ws_and_non_code(src, i + 1);
+            if k < n && b[k] == b'!' {
+                k = skip_rust_ws_and_non_code(src, k + 1);
+            }
+            if k < n && b[k] == b'[' {
+                let attr_start = k + 1;
+                let mut depth = 1usize;
+                let mut p = attr_start;
+                while p < n && depth > 0 {
+                    if let Some(next) = try_skip_non_code_token(b, p) {
+                        p = next;
+                        continue;
+                    }
+                    if b[p] == b'[' {
+                        depth += 1;
+                        p += 1;
+                    } else if b[p] == b']' {
+                        depth -= 1;
+                        p += 1;
+                    } else {
+                        p = advance_one_utf8_char(src, p);
+                    }
+                }
+                if depth != 0 {
+                    return false;
+                }
+                let attr_inner = &src[attr_start..p - 1];
+                if attr_contains_ident_token(attr_inner, "path")
+                    || attr_contains_ident_token(attr_inner, "include")
+                    || attr_contains_ident_token(attr_inner, "include_str")
+                    || attr_contains_ident_token(attr_inner, "include_bytes")
+                {
+                    return false;
+                }
+                // Advance to `attr_start` (not `p`) so any macro invocations inside attributes
+                // (e.g. `#![doc = include_str!("../README.md")]` or custom attribute macros) are scanned!
+                i = attr_start;
+                continue;
+            }
+        }
+        if let Some((end, ident, is_raw_ident)) = scan_rust_ident_token(src, i) {
+            i = end;
+            if matches!(
+                ident,
+                "macro_rules" | "include" | "include_str" | "include_bytes"
+            ) {
+                return false;
+            }
+            if !is_raw_ident && ident == "mod" {
+                let k = skip_rust_ws_and_non_code(src, i);
+                let Some((mod_end, _mod_name, _mod_raw)) = scan_rust_ident_token(src, k) else {
+                    return false;
+                };
+                let brace_pos = skip_rust_ws_and_non_code(src, mod_end);
+                if brace_pos >= n || b[brace_pos] != b'{' {
+                    return false;
+                }
+                i = brace_pos + 1;
+                continue;
+            }
+            let is_strict_kw = !is_raw_ident
+                && matches!(
+                    ident,
+                    "as" | "async"
+                        | "await"
+                        | "break"
+                        | "const"
+                        | "continue"
+                        | "crate"
+                        | "dyn"
+                        | "else"
+                        | "enum"
+                        | "extern"
+                        | "false"
+                        | "fn"
+                        | "for"
+                        | "if"
+                        | "impl"
+                        | "in"
+                        | "let"
+                        | "loop"
+                        | "match"
+                        | "mod"
+                        | "move"
+                        | "mut"
+                        | "pub"
+                        | "ref"
+                        | "return"
+                        | "self"
+                        | "Self"
+                        | "static"
+                        | "struct"
+                        | "super"
+                        | "trait"
+                        | "true"
+                        | "type"
+                        | "unsafe"
+                        | "use"
+                        | "where"
+                        | "while"
+                );
+            let bang = skip_rust_ws_and_non_code(src, i);
+            if !is_strict_kw
+                && bang < n
+                && b[bang] == b'!'
+                && (bang + 1 >= n || b[bang + 1] != b'=')
+            {
+                let allowed = matches!(
+                    ident,
+                    "println"
+                        | "eprintln"
+                        | "print"
+                        | "eprint"
+                        | "format"
+                        | "format_args"
+                        | "write"
+                        | "writeln"
+                        | "vec"
+                        | "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "matches"
+                        | "cfg"
+                        | "panic"
+                        | "unreachable"
+                        | "todo"
+                        | "unimplemented"
+                        | "compile_error"
+                        | "concat"
+                        | "stringify"
+                        | "line"
+                        | "column"
+                        | "file"
+                        | "module_path"
+                        | "env"
+                );
+                if !allowed {
+                    return false;
+                }
+            }
+            continue;
+        }
+        i = advance_one_utf8_char(src, i);
+    }
+    true
+}
+
+fn snapshot_cleanroom_for_fast_rmeta(
+    cleanroom_dir: &Path,
+    pkg_name: &str,
+    pkg_ver: &str,
+    pkg_edition: &str,
+) -> Option<FastRmetaCleanroomSnapshot> {
+    let rustc_fp = query_rustc_vv_fingerprint(cleanroom_dir)?;
+    let rel_fb = resolve_cleanroom_fallback_target_rel(cleanroom_dir);
+    let fb_deps_prefix = format!("{rel_fb}/debug/deps");
+
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(cleanroom_dir.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let rd = fs::read_dir(&dir).ok()?;
+        for ent_res in rd {
+            let ent = ent_res.ok()?;
+            let name = ent.file_name();
+            let name_str = name.to_str()?;
+            if name_str == ".git" {
+                continue;
+            }
+            let child_rel = if prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if child_rel == "target/debug/deps"
+                || child_rel.starts_with("target/debug/deps/")
+                || child_rel == fb_deps_prefix
+                || child_rel.starts_with(&format!("{fb_deps_prefix}/"))
+            {
+                continue;
+            }
+            let p = ent.path();
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.is_dir() {
+                stack.push((p, child_rel));
+            } else if meta.is_file() {
+                files.insert(child_rel, p);
+            }
+        }
+    }
+
+    let mut bin_ctx_hasher = Sha256Streamer::new();
+    bin_ctx_hasher.update(b"lunasense_fast_rmeta_bin_ctx_v2\0");
+    bin_ctx_hasher.update(rustc_fp.as_bytes());
+    bin_ctx_hasher.update(b"\0");
+    bin_ctx_hasher.update(&(pkg_name.len() as u64).to_le_bytes());
+    bin_ctx_hasher.update(pkg_name.as_bytes());
+    bin_ctx_hasher.update(&(pkg_ver.len() as u64).to_le_bytes());
+    bin_ctx_hasher.update(pkg_ver.as_bytes());
+    bin_ctx_hasher.update(&(pkg_edition.len() as u64).to_le_bytes());
+    bin_ctx_hasher.update(pkg_edition.as_bytes());
+    let bin_context_digest = bin_ctx_hasher.finish_hex();
+
+    let mut non_main_hasher = Sha256Streamer::new();
+    non_main_hasher.update(b"lunasense_fast_rmeta_v2\0");
+    non_main_hasher.update(bin_context_digest.as_bytes());
+    non_main_hasher.update(b"\0");
+
+    let mut main_sha256: Option<String> = None;
+    let mut main_self_contained = false;
+    let mut can_cache_lib = true;
+
+    for (rel, path) in &files {
+        let f_sha = sha256_file_hex(path).ok()?;
+        if rel == "src/main.rs" {
+            let txt = fs::read_to_string(path).ok()?;
+            main_self_contained = is_self_contained_bin_root(&txt);
+            main_sha256 = Some(f_sha);
+            continue;
+        }
+        non_main_hasher.update(&(rel.len() as u64).to_le_bytes());
+        non_main_hasher.update(rel.as_bytes());
+        non_main_hasher.update(f_sha.as_bytes());
+        non_main_hasher.update(b"\n");
+        if can_cache_lib && rel.starts_with("src/") && rel.ends_with(".rs") {
+            match fs::read_to_string(path) {
+                Ok(rs_txt) => {
+                    if !is_clean_lib_rs_for_rmeta_cache(&rs_txt, rel, &files) {
+                        can_cache_lib = false;
+                    }
+                }
+                Err(_) => {
+                    can_cache_lib = false;
+                }
+            }
+        }
+    }
+
+    Some(FastRmetaCleanroomSnapshot {
+        non_main_digest: non_main_hasher.finish_hex(),
+        bin_context_digest,
+        main_sha256,
+        main_self_contained,
+        can_cache_lib,
+    })
+}
+
+fn load_saved_fast_rmeta_state(base_dir: &Path) -> Option<SavedFastRmetaState> {
+    let p = base_dir.join(RMETA_CACHE_STATE_FILENAME);
+    let m = fs::symlink_metadata(&p).ok()?;
+    if m.file_type().is_symlink() || !m.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&p).ok()?;
+    let line = raw.lines().next()?;
+    let mut cols = line.split('\t');
+    let non_main_digest = cols.next()?.trim().to_string();
+    let lib_rmeta_sha256 = cols.next()?.trim().to_string();
+    let bin_verified_lib_rmeta_sha256 = cols.next()?.trim().to_string();
+    let bin_verified_main_sha256 = cols.next()?.trim().to_string();
+    let bin_verified_context_digest = cols.next()?.trim().to_string();
+    if non_main_digest.len() != 64 || lib_rmeta_sha256.len() != 64 {
+        return None;
+    }
+    Some(SavedFastRmetaState {
+        non_main_digest,
+        lib_rmeta_sha256,
+        bin_verified_lib_rmeta_sha256,
+        bin_verified_main_sha256,
+        bin_verified_context_digest,
+    })
+}
+
+fn save_fast_rmeta_state(
+    base_dir: &Path,
+    active_lib_rmeta: &Path,
+    reused_cached_lib: bool,
+    state: &SavedFastRmetaState,
+) {
+    let cached_rmeta = base_dir.join(RMETA_CACHED_LIB_FILENAME);
+    let state_path = base_dir.join(RMETA_CACHE_STATE_FILENAME);
+    if fs::symlink_metadata(&cached_rmeta).is_ok_and(|m| m.file_type().is_symlink())
+        || fs::symlink_metadata(&state_path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return;
+    }
+    if !reused_cached_lib {
+        let tmp_rmeta = base_dir.join("libblitz_cached.rmeta.tmp");
+        let _ = fs::remove_file(&tmp_rmeta);
+        if fs::copy(active_lib_rmeta, &tmp_rmeta).is_err() {
+            return;
+        }
+        if fs::rename(&tmp_rmeta, &cached_rmeta).is_err() {
+            let _ = fs::remove_file(&cached_rmeta);
+            if fs::rename(&tmp_rmeta, &cached_rmeta).is_err() {
+                let _ = fs::remove_file(&tmp_rmeta);
+                return;
+            }
+        }
+    }
+    let payload = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        state.non_main_digest,
+        state.lib_rmeta_sha256,
+        state.bin_verified_lib_rmeta_sha256,
+        state.bin_verified_main_sha256,
+        state.bin_verified_context_digest
+    );
+    let _ = fs::write(&state_path, payload);
+}
+
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom: &CleanroomGuard,
@@ -3758,42 +6425,40 @@ fn verify_cleanroom(
         let _ = fs::remove_file(lib_rmeta);
         let _ = fs::remove_file(bin_rmeta);
 
-        let mut lib_cmd = Command::new("rustc");
-        lib_cmd
-            .current_dir(cleanroom_dir)
-            .env("CARGO_PKG_VERSION", &pkg_ver)
-            .env("CARGO_PKG_NAME", &pkg_name)
-            .args([
-                "--edition",
-                &pkg_edition,
-                "--crate-type",
-                "lib",
-                "-C",
-                "debuginfo=0",
-                "--emit=metadata",
-                "--error-format=json",
-            ]);
-        if let Some(idir) = incr_ready {
+        let cache_base = if cleanroom.lock_path.is_some() {
+            lib_rmeta.parent()
+        } else {
+            None
+        };
+        let rmeta_snap = cache_base.and_then(|_| {
+            snapshot_cleanroom_for_fast_rmeta(cleanroom_dir, &pkg_name, &pkg_ver, &pkg_edition)
+        });
+        let saved_rmeta_state = cache_base.and_then(load_saved_fast_rmeta_state);
+
+        let mut reused_cached_lib = false;
+        let mut actual_lib_rmeta_sha: Option<String> = None;
+        if let (Some(base_dir), Some(ref snap), Some(ref prev)) =
+            (cache_base, &rmeta_snap, &saved_rmeta_state)
+        {
+            if snap.can_cache_lib && snap.non_main_digest == prev.non_main_digest {
+                let cached_p = base_dir.join(RMETA_CACHED_LIB_FILENAME);
+                if fs::symlink_metadata(&cached_p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    && sha256_file_hex(&cached_p).ok().as_deref()
+                        == Some(prev.lib_rmeta_sha256.as_str())
+                    && fs::copy(&cached_p, lib_rmeta).is_ok()
+                {
+                    reused_cached_lib = true;
+                    actual_lib_rmeta_sha = Some(prev.lib_rmeta_sha256.clone());
+                }
+            }
+        }
+
+        let mut ok = if reused_cached_lib {
+            true
+        } else {
+            let mut lib_cmd = Command::new("rustc");
             lib_cmd
-                .arg("-C")
-                .arg(format!("incremental={}", idir.display()));
-        }
-        let lib_out = lib_cmd
-            .arg("-o")
-            .arg(lib_rmeta)
-            .arg("src/lib.rs")
-            .output()
-            .map_err(|e| format!("failed to run `rustc` on lib.rs: {e}"))?;
-
-        let mut ok = lib_out.status.success();
-        for l in String::from_utf8_lossy(&lib_out.stderr).lines() {
-            diag_lines.push(l.to_string());
-        }
-
-        if ok && cleanroom_dir.join("src/main.rs").is_file() {
-            let extern_arg = format!("{pkg_name}={}", lib_rmeta.display());
-            let mut bin_cmd = Command::new("rustc");
-            bin_cmd
                 .current_dir(cleanroom_dir)
                 .env("CARGO_PKG_VERSION", &pkg_ver)
                 .env("CARGO_PKG_NAME", &pkg_name)
@@ -3801,28 +6466,117 @@ fn verify_cleanroom(
                     "--edition",
                     &pkg_edition,
                     "--crate-type",
-                    "bin",
+                    "lib",
                     "-C",
                     "debuginfo=0",
                     "--emit=metadata",
                     "--error-format=json",
-                    "--extern",
-                    &extern_arg,
                 ]);
             if let Some(idir) = incr_ready {
-                bin_cmd
+                lib_cmd
                     .arg("-C")
                     .arg(format!("incremental={}", idir.display()));
             }
-            let bin_out = bin_cmd
+            let lib_out = lib_cmd
                 .arg("-o")
-                .arg(bin_rmeta)
-                .arg("src/main.rs")
+                .arg(lib_rmeta)
+                .arg("src/lib.rs")
                 .output()
-                .map_err(|e| format!("failed to run `rustc` on main.rs: {e}"))?;
-            ok = bin_out.status.success();
-            for l in String::from_utf8_lossy(&bin_out.stderr).lines() {
+                .map_err(|e| format!("failed to run `rustc` on lib.rs: {e}"))?;
+
+            let lib_passed = lib_out.status.success();
+            for l in String::from_utf8_lossy(&lib_out.stderr).lines() {
                 diag_lines.push(l.to_string());
+            }
+            if lib_passed {
+                actual_lib_rmeta_sha = sha256_file_hex(lib_rmeta).ok();
+            }
+            lib_passed
+        };
+
+        let has_main_rs = cleanroom_dir.join("src/main.rs").is_file();
+        if ok && has_main_rs {
+            let skip_bin = match (
+                &rmeta_snap,
+                &saved_rmeta_state,
+                actual_lib_rmeta_sha.as_deref(),
+            ) {
+                (Some(snap), Some(prev), Some(cur_lib_sha)) => {
+                    snap.can_cache_lib
+                        && snap.main_self_contained
+                        && prev.bin_verified_context_digest.len() == 64
+                        && snap.bin_context_digest == prev.bin_verified_context_digest
+                        && cur_lib_sha == prev.bin_verified_lib_rmeta_sha256
+                        && snap.main_sha256.as_deref()
+                            == Some(prev.bin_verified_main_sha256.as_str())
+                }
+                _ => false,
+            };
+
+            if !skip_bin {
+                let extern_arg = format!("{pkg_name}={}", lib_rmeta.display());
+                let mut bin_cmd = Command::new("rustc");
+                bin_cmd
+                    .current_dir(cleanroom_dir)
+                    .env("CARGO_PKG_VERSION", &pkg_ver)
+                    .env("CARGO_PKG_NAME", &pkg_name)
+                    .args([
+                        "--edition",
+                        &pkg_edition,
+                        "--crate-type",
+                        "bin",
+                        "-C",
+                        "debuginfo=0",
+                        "--emit=metadata",
+                        "--error-format=json",
+                        "--extern",
+                        &extern_arg,
+                    ]);
+                if let Some(idir) = incr_ready {
+                    bin_cmd
+                        .arg("-C")
+                        .arg(format!("incremental={}", idir.display()));
+                }
+                let bin_out = bin_cmd
+                    .arg("-o")
+                    .arg(bin_rmeta)
+                    .arg("src/main.rs")
+                    .output()
+                    .map_err(|e| format!("failed to run `rustc` on main.rs: {e}"))?;
+                ok = bin_out.status.success();
+                for l in String::from_utf8_lossy(&bin_out.stderr).lines() {
+                    diag_lines.push(l.to_string());
+                }
+            }
+        }
+
+        if ok {
+            if let (Some(base_dir), Some(ref snap), Some(ref lib_sha)) =
+                (cache_base, &rmeta_snap, &actual_lib_rmeta_sha)
+            {
+                if snap.can_cache_lib {
+                    let (b_lib, b_main, b_ctx) = if has_main_rs {
+                        (
+                            lib_sha.as_str(),
+                            snap.main_sha256.as_deref().unwrap_or("-"),
+                            snap.bin_context_digest.as_str(),
+                        )
+                    } else {
+                        ("-", "-", "-")
+                    };
+                    save_fast_rmeta_state(
+                        base_dir,
+                        lib_rmeta,
+                        reused_cached_lib,
+                        &SavedFastRmetaState {
+                            non_main_digest: snap.non_main_digest.clone(),
+                            lib_rmeta_sha256: lib_sha.clone(),
+                            bin_verified_lib_rmeta_sha256: b_lib.to_string(),
+                            bin_verified_main_sha256: b_main.to_string(),
+                            bin_verified_context_digest: b_ctx.to_string(),
+                        },
+                    );
+                }
             }
         }
 
@@ -5350,18 +8104,70 @@ pub fn run_blitz(
     })
 }
 
-/// Serialize a [`PackReport`] to JSON.
-pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
+/// Serialize a [`SymbolListReport`] (`lunasense pack --list`) to JSON.
+pub fn symbol_list_report_to_json(rep: &SymbolListReport) -> JsonVal {
+    let syms = rep
+        .symbols
+        .iter()
+        .map(|s| {
+            JsonVal::Obj(vec![
+                ("file_path".to_string(), JsonVal::Str(s.file_path.clone())),
+                (
+                    "qualified_symbol".to_string(),
+                    JsonVal::Str(s.qualified_symbol.clone()),
+                ),
+                ("start_line".to_string(), JsonVal::Num(s.start_line as f64)),
+                ("end_line".to_string(), JsonVal::Num(s.end_line as f64)),
+                ("signature".to_string(), JsonVal::Str(s.signature.clone())),
+            ])
+        })
+        .collect();
+    JsonVal::Obj(vec![
+        ("ok".to_string(), JsonVal::Bool(true)),
+        (
+            "scanned_files".to_string(),
+            JsonVal::Num(rep.scanned_files as f64),
+        ),
+        (
+            "total_symbols".to_string(),
+            JsonVal::Num(rep.total_symbols as f64),
+        ),
+        (
+            "matched_symbols".to_string(),
+            JsonVal::Num(rep.matched_symbols as f64),
+        ),
+        ("elapsed_ms".to_string(), JsonVal::Num(rep.elapsed_ms)),
+        ("symbols".to_string(), JsonVal::Arr(syms)),
+    ])
+}
+
+/// Format a compact JSON string from [`SymbolListReport`] for CLI stdout.
+pub fn format_symbol_list_report_json_string(rep: &SymbolListReport) -> String {
+    symbol_list_report_to_json(rep).to_json_string()
+}
+
+/// Serialize a [`PackReport`] to JSON, optionally omitting redundant `zero_tool_prompt`
+/// (`compact == true`, saving ~55-65% LLM context tokens) and `contract_context`
+/// (`include_contracts == false`).
+pub fn pack_report_to_json_with_options(
+    rep: &PackReport,
+    compact: bool,
+    include_contracts: bool,
+) -> JsonVal {
     let pkts = rep
         .packets
         .iter()
         .map(|p| {
-            JsonVal::Obj(vec![
+            let mut fields = vec![
                 ("agent_id".to_string(), JsonVal::Str(p.agent_id.clone())),
                 ("file_path".to_string(), JsonVal::Str(p.file_path.clone())),
                 (
                     "qualified_symbol".to_string(),
                     JsonVal::Str(p.qualified_symbol.clone()),
+                ),
+                (
+                    "instruction".to_string(),
+                    JsonVal::Str(p.instruction.clone()),
                 ),
                 ("start_line".to_string(), JsonVal::Num(p.start_line as f64)),
                 ("end_line".to_string(), JsonVal::Num(p.end_line as f64)),
@@ -5369,7 +8175,9 @@ pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
                     "current_source".to_string(),
                     JsonVal::Str(p.current_source.clone()),
                 ),
-                (
+            ];
+            if include_contracts {
+                fields.push((
                     "contract_context".to_string(),
                     JsonVal::Arr(
                         p.contract_context
@@ -5377,12 +8185,15 @@ pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
                             .map(|s| JsonVal::Str(s.clone()))
                             .collect(),
                     ),
-                ),
-                (
+                ));
+            }
+            if !compact {
+                fields.push((
                     "zero_tool_prompt".to_string(),
                     JsonVal::Str(p.zero_tool_prompt.clone()),
-                ),
-            ])
+                ));
+            }
+            JsonVal::Obj(fields)
         })
         .collect();
 
@@ -5411,6 +8222,11 @@ pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
         ("elapsed_ms".to_string(), JsonVal::Num(rep.elapsed_ms)),
         ("packets".to_string(), JsonVal::Arr(pkts)),
     ])
+}
+
+/// Serialize a [`PackReport`] to full JSON (preserving `zero_tool_prompt` and `contract_context`).
+pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
+    pack_report_to_json_with_options(rep, false, true)
 }
 
 /// Serialize a [`BlitzReport`] to JSON.
@@ -5485,9 +8301,18 @@ pub fn blitz_report_to_json(rep: &BlitzReport) -> JsonVal {
     ])
 }
 
-/// Format a compact JSON string from [`PackReport`] for CLI stdout.
+/// Format a JSON string from [`PackReport`] for CLI stdout.
 pub fn format_pack_report_json_string(rep: &PackReport) -> String {
     pack_report_to_json(rep).to_json_string()
+}
+
+/// Format a deduplicated `--compact` JSON string from [`PackReport`] (omitting `zero_tool_prompt`).
+pub fn format_pack_report_json_string_with_options(
+    rep: &PackReport,
+    compact: bool,
+    include_contracts: bool,
+) -> String {
+    pack_report_to_json_with_options(rep, compact, include_contracts).to_json_string()
 }
 
 /// Format a compact JSON string from [`BlitzReport`] for CLI stdout.
@@ -5607,5 +8432,949 @@ mod pass2_target_cleanup_tests {
         assert!(outside_victim.join("keep.txt").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmeta_cache_lexical_scanner_handles_unicode_eof_external_includes_and_own_sources() {
+        let mut tracked: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for entry in std::fs::read_dir("src").unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let rel = format!("src/{}", path.file_name().unwrap().to_str().unwrap());
+                tracked.insert(rel, path);
+            }
+        }
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            include_str!("blitz.rs"),
+            "src/blitz.rs",
+            &tracked
+        ));
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            include_str!("lib.rs"),
+            "src/lib.rs",
+            &tracked
+        ));
+        let main_src = std::fs::read_to_string("src/main.rs").unwrap();
+        assert!(is_self_contained_bin_root(&main_src));
+        for (rel, path) in &tracked {
+            if rel != "src/main.rs" {
+                let s = std::fs::read_to_string(path).unwrap();
+                assert!(
+                    is_clean_lib_rs_for_rmeta_cache(&s, rel, &tracked),
+                    "failed on {rel}"
+                );
+            }
+        }
+
+        // Thread #4: Non-ASCII / Japanese identifiers (`env設定`, `env` followed by multibyte char) MUST NOT panic!
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            "pub fn f() -> i32 { let env設定 = 41; let r#env設定2 = 1; env設定 + r#env設定2 }",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(is_clean_lib_rs_for_rmeta_cache(
+            "pub fn f() -> i32 { let env = 1; let 設定 = 2; env/*日本語*/+設定 }",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(is_self_contained_bin_root(
+            "fn main() { let env設定 = 1; let if設定 = true; if !if設定 { println!(\"{}\", env設定); } }"
+        ));
+
+        // Thread #5: Truncated `include!(` / `include_str!(` / `env!(` at EOF MUST return false without panicking!
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(",
+            "src/generated.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "pub fn x() {} include_str!(   ",
+            "src/generated.rs",
+            &tracked
+        ));
+        assert!(!uses_only_pkg_meta_env_macros("pub fn x() { let _ = env!("));
+
+        // Thread #2: External/absolute/untracked `include*!` and any `#[path = ...]` MUST return false!
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(\"/tmp/external_gen/api.rs\");",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(\"C:\\\\gen\\\\api.rs\");",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "include!(\"nonexistent_untracked.rs\");",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "#[path = \"/tmp/ext.rs\"] mod ext;",
+            "src/lib.rs",
+            &tracked
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "#[cfg_attr(unix, path = \"other.rs\")] mod ext;",
+            "src/lib.rs",
+            &tracked
+        ));
+
+        // `#![doc = include_str!(...)]` & `#[doc = include_bytes!(...)]` inside attributes:
+        assert!(!is_self_contained_bin_root(
+            "#![doc = include_str!(\"../README.md\")]\nfn main() {}"
+        ));
+        assert!(!is_self_contained_bin_root(
+            "#[doc = include_bytes!(\"../data.bin\")]\nfn main() {}"
+        ));
+        assert!(!is_clean_lib_rs_for_rmeta_cache(
+            "#![doc = include_str!(\"/tmp/outside_doc.md\")]\npub fn f() {}",
+            "src/lib.rs",
+            &tracked
+        ));
+
+        // Unclosed patch containing `@agent example` + `@replace` inside block comment / raw string / closed multiline string:
+        let comment_example_stream = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n/*\n@agent example\n@replace src/lib.rs::side {\npub fn side() {}\n}\n*/\nlet r = r#\"\n@agent raw_example\n@replace src/lib.rs::side {\npub fn side() {}\n}\n\"#;\nlet s = \"\n@agent str_example\n@replace src/lib.rs::side {\npub fn side() {}\n}\n\";\n\n@agent real_good\n@replace src/lib.rs::ok {\npub fn ok() {}\n}\n";
+        let parsed_ce = parse_luna_response_stream(comment_example_stream, "self").unwrap();
+        let ids_ce: Vec<&str> = parsed_ce.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_ce, vec!["broken", "real_good"]);
+
+        // Unclosed patch with string ending in `\` + LF immediately before `@agent real_good`:
+        let bs_lf_stream = "@agent broken_bs\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"abc\\\n@agent real_good\n@replace src/lib.rs::side {\npub fn side() -> &'static str { \"quoted_in_good\" }\n}\n";
+        let parsed_bs = parse_luna_response_stream(bs_lf_stream, "self").unwrap();
+        let ids_bs: Vec<&str> = parsed_bs.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_bs, vec!["broken_bs", "real_good"]);
+
+        // Round-3 #1: Closed string with `\` line-continuation + `@agent example` inside `broken`,
+        // followed by valid `good`, followed by `broken2` with truncated string at EOF:
+        let r3_t1 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let ex = \"\\\n@agent example\n@replace src/lib.rs::side {\npub fn side() -> &'static str { \\\"evil\\\" }\n}\n\";\n\n@agent good\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n\n@agent broken2\n@replace src/lib.rs::tail {\npub fn tail() {\n    let u = \"unterminated_at_eof\n";
+        let parsed_r3_t1 = parse_luna_response_stream(r3_t1, "self").unwrap();
+        let ids_r3_t1: Vec<&str> = parsed_r3_t1.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r3_t1, vec!["broken", "good", "broken2"]);
+
+        // Round-3 #2: `broken` truncated at `let s = r#"`, followed by `@agent good` returning `r#"ok"#`
+        // (plus `let s = "` followed by `"ok" // "` and `/*` followed by `"*/"`):
+        let r3_t2_raw = "@agent broken_raw\n@replace src/lib.rs::run {\npub fn run() {\n    let s = r#\"\n@agent good_raw\n@replace src/lib.rs::side {\npub fn side() -> &'static str { r#\"ok\"# }\n}\n";
+        let parsed_r3_raw = parse_luna_response_stream(r3_t2_raw, "self").unwrap();
+        let ids_r3_raw: Vec<&str> = parsed_r3_raw.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r3_raw, vec!["broken_raw", "good_raw"]);
+
+        let r3_t2_str_cmt = "@agent broken_q\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good_q\n@replace src/lib.rs::side {\npub fn side() -> &'static str { \"ok\" // \"\n}\n}\n";
+        let parsed_r3_q = parse_luna_response_stream(r3_t2_str_cmt, "self").unwrap();
+        let ids_r3_q: Vec<&str> = parsed_r3_q.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r3_q, vec!["broken_q", "good_q"]);
+
+        let r3_t2_blk = "@agent broken_blk\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent good_blk\n@replace src/lib.rs::side {\npub fn side() -> &'static str { \"*/\" }\n}\n";
+        let parsed_r3_blk = parse_luna_response_stream(r3_t2_blk, "self").unwrap();
+        let ids_r3_blk: Vec<&str> = parsed_r3_blk.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r3_blk, vec!["broken_blk", "good_blk"]);
+
+        // Round-4 (`59cde4c1_0002`): `broken` ends with `let s = "`, `good` has quote-free `@replace`
+        // followed by trailing prose `Patch "ready".` (or leading prose `Here is my "clean" patch:`):
+        let r4_trailing_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nPatch \"ready\".\n";
+        let parsed_r4_tp = parse_luna_response_stream(r4_trailing_prose, "self").unwrap();
+        let ids_r4_tp: Vec<&str> = parsed_r4_tp.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_tp, vec!["broken", "good"]);
+
+        let r4_leading_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\nHere is my \"clean\" patch:\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n";
+        let parsed_r4_lp = parse_luna_response_stream(r4_leading_prose, "self").unwrap();
+        let ids_r4_lp: Vec<&str> = parsed_r4_lp.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_lp, vec!["broken", "good"]);
+
+        // Block comment inside `broken` containing BOTH an incomplete `{` example AND a complete `@replace` example:
+        let r4_blk_incomplete_ex = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent ex_incomplete\n@replace src/lib.rs::run {\n    ...\n@agent ex_complete\n@replace src/lib.rs::side {\npub fn side() -> i32 { 999 }\n}\n    */\n\n@agent good\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n";
+        let parsed_r4_blk = parse_luna_response_stream(r4_blk_incomplete_ex, "self").unwrap();
+        let ids_r4_blk: Vec<&str> = parsed_r4_blk.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_blk, vec!["broken", "good"]);
+
+        // Zero-directive `@agent` string inside `broken` followed by `broken`'s own second `@replace`:
+        let r4_zero_dir_str = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent fake_note\n\";\n}\n@replace src/lib.rs::other {\npub fn other() {\n\n@agent good\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n";
+        let parsed_r4_zd = parse_luna_response_stream(r4_zero_dir_str, "self").unwrap();
+        let ids_r4_zd: Vec<&str> = parsed_r4_zd.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r4_zd, vec!["broken", "good"]);
+
+        // Non-ASCII Unicode whitespace between `#` / `!` / `[` and macro name / `!`:
+        assert!(!is_self_contained_bin_root(
+            "#\u{2028}!\u{3000}[doc = include_str\u{2028}!(\"../README.md\")]\nfn main() {}"
+        ));
+
+        // Round-5 (`2eeadccc_0002`): Closed raw string inside `@agent docs` (`@new_file`) containing
+        // a complete `@agent sample` + `@replace` example followed by a directive-less `@agent notes` line:
+        let r5_docs_template = "@agent docs\n@new_file src/template.rs {\npub const T: &str = r#\"\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n@agent notes\n\"#;\n}\n";
+        let parsed_r5_docs = parse_luna_response_stream(r5_docs_template, "self").unwrap();
+        let ids_r5_docs: Vec<&str> = parsed_r5_docs.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r5_docs, vec!["docs"]);
+
+        // `/*` truncated in `broken` followed by `// note */` line comment inside `good`:
+        let r5_blk_line_cmt = "@agent broken_bc\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent good_bc\n@replace src/lib.rs::side {\npub fn side() -> i32 {\n    // note */\n    1\n}\n}\n";
+        let parsed_r5_bc = parse_luna_response_stream(r5_blk_line_cmt, "self").unwrap();
+        let ids_r5_bc: Vec<&str> = parsed_r5_bc.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r5_bc, vec!["broken_bc", "good_bc"]);
+
+        // Closed example string followed on the SAME line by `; let b = "unterminated` inside `broken`:
+        let r5_same_line_df = "@agent broken_df\n@replace src/lib.rs::run {\npub fn run() {\n    let a = \"\\\n@agent ex_df\n@replace src/lib.rs::side {\npub fn side() -> i32 { 99 }\n}\n\"; let b = \"unterminated\n@agent good_df\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n";
+        let parsed_r5_df = parse_luna_response_stream(r5_same_line_df, "self").unwrap();
+        let ids_r5_df: Vec<&str> = parsed_r5_df.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r5_df, vec!["broken_df", "good_df"]);
+
+        // Round-6 (`6debf6a6_0002`): Block comment inside `@agent docs` (and inside unclosed `@agent broken`)
+        // closed on a line containing `// end of example */`:
+        let r6_docs_blk = "@agent docs\n@new_file src/doc_ex.rs {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n// end of example */\npub fn doc_ex() -> i32 { 1 }\n}\n";
+        let parsed_r6_docs = parse_luna_response_stream(r6_docs_blk, "self").unwrap();
+        let ids_r6_docs: Vec<&str> = parsed_r6_docs.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_docs, vec!["docs"]);
+
+        let r6_broken_blk = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n// end of example */\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let parsed_r6_bblk = parse_luna_response_stream(r6_broken_blk, "self").unwrap();
+        let ids_r6_bblk: Vec<&str> = parsed_r6_bblk.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_bblk, vec!["broken", "good"]);
+
+        // Round-6 (`6debf6a6_0003`): `broken` truncated at `let s = "`, `good` quote-free `@replace`,
+        // followed by `tail` starting with `// The "ready" state is now the default` + valid `@replace`:
+        let r6_cmt_quote = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent tail\n// The \"ready\" state is now the default\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 2 }\n}\n";
+        let parsed_r6_cq = parse_luna_response_stream(r6_cmt_quote, "self").unwrap();
+        let ids_r6_cq: Vec<&str> = parsed_r6_cq.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_cq, vec!["broken", "good", "tail"]);
+
+        // Round-6 (`6debf6a6_0004`): `broken` truncated at `let s = "`, `good` quote-free `@replace`
+        // followed by prose `Use ";" as the separator.`:
+        let r6_semi_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nUse \";\" as the separator.\n";
+        let parsed_r6_sp = parse_luna_response_stream(r6_semi_prose, "self").unwrap();
+        let ids_r6_sp: Vec<&str> = parsed_r6_sp.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_sp, vec!["broken", "good"]);
+
+        // Counterexamples 1A, 1B, 1C (closed literal with incomplete+complete examples or `// end */` or `#; let other = "`):
+        let ce_1a = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let t = r#\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent notes\n\"#; let other = \"unterminated\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_1a = parse_luna_response_stream(ce_1a, "self").unwrap();
+        assert_eq!(
+            p_1a.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let ce_1b = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let doc = r#\"\n@agent ex_inc\n@replace src/lib.rs::run {\n    // incomplete\n@agent ex_comp\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\"#;\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_1b = parse_luna_response_stream(ce_1b, "self").unwrap();
+        assert_eq!(
+            p_1b.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let ce_1c = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent ex_inc\n@replace src/lib.rs::run {\n@agent ex_comp\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n// ここまで */\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_1c = parse_luna_response_stream(ce_1c, "self").unwrap();
+        assert_eq!(
+            p_1c.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Round-7 (`88c081c0_0002`, `_0003`, `_0005`) + multi-line unterminated raw/quoted literals:
+        let r7_0002 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let tmpl = \"\\\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\"\n    let forgot = \"unterminated\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_0002 = parse_luna_response_stream(r7_0002, "self").unwrap();
+        assert_eq!(
+            p_0002
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r7_0003 = "@agent docs\n@new_file src/abbrev_doc.rs {\npub const GUIDE: &str = r#\"\n@agent sample\n@replace src/lib.rs::side {\n    // abbreviated example without closing brace\n\"#;\n}\n";
+        let p_0003 = parse_luna_response_stream(r7_0003, "self").unwrap();
+        assert_eq!(
+            p_0003
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r7_0005 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nItems are separated by \", \" in the output.\n";
+        let p_0005 = parse_luna_response_stream(r7_0005, "self").unwrap();
+        assert_eq!(
+            p_0005
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r7_multiline_unterm = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = r#\"line 1 of unterminated raw\nline 2 with a \" quote and /* comment\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> &'static str { r#\"ok\"# }\n}\n";
+        let p_mlu = parse_luna_response_stream(r7_multiline_unterm, "self").unwrap();
+        assert_eq!(
+            p_mlu
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let ce_2cd = "@agent broken\n@new_file src/bad.rs {\npub const S: &str = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent tail\n@replace src/lib.rs::ok {\npub fn ok() -> i32 {\n    if true {\n        // Handle `\"` delimiter\n        2\n    } else {\n        3\n    }\n}\n}\n";
+        let p_2cd = parse_luna_response_stream(ce_2cd, "self").unwrap();
+        assert_eq!(
+            p_2cd
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good", "tail"]
+        );
+
+        // Round-8 (`a572c897_0002`): Closed comment / raw string / quoted string inside `broken`
+        // containing a complete `@replace` example followed by an example omitting `{`, plus a real `@agent good`:
+        let r8_blk = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent ex_complete\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent ex_omitted_brace\n@replace src/lib.rs::other ...\n    */\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r8_blk = parse_luna_response_stream(r8_blk, "self").unwrap();
+        assert_eq!(
+            p_r8_blk
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r8_raw = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let doc = r#\"\n@agent ex_complete\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent ex_omitted_brace\n@replace src/lib.rs::other ...\n\"#\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r8_raw = parse_luna_response_stream(r8_raw, "self").unwrap();
+        assert_eq!(
+            p_r8_raw
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r8_str = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let doc = \"\n@agent ex_complete\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent ex_omitted_brace\n@replace src/lib.rs::other ...\n\"\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r8_str = parse_luna_response_stream(r8_str, "self").unwrap();
+        assert_eq!(
+            p_r8_str
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Conversely, `broken` (`"`) + `good1` (quote-free valid) + `broken_tail` (`let x = "unclosed_eof`)
+        // MUST still rescue `good1`!
+        let r8_bridge_broken_tail = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {\n    let x = \"unclosed_eof\n";
+        let p_r8_bbt = parse_luna_response_stream(r8_bridge_broken_tail, "self").unwrap();
+        assert_eq!(
+            p_r8_bbt
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        // Round-9 (`59232869_0001` / T18): `broken` (unclosed quote) -> `good1` (valid) -> `broken_tail`
+        // reaching EOF immediately at `let x = "` (same line, newline, indented line-start, raw `r"`,
+        // balanced `}\n}`, trailing truncated prose, and combined T11+T18 with closed `@agent example`):
+        let r9_t18_eof = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {\n    let x = \"";
+        let p_t18_eof = parse_luna_response_stream(r9_t18_eof, "self").unwrap();
+        assert_eq!(
+            p_t18_eof
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t18_nl = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {\n    let x = \"\n";
+        let p_t18_nl = parse_luna_response_stream(r9_t18_nl, "self").unwrap();
+        assert_eq!(
+            p_t18_nl
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t18_after_stmt = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() -> &'static str {\n    let _ = 1;\n    if true { let _ = 2; }\n    \"\n";
+        let p_t18_stmt = parse_luna_response_stream(r9_t18_after_stmt, "self").unwrap();
+        assert_eq!(
+            p_t18_stmt
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t18_linestart = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() -> &'static str {\n    \"\n";
+        let p_t18_ls = parse_luna_response_stream(r9_t18_linestart, "self").unwrap();
+        assert_eq!(
+            p_t18_ls
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t18_balanced = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {\n    let x = \"\n}\n}\n";
+        let p_t18_bal = parse_luna_response_stream(r9_t18_balanced, "self").unwrap();
+        assert_eq!(
+            p_t18_bal
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t18_r0 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = r\"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {\n    let x = \"\n";
+        let p_t18_r0 = parse_luna_response_stream(r9_t18_r0, "self").unwrap();
+        assert_eq!(
+            p_t18_r0
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t18_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\nStarting update for \"";
+        let p_t18_pr = parse_luna_response_stream(r9_t18_prose, "self").unwrap();
+        assert_eq!(
+            p_t18_pr
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r9_t11_plus_t18 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let ex = \"\\\n@agent example\n@replace src/lib.rs::side { pub fn side() -> i32 { 999 } }\n\";\n    let unclosed = \"\n@agent good\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 1 }\n}\n@agent broken2\n@replace src/lib.rs::other {\npub fn other() {\n    let x = \"";
+        let p_t11_t18 = parse_luna_response_stream(r9_t11_plus_t18, "self").unwrap();
+        assert_eq!(
+            p_t11_t18
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good", "broken2"]
+        );
+
+        let r9_docs_implicit_ret = "@agent docs\n@replace src/lib.rs::doc_fn {\npub fn doc_fn() -> &'static str {\n    \"\n@agent sample1\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n@agent sample2\n@replace src/lib.rs::other { pub fn other(x: i32) -> i32 { 88 } }\"\n}\n}\n";
+        let p_docs_ir = parse_luna_response_stream(r9_docs_implicit_ret, "self").unwrap();
+        assert_eq!(
+            p_docs_ir
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        // Round-10 (`7f74cbf0_0001`): Multi-line string / raw string containing `@agent sample`
+        // closed and continued in an expression (`" + ...`, `" + "unclosed`, `" && ...`, `" == ...`,
+        // `".replace("a", "unclosed`, `end of template"\n`, `r#"..."# + "unclosed`) MUST NEVER split `sample`:
+        let r10_expr_concat_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run(s: String) -> String {\n    let a = s + \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\" + \"unclosed_tail\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_ecb = parse_luna_response_stream(r10_expr_concat_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_ecb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_expr_op_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run(x: &str) -> bool {\n    if x == \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\" && !x.is_empty() {\n        true\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_eob = parse_luna_response_stream(r10_expr_op_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_eob
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_method_chain_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run() -> String {\n    let s = \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\".replace(\"side\", \"unclosed\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_mcb = parse_luna_response_stream(r10_method_chain_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_mcb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_midline_word_close = "@agent docs\n@new_file src/doc_mid.rs {\npub fn template() -> &'static str {\n    \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent notes\nend of template\"\n}\n}\n";
+        let p_r10_mwc = parse_luna_response_stream(r10_midline_word_close, "self").unwrap();
+        assert_eq!(
+            p_r10_mwc
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r10_raw_concat_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run(s: String) -> String {\n    s + r#\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\"# + \"unclosed\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_rcb = parse_luna_response_stream(r10_raw_concat_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_rcb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Round-10 (`7f74cbf0_0002`): Hashless raw string `r"..."` and quoted string `"..."`
+        // containing `@agent` AND Windows/Japanese backslash paths (`C:\設定`, `C:\日本語\`, `\設定`)
+        // MUST NEVER panic on UTF-8 char boundaries:
+        let r10_win_jp_raw0 = "@agent docs\n@new_file src/win_jp.rs {\npub const P1: &str = r\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent notes\nC:\\設定\\テスト\\\";\n}\n";
+        let p_r10_wjr = parse_luna_response_stream(r10_win_jp_raw0, "self").unwrap();
+        assert_eq!(
+            p_r10_wjr
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r10_win_jp_raw0_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run() -> &'static str {\n    r\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nC:\\設定\\パス\\\"\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_wjrb = parse_luna_response_stream(r10_win_jp_raw0_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_wjrb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_quoted_jp_backslash = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nC:\\設定\\ファイル\";\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_qjb = parse_luna_response_stream(r10_quoted_jp_backslash, "self").unwrap();
+        assert_eq!(
+            p_r10_qjb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Round-11 (T18 line-start variants, T15 block-comment `// end */` inside unclosed/outer `{`,
+        // and T13 line-start `".rmeta"`, Japanese punctuation `"ready"。`, and multi-line quotes in `good`):
+        for broken_tail_body in [
+            "\"\n",
+            "\"\nunterminated line 2\n",
+            "\" hello\n",
+            "Updating ok.\n\"",
+            "@replace src/lib.rs::ok {\n\"\n",
+            "@replace src/lib.rs::ok {\npub fn ok() -> &'static str {\n    \".rmeta\n",
+            "@replace src/lib.rs::ok {\npub fn ok() {\n    let x =\n        \";\n",
+        ] {
+            let s_case = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n@agent broken_tail\n{broken_tail_body}"
+            );
+            let parsed_case = parse_luna_response_stream(&s_case, "self").unwrap();
+            assert_eq!(
+                parsed_case
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good1", "broken_tail"],
+                "failed on broken_tail_body={broken_tail_body:?}"
+            );
+        }
+
+        let r11_raw_hash_linestart = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = r#\"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() -> &'static str {\n    \"# heading\n";
+        let p_r11_rhl = parse_luna_response_stream(r11_raw_hash_linestart, "self").unwrap();
+        assert_eq!(
+            p_r11_rhl
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        let r11_t15_unclosed_sample_in_docs = "@agent docs\n@new_file src/doc_ex2.rs {\n/*\n@agent sample\n@replace src/lib.rs::side {\n    pub fn side(x: i32) -> i32 { 99 }\n    // end of example */\npub fn doc_ex2() -> i32 { 1 }\n}\n";
+        let p_r11_t15a =
+            parse_luna_response_stream(r11_t15_unclosed_sample_in_docs, "self").unwrap();
+        assert_eq!(
+            p_r11_t15a
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r11_t15_quote_in_blk_comment = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\nNote: unmatched \" quote inside block comment prose\n*/\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r11_t15b = parse_luna_response_stream(r11_t15_quote_in_blk_comment, "self").unwrap();
+        assert_eq!(
+            p_r11_t15b
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        for good_suffix in [
+            "\".rmeta\" cache is preserved.\n",
+            "パッチ \"ready\"。\n",
+            "Output:\n\"\nok\n\"\n",
+        ] {
+            let s_t13 = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{good_suffix}"
+            );
+            let p_t13 = parse_luna_response_stream(&s_t13, "self").unwrap();
+            assert_eq!(
+                p_t13
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"],
+                "failed on good_suffix={good_suffix:?}"
+            );
+        }
+
+        // Round-12 (`59586bae_0002` / T19 & `59586bae_0003` / T20):
+        // - String containing `@agent sample` + `Done!` closed on next line with `", "//",`
+        // - String deref comparison `*"\n@agent sample\n...\n" == *"//"` (and `*b"//"` / 3-tuple)
+        let r12_t19 = "@agent docs\n@new_file src/docs.rs {\npub const EXAMPLE: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\", \"//\",\n);\n}\n";
+        let p_r12_t19 = parse_luna_response_stream(r12_t19, "self").unwrap();
+        assert_eq!(
+            p_r12_t19
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r12_t20 = "@agent docs\n@new_file src/docs.rs {\npub fn is_comment_prefix() -> bool {\n    *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" == *\"//\"\n}\n}\n";
+        let p_r12_t20 = parse_luna_response_stream(r12_t20, "self").unwrap();
+        assert_eq!(
+            p_r12_t20
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r12_t20_bstr_and_3tuple = "@agent docs\n@new_file src/docs2.rs {\npub const T3: (&str, &str, &str) = (\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\", \" \", \"//\");\npub fn cmp_b() -> bool { *b\"\n@agent sample2\n@new_file src/sample2.rs { pub fn sample2() {} }\n\" == *b\"//\" }\n}\n";
+        let p_r12_t20b = parse_luna_response_stream(r12_t20_bstr_and_3tuple, "self").unwrap();
+        assert_eq!(
+            p_r12_t20b
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r12_raw_rhs_and_brace_note = "@agent broken\n@replace src/lib.rs::run {\npub fn run(s: &str) -> bool {\n    let ex = (\n        \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nNote: braces look like {\n\", \"//\",\n    );\n    s == \"\n@agent sample2\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\" && s == r#\" unclosed_raw\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r12_rr = parse_luna_response_stream(r12_raw_rhs_and_brace_note, "self").unwrap();
+        assert_eq!(
+            p_r12_rr
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Round-13 (`a770d202_0002`): Broken outer quote followed by valid `@agent good` with a
+        // supplementary heading (`Note:\n"`, `Note:"\n`, `補足:\n"`, `Notes\n"`) + lone quote MUST rescue `good`:
+        for note_tail in [
+            "Note:\n\"\n",
+            "Note:\n\"",
+            "Note:\"\n",
+            "補足:\n\"\n",
+            "Notes\n\"\n",
+            "Note:\n\"\nunclosed explanation\n",
+        ] {
+            let s_r13 = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{note_tail}"
+            );
+            let p_r13 = parse_luna_response_stream(&s_r13, "self").unwrap();
+            assert_eq!(
+                p_r13
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"],
+                "failed on note_tail={note_tail:?}"
+            );
+        }
+
+        // Round-14 comprehensive regressions across T13, T15, T18, T19, T20:
+        // 1. T19 & T20 parity-flipping comment bridges with leading space/tokens (`" //"` / `"x //"`),
+        //    multi-line `//` comments between quotes, `.trim() == " //"`, `let c = " //";`,
+        //    same-line closing braces `" == *"//" } }`, 3-tuple `", "plain", "//",`, and
+        //    abbreviated/unclosed inner `@agent sample` at brace_depth >= 1:
+        for docs_case in [
+            "@agent docs\n@new_file src/docs.rs {\npub const EX: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\", \" //\",\n);\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const EX: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\",\n    // second tuple item\n    \"//\",\n);\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn cmp() -> bool {\n    *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\"\n    // compare with comment prefix\n    == *\"x //\"\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn cmp_same_line() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" == *\"//\" } }\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn cmp_unclosed_sample() -> bool {\n    *\"\n@agent sample\n@new_file src/sample.rs {\npub fn sample() -> &'static str {\n\" == *\"//\"\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn demo() {\n    let ex = \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\";\n    let c = \" //\";\n    let _ = (ex, c);\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const T3: (&str, &str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\",\n    \"plain\",\n    \"//\",\n);\n}\n",
+            "@agent docs\n@new_file src/template.rs {\npub fn template() -> &'static str {\n    \"\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n@agent notes\n\"\n}\n}\n",
+        ] {
+            let p_dc = parse_luna_response_stream(docs_case, "self").unwrap();
+            assert_eq!(
+                p_dc.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed docs_case={docs_case}"
+            );
+        }
+
+        // 2. T15 multi-sample block comment closed via `// end of example */` (both balanced `@agent docs`
+        //    and unclosed `@agent broken` when `sample2` has unclosed brace depth >= 2):
+        let r14_t15_docs_multi = "@agent docs\n@new_file src/docs.rs {\n/*\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 10 } }\n@agent sample2\n@replace src/lib.rs::side {\n    pub fn side() -> i32 {\n// end of example */\npub fn doc_fn() -> i32 { 1 }\n}\n";
+        let p_t15_dm = parse_luna_response_stream(r14_t15_docs_multi, "self").unwrap();
+        assert_eq!(
+            p_t15_dm
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r15_0005_mid_good_rescued = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() -> i32 {\n    // stray close marker */\n    let x = 1;\n";
+        let p_r15_0005 = parse_luna_response_stream(r15_0005_mid_good_rescued, "self").unwrap();
+        assert_eq!(
+            p_r15_0005
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        // `110f28aa_0002`: Multi-line `/* ... \n // ... */` between quotes MUST NOT strip trailing `*`:
+        let r15_0002_multiline_blk_with_slashes = "@agent docs\n@new_file src/docs.rs {\npub fn cmp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" == /* multi-line\n    // slashes inside block comment */ *\"//\" }\n}\n";
+        let p_r15_0002 =
+            parse_luna_response_stream(r15_0002_multiline_blk_with_slashes, "self").unwrap();
+        assert_eq!(
+            p_r15_0002
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        // `110f28aa_0003`: Multi-line doc string containing complete `sample1` + incomplete `sample2`
+        // closed mid-line (`...";` or `truncated"`):
+        for r15_0003 in [
+            "@agent docs\n@new_file src/docs.rs {\npub const EX: &str = \"\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 1 } }\n@agent sample2\n@replace src/lib.rs::two {\n    ...\";\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn ex() -> &'static str {\n    \"\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 1 } }\n@agent sample2\n@replace src/lib.rs::two {\n    truncated\"\n}\n}\n",
+        ] {
+            let p_r15_0003 = parse_luna_response_stream(r15_0003, "self").unwrap();
+            assert_eq!(
+                p_r15_0003
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed r15_0003={r15_0003}"
+            );
+        }
+
+        // `110f28aa_0004`: Healthy `good` with `{}` in trailing prose explanation rescued after unclosed quote:
+        for r15_0004 in [
+            "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nNote: empty block {} and \"ready\" state.\n",
+            "@agent broken\n@new_file src/broken.rs {\npub const A: &str = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nNote: returns {} when idle.\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {}\n}\ntypo\"",
+        ] {
+            let p_r15_0004 = parse_luna_response_stream(r15_0004, "self").unwrap();
+            assert_eq!(
+                p_r15_0004[1].agent_id.as_str(),
+                "good",
+                "failed r15_0004={r15_0004}"
+            );
+        }
+
+        // 3. T13 Japanese prose glued directly to closing quote (`パッチ ".env"を更新`, `パス "/tmp"です`,
+        //    `演算子 "=="を使用`, `("+1"ms)`), 0-hash `r"` outer broken with multiline quote in `good`,
+        //    and bare trailing `"` / `Width: 5"` at EOF after `@replace`:
+        for t13_tail in [
+            "パッチ \"ready\"を適用しました。\n",
+            "設定ファイル \".env\"を更新しました。\n",
+            "出力パス \"/tmp\"です。\n",
+            "比較演算子 \"==\"を使用。\n",
+            "Done (\"+1\"ms).\n",
+            "\"\n",
+            "Width: 5\"\n",
+        ] {
+            let s_t13_jp = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{t13_tail}"
+            );
+            let p_t13_jp = parse_luna_response_stream(&s_t13_jp, "self").unwrap();
+            assert_eq!(
+                p_t13_jp
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"],
+                "failed on t13_tail={t13_tail:?}"
+            );
+        }
+
+        let r14_t13_r0_multiline = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = r\"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nExample: \"line1\nline2\".\n";
+        let p_t13_r0m = parse_luna_response_stream(r14_t13_r0_multiline, "self").unwrap();
+        assert_eq!(
+            p_t13_r0m
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // 4. T18 depth-1 `@new_file` / `@replace` unclosed line-start quote after inner `}` (both unclosed
+        //    and balanced-steal `\n}`), plus bare trailing `\n"` and `typo"` after closed `@replace`:
+        for t18_tail in [
+            "@new_file src/tail.rs {\n    pub fn ok() {}\n    \"\n",
+            "@new_file src/tail.rs {\n    pub fn ok() {}\n    \"\n}\n",
+            "@replace src/lib.rs::ok {\npub fn ok() {}\n}\n\"\n",
+            "@replace src/lib.rs::ok {\npub fn ok() {}\n}\ntypo\"",
+        ] {
+            let s_t18_r14 = format!(
+                "@agent broken\n@new_file src/broken.rs {{\n    pub const A: &str = \"\n@agent good1\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n@agent broken_tail\n{t18_tail}"
+            );
+            let p_t18_r14 = parse_luna_response_stream(&s_t18_r14, "self").unwrap();
+            assert_eq!(
+                p_t18_r14
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good1", "broken_tail"],
+                "failed on t18_tail={t18_tail:?}"
+            );
+        }
+
+        // Round-16 (`518928b1_0003`): Multi-example raw/quoted strings where `sample1` has `{}`
+        // in trailing explanation and `sample2` ends on a `// ...` line (or unclosed `/*` / `"`
+        // inside hashed raw string) right before closing `"#;` / `"\n}` / `";`:
+        for r16_docs in [
+            "@agent docs\n@new_file src/docs.rs {\npub const GUIDE: &str = r#\"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nNote: wraps body in {} braces.\n@agent sample2\n// end of raw example \"#;\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn guide() -> &'static str {\n    r#\"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nNote: wraps body in {} braces.\n@agent sample2\n// end of raw example\"#\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const GUIDE2: &str = r#\"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nNote: {} braces.\n@agent sample2\nNote: unmatched \" quote before \"#;\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const GUIDE3: &str = r#\"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nNote: {} braces.\n@agent sample2\n/* partial comment before \"#;\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const GUIDE4: &str = \"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nNote: wraps body in {} braces.\n@agent sample2\n// end of quoted example \";\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn in_range(s: &str) -> bool { (\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\"..\"//\").contains(&s) }\n}\n",
+        ] {
+            let p_r16 = parse_luna_response_stream(r16_docs, "self").unwrap();
+            assert_eq!(
+                p_r16.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed r16_docs={r16_docs}"
+            );
+        }
+
+        let r16_unclosed_outer_cmt_close = "@agent broken\n@new_file src/docs.rs {\npub const GUIDE: &str = \"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nNote: wraps body in {} braces.\n@agent sample2\n// end of quoted example \";\n@agent real_good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r16_uocc = parse_luna_response_stream(r16_unclosed_outer_cmt_close, "self").unwrap();
+        assert_eq!(
+            p_r16_uocc
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "real_good"]
+        );
+
+        let r16_backtick_op_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nUsed `\"==\"` operator.\n";
+        let p_r16_bop = parse_luna_response_stream(r16_backtick_op_prose, "self").unwrap();
+        assert_eq!(
+            p_r16_bop
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Round-17 & Round-18 regressions across T20 (`<`, `>=`, `{`, trailing space, `r#"... "# == *r#"//"#`),
+        // T18 (`@replace src/lib.rs::ok\n"` without `{` at EOF), and `e4a68ea0_0002` / `_0003` / `_0004`:
+        for r17_docs in [
+            "@agent docs\n@new_file src/docs.rs {\npub fn lt_cmp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" < *\"//\" }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn ge_cmp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" >= *\"//\" }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn if_brace(s: &str) -> &'static str { if s == \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" { \"//\" } else { \"\" } }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn trailing_sp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} } \" == *\"//\" }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn raw_cmp() -> bool { *r#\"\n@agent sample\n@new_file src/sample.rs {\npub fn sample() -> &'static str {\n\"# == *r#\"//\"#\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const EX_SP: (&str, &str) = (\n    \"\n@agent sample1\n@new_file src/sample1.rs { pub fn sample1() {} }\n@agent sample2\nDone! \"\n    , \"//\",\n);\n}\n",
+        ] {
+            let p_r17 = parse_luna_response_stream(r17_docs, "self").unwrap();
+            assert_eq!(
+                p_r17.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed r17_docs={r17_docs}"
+            );
+        }
+
+        let r17_t18_no_brace_eof = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok\n\"\n";
+        let p_r17_t18 = parse_luna_response_stream(r17_t18_no_brace_eof, "self").unwrap();
+        assert_eq!(
+            p_r17_t18
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        // `e4a68ea0_0002`: Unclosed outer `{` with example string followed by one unclosed string at EOF:
+        let r18_0002 = "@agent broken\n@replace src/lib.rs::run {\npub fn run(s: String) -> String {\n    s + \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" + \"unclosed_at_eof\n";
+        let p_r18_0002 = parse_luna_response_stream(r18_0002, "self").unwrap();
+        assert_eq!(
+            p_r18_0002
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken"]
+        );
+
+        // `e4a68ea0_0003`: Healthy `good` with `"=="` followed on next line by a `//` comment containing `"`:
+        let r18_0003 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side(op: &str) -> bool {\n    let eq = \"==\";\n    // note: handles \" quote\n    op == eq\n}\n}\n";
+        let p_r18_0003 = parse_luna_response_stream(r18_0003, "self").unwrap();
+        assert_eq!(
+            p_r18_0003
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // `e4a68ea0_0004`: Subsequent agent with `=` followed on next line by `";,"` with apparent brace balance:
+        let r18_0004 = "@agent broken\n@new_file src/b.rs {\npub const A: &str = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@new_file src/t.rs {\npub const X: &str =\n\";,\n}\n";
+        let p_r18_0004 = parse_luna_response_stream(r18_0004, "self").unwrap();
+        assert_eq!(
+            p_r18_0004
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        // Round-19 & Round-20 regressions (`r19_docs` empty trailing `@agent` before `", "normal")`,
+        // `576446b4_0001` tuple element starting with space + ending with `.` before later `@agent`,
+        // and `576446b4_0002` unclosed outer string with complete `sample1` + brace-ending `sample2` closed by `";`):
+        for r19_docs in [
+            "@agent docs\n@new_file src/docs.rs {\npub fn f() { let _ = (\"\n@agent sample1\n@new_file src/s1.rs { pub fn s1() {} }\n@agent sample2\n\", \"normal\"); }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn f() { let _ = (\"\n@agent sample1\n@new_file src/s1.rs { pub fn s1() {} }\n@agent sample2\n\", \"//\"); }\n}\n",
+        ] {
+            let p_r19_d = parse_luna_response_stream(r19_docs, "self").unwrap();
+            assert_eq!(
+                p_r19_d.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"]
+            );
+        }
+
+        let r20_57644_0001 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let a = (\"\n@agent sample\n@new_file src/s1.rs { pub fn s1() {} }\n\", \" ends with period.\n@agent sample2\n\");\n@agent real_good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r20_1 = parse_luna_response_stream(r20_57644_0001, "self").unwrap();
+        assert_eq!(
+            p_r20_1
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "real_good"]
+        );
+
+        let r20_57644_0002 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let doc = \"\n@agent sample1\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent sample2\n@replace src/lib.rs::ok {\n    \";\n@agent real_good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r20_2 = parse_luna_response_stream(r20_57644_0002, "self").unwrap();
+        assert_eq!(
+            p_r20_2
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "real_good"]
+        );
+
+        // Aliased `env as` still rejected, string literal `"env as x"` still accepted
+        assert!(!uses_only_pkg_meta_env_macros(
+            "use std::env as e; fn f() { let _ = e!(\"HOME\"); }"
+        ));
+        assert!(!uses_only_pkg_meta_env_macros(
+            "use std::{env /* c */ as e};"
+        ));
+        assert!(uses_only_pkg_meta_env_macros(
+            "fn f() -> &'static str { \"env as x\" }"
+        ));
     }
 }

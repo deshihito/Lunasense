@@ -39,10 +39,13 @@ pub use blast::{
 pub use blitz::{
     blitz_report_to_json, extract_symbol_spans, find_symbol_span, find_symbol_span_in_source,
     format_blitz_error_json, format_blitz_report_json_string, format_pack_report_json_string,
-    pack_report_to_json, parse_luna_patches, read_repo_file_no_symlink,
-    resolve_default_sync_worktree, run_blitz, run_pack, validate_blitz_patch_path,
-    validate_repo_rel_path, AgentPatch, BlitzConfig, BlitzPatchOp, BlitzReport, BlitzResponseInput,
-    LineAttribution, MicroRepairPacket, PackReport, PackTarget, SymbolSpan, ZeroToolPacket,
+    format_pack_report_json_string_with_options, format_symbol_list_report_json_string,
+    pack_report_to_json, pack_report_to_json_with_options, parse_luna_patches,
+    parse_luna_response_stream, read_repo_file_no_symlink, resolve_default_sync_worktree,
+    resolve_unique_repo_file_path, run_blitz, run_list_symbols, run_pack,
+    symbol_list_report_to_json, validate_blitz_patch_path, validate_repo_rel_path, AgentPatch,
+    BlitzConfig, BlitzPatchOp, BlitzReport, BlitzResponseInput, LineAttribution, MicroRepairPacket,
+    PackReport, PackTarget, SymbolListEntry, SymbolListReport, SymbolSpan, ZeroToolPacket,
 };
 pub use bvocab::{
     fnv1a_64_raw, BvocabTokenizer, PreTokenizerMode, VocabBridge, BVOCAB_MAGIC, BVOCAB_VERSION,
