@@ -1613,97 +1613,76 @@ fn is_rust_expr_opener_end_byte(b: u8) -> bool {
     )
 }
 
-fn strip_trailing_line_comment_on_last_line(s: &[u8]) -> Option<&[u8]> {
-    let line_start = s
-        .iter()
-        .rposition(|&ch| ch == b'\n')
-        .map_or(0, |idx| idx + 1);
-    let line = &s[line_start..];
+/// Forward-lex `b` (`inner_q` between two `"`) from byte 0 so nested/multi-line `/* ... */`
+/// comments containing `//` on continuation lines never mis-trigger line-comment stripping.
+/// Returns `None` if `b` enters an unclosed `//` or `/*` comment before its end (meaning the
+/// second `"` itself sits inside an outer comment after the first `"` closed an outer string).
+fn strip_comments_from_rust_fragment(b: &[u8]) -> Option<Vec<u8>> {
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
     let mut p = 0usize;
-    while p < line.len() {
-        if line[p] == b'/' && p + 1 < line.len() && line[p + 1] == b'/' {
-            return Some(&s[..line_start + p]);
-        }
-        if line[p] == b'/' && p + 1 < line.len() && line[p + 1] == b'*' {
-            if let Some(end) = try_skip_closed_block_comment(line, p) {
-                p = end;
-                continue;
+    while p < n {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
+            p += 2;
+            while p < n && b[p] != b'\n' {
+                p += 1;
             }
-            break;
+            if p >= n {
+                return None;
+            }
+            out.push(b'\n');
+            p += 1;
+            continue;
         }
-        if let Some(end) = try_skip_char_literal_only(line, p) {
+        if b[p] == b'/' && p + 1 < n && b[p + 1] == b'*' {
+            let end = try_skip_closed_block_comment(b, p)?;
+            out.push(b' ');
             p = end;
             continue;
         }
-        if line[p] == b'"'
-            || ((line[p] == b'b' || line[p] == b'c') && p + 1 < line.len() && line[p + 1] == b'"')
-        {
-            if let Some(end) = try_skip_closed_quoted_string(line, p) {
-                p = end;
-                continue;
-            }
-            break;
+        if let Some(end) = try_skip_char_literal_only(b, p) {
+            out.extend_from_slice(&b[p..end]);
+            p = end;
+            continue;
         }
+        out.push(b[p]);
         p += 1;
     }
-    None
+    Some(out)
 }
 
-fn strip_trailing_lit_prefix_and_comments(mut s: &[u8]) -> &[u8] {
-    loop {
-        let before = s;
-        s = s.trim_ascii_end();
-
-        // Strip trailing `#*` + `r`/`br`/`cr` or `b`/`c` literal prefix attached before Quote 2
-        let mut hash_trimmed = s;
-        while hash_trimmed.ends_with(b"#") {
-            hash_trimmed = &hash_trimmed[..hash_trimmed.len() - 1];
-        }
-        let had_hashes = hash_trimmed.len() < s.len();
-        let prefixes: &[&[u8]] = if had_hashes {
-            &[b"br", b"cr", b"r"]
-        } else {
-            &[b"br", b"cr", b"b", b"c", b"r"]
-        };
-        for pfx in prefixes {
-            if hash_trimmed.ends_with(pfx) {
-                let rem = hash_trimmed.len() - pfx.len();
-                if rem > 0
-                    && !hash_trimmed[rem - 1].is_ascii_alphanumeric()
-                    && hash_trimmed[rem - 1] != b'_'
-                    && hash_trimmed[rem - 1] != b'\''
-                {
-                    s = hash_trimmed[..rem].trim_ascii_end();
-                    break;
-                }
+fn strip_trailing_lit_prefix(mut s: &[u8]) -> &[u8] {
+    s = s.trim_ascii_end();
+    let mut hash_trimmed = s;
+    while hash_trimmed.ends_with(b"#") {
+        hash_trimmed = &hash_trimmed[..hash_trimmed.len() - 1];
+    }
+    let had_hashes = hash_trimmed.len() < s.len();
+    let prefixes: &[&[u8]] = if had_hashes {
+        &[b"br", b"cr", b"r"]
+    } else {
+        &[b"br", b"cr", b"b", b"c", b"r"]
+    };
+    for pfx in prefixes {
+        if hash_trimmed.ends_with(pfx) {
+            let rem = hash_trimmed.len() - pfx.len();
+            if rem > 0
+                && !hash_trimmed[rem - 1].is_ascii_alphanumeric()
+                && hash_trimmed[rem - 1] != b'_'
+                && hash_trimmed[rem - 1] != b'\''
+            {
+                return hash_trimmed[..rem].trim_ascii_end();
             }
-        }
-
-        // Strip trailing closed `/* ... */` block comments (e.g. `== /* cmp */ "//"`)
-        while s.ends_with(b"*/") {
-            if let Some(open_pos) = s[..s.len() - 2].windows(2).rposition(|w| w == b"/*") {
-                s = s[..open_pos].trim_ascii_end();
-            } else {
-                break;
-            }
-        }
-
-        // Strip trailing `// ...` comment on the final line of a multi-line span
-        if s.contains(&b'\n') {
-            if let Some(without_cmt) = strip_trailing_line_comment_on_last_line(s) {
-                s = without_cmt.trim_ascii_end();
-            }
-        }
-
-        if s.len() == before.len() {
-            break;
         }
     }
     s
 }
 
 fn ends_with_rust_expr_opener(raw_bytes: &[u8]) -> bool {
-    let trimmed = strip_trailing_lit_prefix_and_comments(raw_bytes);
+    let Some(cleaned) = strip_comments_from_rust_fragment(raw_bytes) else {
+        return true;
+    };
+    let trimmed = strip_trailing_lit_prefix(&cleaned);
     let Some(&last) = trimmed.last() else {
         return false;
     };
@@ -1773,6 +1752,9 @@ fn is_quote_at_outer_close_pos(b: &[u8], token_start: usize, q_open: usize) -> b
 fn is_outer_quote_bridge_glue(b: &[u8], token_start: usize, q_open: usize, inner_q: &[u8]) -> bool {
     let q1_at_close_pos = is_quote_at_outer_close_pos(b, token_start, q_open);
     if !q1_at_close_pos {
+        return false;
+    }
+    if inner_q.starts_with(b"//") || inner_q.starts_with(b"/*") {
         return false;
     }
     let is_multiline = inner_q.contains(&b'\n');
@@ -1954,6 +1936,7 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
     let mut p = 0usize;
     let mut brace_depth = 0usize;
     let mut pending_directive_open = false;
+    let mut in_directive_body = false;
     let mut saw_closed_directive = false;
     while p < n {
         if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
@@ -2013,10 +1996,8 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
             pending_directive_open = true;
         }
         if b[p] == b'{' {
-            if brace_depth == 0 {
-                if !pending_directive_open {
-                    return false;
-                }
+            if brace_depth == 0 && pending_directive_open {
+                in_directive_body = true;
                 pending_directive_open = false;
             }
             brace_depth += 1;
@@ -2028,7 +2009,8 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
                 return false;
             }
             brace_depth -= 1;
-            if brace_depth == 0 {
+            if brace_depth == 0 && in_directive_body {
+                in_directive_body = false;
                 saw_closed_directive = true;
             }
             p += 1;
@@ -2082,8 +2064,13 @@ struct PrefixCodeState {
 }
 
 enum PrefixLexOutcome {
-    InsideInnerConstruct { same_line_as_delim: bool },
-    InLineComment,
+    InsideInnerConstruct {
+        same_line_as_delim: bool,
+    },
+    InLineComment {
+        unclosed_directive_brace: bool,
+        code_brace_depth: usize,
+    },
     InUnclosedQuotedBeforeRawClose,
     Code(PrefixCodeState),
 }
@@ -2141,7 +2128,10 @@ fn lex_prefix_before_closing_delim(
                 p = p + 2 + rel_nl + 1;
                 continue;
             }
-            return PrefixLexOutcome::InLineComment;
+            return PrefixLexOutcome::InLineComment {
+                unclosed_directive_brace: !directive_brace_depths.is_empty(),
+                code_brace_depth,
+            };
         }
         if b[p] == b'/' && p + 1 < m && b[p + 1] == b'*' {
             let Some(end) = try_skip_closed_block_comment(b, p) else {
@@ -2409,7 +2399,15 @@ fn evaluate_string_close_in_code_state(
         if is_non_brace_expr_open || st.code_brace_depth >= 2 {
             return false;
         }
-        if !is_line_start || (!is_hashed_raw && !has_same_line_cont) {
+        if is_line_start && !is_hashed_raw && !has_same_line_cont {
+            return false;
+        }
+        if !is_line_start
+            && !is_hashed_raw
+            && !has_same_line_cont
+            && (st.last_non_ws == Some(b'{')
+                || (delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t')))
+        {
             return false;
         }
     }
@@ -2482,7 +2480,11 @@ fn span_closes_outer_literal(
                     !same_line_as_delim
                 }
                 PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
-                PrefixLexOutcome::InLineComment | PrefixLexOutcome::Code(_) => true,
+                PrefixLexOutcome::InLineComment {
+                    unclosed_directive_brace,
+                    code_brace_depth,
+                } => outer_is_balanced || !(unclosed_directive_brace && code_brace_depth >= 2),
+                PrefixLexOutcome::Code(_) => true,
             }
         }
         StreamLiteralKind::RawString => {
@@ -2500,9 +2502,8 @@ fn span_closes_outer_literal(
             match lex_prefix_before_closing_delim(
                 raw_stream, last_agent, delim_pos, lex_kind, false,
             ) {
-                PrefixLexOutcome::InsideInnerConstruct { .. } | PrefixLexOutcome::InLineComment => {
-                    false
-                }
+                PrefixLexOutcome::InsideInnerConstruct { .. }
+                | PrefixLexOutcome::InLineComment { .. } => false,
                 PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => {
                     hashes >= 1
                         && is_horizontal_line_start(bytes, delim_pos)
@@ -2533,7 +2534,7 @@ fn span_closes_outer_literal(
                 true,
             ) {
                 PrefixLexOutcome::InsideInnerConstruct { .. }
-                | PrefixLexOutcome::InLineComment
+                | PrefixLexOutcome::InLineComment { .. }
                 | PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
                 PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
                     raw_stream,
@@ -9018,15 +9019,57 @@ mod tests {
             vec!["docs"]
         );
 
-        let r14_t15_broken_multi = "@agent broken\n@new_file src/docs.rs {\n/*\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 10 } }\n@agent sample2\n@replace src/lib.rs::side {\n    pub fn side() -> i32 {\n// ここまで */\npub fn unclosed_fn() {\n@agent real_good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
-        let p_t15_bm = parse_luna_response_stream(r14_t15_broken_multi, "self").unwrap();
+        let r15_0005_mid_good_rescued = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() -> i32 {\n    // stray close marker */\n    let x = 1;\n";
+        let p_r15_0005 = parse_luna_response_stream(r15_0005_mid_good_rescued, "self").unwrap();
         assert_eq!(
-            p_t15_bm
+            p_r15_0005
                 .iter()
                 .map(|r| r.agent_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["broken", "real_good"]
+            vec!["broken", "good1", "broken_tail"]
         );
+
+        // `110f28aa_0002`: Multi-line `/* ... \n // ... */` between quotes MUST NOT strip trailing `*`:
+        let r15_0002_multiline_blk_with_slashes = "@agent docs\n@new_file src/docs.rs {\npub fn cmp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" == /* multi-line\n    // slashes inside block comment */ *\"//\" }\n}\n";
+        let p_r15_0002 =
+            parse_luna_response_stream(r15_0002_multiline_blk_with_slashes, "self").unwrap();
+        assert_eq!(
+            p_r15_0002
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        // `110f28aa_0003`: Multi-line doc string containing complete `sample1` + incomplete `sample2`
+        // closed mid-line (`...";` or `truncated"`):
+        for r15_0003 in [
+            "@agent docs\n@new_file src/docs.rs {\npub const EX: &str = \"\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 1 } }\n@agent sample2\n@replace src/lib.rs::two {\n    ...\";\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn ex() -> &'static str {\n    \"\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 1 } }\n@agent sample2\n@replace src/lib.rs::two {\n    truncated\"\n}\n}\n",
+        ] {
+            let p_r15_0003 = parse_luna_response_stream(r15_0003, "self").unwrap();
+            assert_eq!(
+                p_r15_0003
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed r15_0003={r15_0003}"
+            );
+        }
+
+        // `110f28aa_0004`: Healthy `good` with `{}` in trailing prose explanation rescued after unclosed quote:
+        for r15_0004 in [
+            "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nNote: empty block {} and \"ready\" state.\n",
+            "@agent broken\n@new_file src/broken.rs {\npub const A: &str = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nNote: returns {} when idle.\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {}\n}\ntypo\"",
+        ] {
+            let p_r15_0004 = parse_luna_response_stream(r15_0004, "self").unwrap();
+            assert_eq!(
+                p_r15_0004[1].agent_id.as_str(),
+                "good",
+                "failed r15_0004={r15_0004}"
+            );
+        }
 
         // 3. T13 Japanese prose glued directly to closing quote (`パッチ ".env"を更新`, `パス "/tmp"です`,
         //    `演算子 "=="を使用`, `("+1"ms)`), 0-hash `r"` outer broken with multiline quote in `good`,
