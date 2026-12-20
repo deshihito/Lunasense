@@ -1916,7 +1916,19 @@ fn section_evidences_stolen_delimiter(
             {
                 return false;
             }
-            let is_outer_close_bridge = is_outer_quote_bridge_glue(b, p, q_open, inner_span);
+            let rest_after_q2 = &b[end..];
+            let rest_line_after_q2 = rest_after_q2
+                .split(|&c| c == b'\n')
+                .next()
+                .unwrap_or(&[])
+                .trim_ascii_end();
+            let looks_like_prose_quoted_op = !rest_after_q2.contains(&b'"')
+                && rest_after_q2.first().copied() == Some(b' ')
+                && rest_line_after_q2.ends_with(b".")
+                && (!inner_span.contains(&b'\n')
+                    && (inner_span == b", " || !inner_span.iter().any(u8::is_ascii_whitespace)));
+            let is_outer_close_bridge =
+                !looks_like_prose_quoted_op && is_outer_quote_bridge_glue(b, p, q_open, inner_span);
             if (kind == StreamLiteralKind::QuotedString || kind == StreamLiteralKind::RawString)
                 && q_open + 1 == rel_end
             {
@@ -2452,7 +2464,10 @@ fn evaluate_string_close_in_code_state(
     }
 
     if in_open_dir {
-        if is_non_brace_expr_open || st.code_brace_depth >= 2 {
+        if is_non_brace_expr_open
+            || st.code_brace_depth >= 2
+            || (!outer_is_balanced && has_clean_outer && st.last_non_ws == Some(b'{'))
+        {
             return false;
         }
         if is_line_start && !is_hashed_raw && !has_same_line_cont {
@@ -2501,7 +2516,7 @@ fn evaluate_string_close_in_code_state(
             Some(b';' | b',' | b')' | b']' | b'}' | b'.' | b'?')
         )
     {
-        return st.saw_any_code || post_byte == Some(b';');
+        return outer_is_balanced || st.saw_any_code || post_byte == Some(b';');
     }
 
     if is_line_start {
@@ -9324,6 +9339,44 @@ mod tests {
         let p_r18_0004 = parse_luna_response_stream(r18_0004, "self").unwrap();
         assert_eq!(
             p_r18_0004
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
+        );
+
+        // Round-19 fuzzer-verified counterexamples across T19/T20 (`@agent sample1` + empty `@agent sample2`
+        // before `", "normal")`), T13 (sentence-initial `", " separates items.` / `"==" compares values.`),
+        // and T18 (`@replace src/lib.rs::ok {\n    ";` after clean `good1`):
+        for r19_docs in [
+            "@agent docs\n@new_file src/docs.rs {\npub fn f() { let _ = (\"\n@agent sample1\n@new_file src/s1.rs { pub fn s1() {} }\n@agent sample2\n\", \"normal\"); }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn f() { let _ = (\"\n@agent sample1\n@new_file src/s1.rs { pub fn s1() {} }\n@agent sample2\n\", \"//\"); }\n}\n",
+        ] {
+            let p_r19_d = parse_luna_response_stream(r19_docs, "self").unwrap();
+            assert_eq!(
+                p_r19_d.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"]
+            );
+        }
+
+        for r19_t13 in ["\", \" separates items.\n", "\"==\" compares values.\n"] {
+            let s_r19_13 = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{r19_t13}"
+            );
+            let p_r19_13 = parse_luna_response_stream(&s_r19_13, "self").unwrap();
+            assert_eq!(
+                p_r19_13
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"]
+            );
+        }
+
+        let r19_t18 = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\n    \";\n";
+        let p_r19_18 = parse_luna_response_stream(r19_t18, "self").unwrap();
+        assert_eq!(
+            p_r19_18
                 .iter()
                 .map(|r| r.agent_id.as_str())
                 .collect::<Vec<_>>(),
