@@ -6286,10 +6286,16 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
         "@replace src/lib.rs::f {\npub fn f() -> i32 {\n    30\n}\n}\n",
     )
     .unwrap();
+    std::fs::create_dir_all(repo_env.join("target/debug/deps")).unwrap();
+    std::fs::write(
+        repo_env.join("target/debug/deps/prebuilt_test_helper.bin"),
+        b"helper",
+    )
+    .unwrap();
     let check_build_out = if cfg!(windows) {
-        "dir build-out\\debug >nul"
+        "dir build-out\\debug >nul && dir target\\debug\\deps\\prebuilt_test_helper.bin >nul"
     } else {
-        "test -d build-out/debug"
+        "test -d build-out/debug && test -f target/debug/deps/prebuilt_test_helper.bin"
     };
     let cli_bo_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
         .env("CARGO_TARGET_DIR", &caller_ct)

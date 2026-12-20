@@ -4408,14 +4408,21 @@ fn prepare_isolated_cleanroom(
     // Only walk & hardlink host `target/debug/deps` when a custom `--verify` command or an
     // unlocked fallback cleanroom might read `./target/debug/deps` directly.
     if has_custom_verify_cmd || guard.cargo_target_dir.is_none() {
+        let legacy_host_deps = repo_root.join("target/debug/deps");
+        let legacy_clean_deps = guard.path().join("target/debug/deps");
+        if legacy_host_deps.is_dir() && !legacy_clean_deps.is_dir() {
+            let _ = hardlink_dir_recursive(&legacy_host_deps, &legacy_clean_deps);
+        }
         let fb_tgt = resolve_cleanroom_fallback_target_dir(guard.path());
         let rel_fb = fb_tgt
             .strip_prefix(guard.path())
             .unwrap_or_else(|_| Path::new("target"));
-        let host_deps = repo_root.join(rel_fb).join("debug/deps");
-        let clean_deps = fb_tgt.join("debug/deps");
-        if host_deps.is_dir() && !clean_deps.is_dir() {
-            let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+        if rel_fb != Path::new("target") {
+            let cfg_host_deps = repo_root.join(rel_fb).join("debug/deps");
+            let cfg_clean_deps = fb_tgt.join("debug/deps");
+            if cfg_host_deps.is_dir() && !cfg_clean_deps.is_dir() {
+                let _ = hardlink_dir_recursive(&cfg_host_deps, &cfg_clean_deps);
+            }
         }
     }
 
