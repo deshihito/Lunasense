@@ -7263,3 +7263,165 @@ fn devin_pr12_regressions_pkg_rename_external_include_unicode_eof_partial_stdin_
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regressions() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_pr12_r2_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"r2_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "# R2 Demo Crate\n").unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn run(x: i32) -> i32 {\n    x + 1\n}\n\npub fn side(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "#![doc = include_str!(\"../README.md\")]\nfn main() {\n    println!(\"{}\", r2_demo::run(1));\n}\n",
+    )
+    .unwrap();
+
+    let git_run = |dir: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lunasense.dev")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lunasense.dev")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    git_run(&repo, &["init", "-q", "-b", "main"]);
+    git_run(&repo, &["config", "user.email", "test@lunasense.dev"]);
+    git_run(&repo, &["config", "user.name", "Lunasense Test"]);
+    git_run(&repo, &["add", "."]);
+    git_run(&repo, &["commit", "-q", "-m", "seed r2 demo"]);
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    // 1. Round-2 Thread #1: Unclosed `@agent bad_outer` containing `@agent example` + valid `@replace src/lib.rs::side`
+    //    inside block comment, raw string, and multiline string MUST NOT commit the example `side` replacement!
+    let r2_t1_stream = "@agent bad_outer\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    /*\n@agent comment_example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99991 }\n}\n    */\n    let _raw_ex = r#\"\n@agent raw_example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99992 }\n}\n\"#;\n    let _str_ex = \"\n@agent str_example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 99993 }\n}\n\";\n    x + 5\n\n@agent real_good\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    x + 100\n}\n}\n";
+    let mut c1 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c1.stdin
+        .take()
+        .unwrap()
+        .write_all(r2_t1_stream.as_bytes())
+        .unwrap();
+    let res1 = c1.wait_with_output().unwrap();
+    assert!(res1.status.success());
+    let out1 = String::from_utf8_lossy(&res1.stdout);
+    assert!(
+        out1.contains("\"promoted_agents\":[\"real_good\"]")
+            && out1.contains("\"isolated_agents\":[\"bad_outer\"]"),
+        "out1={out1}"
+    );
+    let lib_after_t1 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(
+        lib_after_t1.contains("x * 2") && !lib_after_t1.contains("9999"),
+        "example patches inside comments/strings MUST NOT be committed: {lib_after_t1}"
+    );
+
+    // 2. Round-2 Thread #3: Unclosed patch whose string ends in `\` + LF right before `@agent good_bs`
+    //    MUST NOT skip the LF or drop `@agent good_bs`!
+    let r2_t3_stream = "@agent bad_bs\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = \"abc\\\n@agent good_bs\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 50\n}\n}\n";
+    let mut c2 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2.stdin
+        .take()
+        .unwrap()
+        .write_all(r2_t3_stream.as_bytes())
+        .unwrap();
+    let res2 = c2.wait_with_output().unwrap();
+    assert!(res2.status.success());
+    let out2 = String::from_utf8_lossy(&res2.stdout);
+    assert!(
+        out2.contains("\"promoted_agents\":[\"good_bs\"]")
+            && out2.contains("\"isolated_agents\":[\"bad_bs\"]"),
+        "out2={out2}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 50"));
+
+    // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
+    //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
+    //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
+    git_run(&repo, &["mv", "README.md", "README_OLD.md"]);
+    git_run(&repo, &["commit", "-q", "-m", "rename README.md"]);
+
+    let r2_t2_stream = "@new_file notes/extra.txt {\nhello\n}\n";
+    let mut c3 = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c3.stdin
+        .take()
+        .unwrap()
+        .write_all(r2_t2_stream.as_bytes())
+        .unwrap();
+    let res3 = c3.wait_with_output().unwrap();
+    assert!(
+        !res3.status.success(),
+        "deleted doc include_str! target in src/main.rs MUST fail bin check! stdout={} stderr={}",
+        String::from_utf8_lossy(&res3.stdout),
+        String::from_utf8_lossy(&res3.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
