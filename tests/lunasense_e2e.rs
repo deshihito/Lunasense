@@ -7389,6 +7389,79 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         .unwrap()
         .contains("x * 50"));
 
+    // 2b. Round-3 Thread #1: `broken` (missing `}`) with `\` line-continued closed string containing `@agent example`
+    //     + `@replace src/lib.rs::side`, followed by `@agent good_mid`, followed by `@agent broken_tail` (unterminated string at EOF):
+    //     ONLY `good_mid` may be promoted, `broken` & `broken_tail` isolated, and `example` MUST NOT touch `side`!
+    let r3_t1_stream = "@agent broken\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _doc = \"\\\n@agent example\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 { 77777 }\n}\n\";\n    x + 1\n\n@agent good_mid\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    x + 321\n}\n}\n\n@agent broken_tail\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    let _u = \"unterminated_eof\n";
+    let mut c2b = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2b.stdin
+        .take()
+        .unwrap()
+        .write_all(r3_t1_stream.as_bytes())
+        .unwrap();
+    let res2b = c2b.wait_with_output().unwrap();
+    assert!(res2b.status.success());
+    let out2b = String::from_utf8_lossy(&res2b.stdout);
+    assert!(
+        out2b.contains("\"promoted_agents\":[\"good_mid\"]")
+            && out2b.contains("\"isolated_agents\":[\"broken\",\"broken_tail\"]"),
+        "out2b={out2b}"
+    );
+    let lib_after_r3_t1 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(
+        lib_after_r3_t1.contains("x + 321")
+            && lib_after_r3_t1.contains("x * 50")
+            && !lib_after_r3_t1.contains("77777"),
+        "lib_after_r3_t1={lib_after_r3_t1}"
+    );
+
+    // 2c. Round-3 Thread #2: `broken_raw` truncated at `let s = r#"`, followed by `@agent good_raw` returning `r#"ok"#`:
+    //     `good_raw` MUST NOT be swallowed by `broken_raw`'s unclosed `r#"`!
+    let r3_t2_stream = "@agent broken_raw\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = r#\"\n@agent good_raw\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    let _tag = r#\"ok\"#;\n    x * 70 + _tag.len() as i32\n}\n}\n";
+    let mut c2c = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2c.stdin
+        .take()
+        .unwrap()
+        .write_all(r3_t2_stream.as_bytes())
+        .unwrap();
+    let res2c = c2c.wait_with_output().unwrap();
+    assert!(res2c.status.success());
+    let out2c = String::from_utf8_lossy(&res2c.stdout);
+    assert!(
+        out2c.contains("\"promoted_agents\":[\"good_raw\"]")
+            && out2c.contains("\"isolated_agents\":[\"broken_raw\"]"),
+        "out2c={out2c}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 70"));
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
