@@ -1613,36 +1613,89 @@ fn is_rust_expr_opener_end_byte(b: u8) -> bool {
     )
 }
 
-fn strip_trailing_lit_prefix_and_comments(mut s: &[u8]) -> &[u8] {
-    s = s.trim_ascii_end();
-    // Strip trailing `#*` + `r`/`br`/`cr` or `b`/`c` literal prefix attached before Quote 2 (e.g. `== r#"//"`, `== b"//"`)
-    let mut hash_trimmed = s;
-    while hash_trimmed.ends_with(b"#") {
-        hash_trimmed = &hash_trimmed[..hash_trimmed.len() - 1];
+fn strip_trailing_line_comment_on_last_line(s: &[u8]) -> Option<&[u8]> {
+    let line_start = s
+        .iter()
+        .rposition(|&ch| ch == b'\n')
+        .map_or(0, |idx| idx + 1);
+    let line = &s[line_start..];
+    let mut p = 0usize;
+    while p < line.len() {
+        if line[p] == b'/' && p + 1 < line.len() && line[p + 1] == b'/' {
+            return Some(&s[..line_start + p]);
+        }
+        if line[p] == b'/' && p + 1 < line.len() && line[p + 1] == b'*' {
+            if let Some(end) = try_skip_closed_block_comment(line, p) {
+                p = end;
+                continue;
+            }
+            break;
+        }
+        if let Some(end) = try_skip_char_literal_only(line, p) {
+            p = end;
+            continue;
+        }
+        if line[p] == b'"'
+            || ((line[p] == b'b' || line[p] == b'c') && p + 1 < line.len() && line[p + 1] == b'"')
+        {
+            if let Some(end) = try_skip_closed_quoted_string(line, p) {
+                p = end;
+                continue;
+            }
+            break;
+        }
+        p += 1;
     }
-    let had_hashes = hash_trimmed.len() < s.len();
-    let prefixes: &[&[u8]] = if had_hashes {
-        &[b"br", b"cr", b"r"]
-    } else {
-        &[b"br", b"cr", b"b", b"c", b"r"]
-    };
-    for pfx in prefixes {
-        if hash_trimmed.ends_with(pfx) {
-            let rem = hash_trimmed.len() - pfx.len();
-            if rem > 0
-                && !hash_trimmed[rem - 1].is_ascii_alphanumeric()
-                && hash_trimmed[rem - 1] != b'_'
-            {
-                s = hash_trimmed[..rem].trim_ascii_end();
+    None
+}
+
+fn strip_trailing_lit_prefix_and_comments(mut s: &[u8]) -> &[u8] {
+    loop {
+        let before = s;
+        s = s.trim_ascii_end();
+
+        // Strip trailing `#*` + `r`/`br`/`cr` or `b`/`c` literal prefix attached before Quote 2
+        let mut hash_trimmed = s;
+        while hash_trimmed.ends_with(b"#") {
+            hash_trimmed = &hash_trimmed[..hash_trimmed.len() - 1];
+        }
+        let had_hashes = hash_trimmed.len() < s.len();
+        let prefixes: &[&[u8]] = if had_hashes {
+            &[b"br", b"cr", b"r"]
+        } else {
+            &[b"br", b"cr", b"b", b"c", b"r"]
+        };
+        for pfx in prefixes {
+            if hash_trimmed.ends_with(pfx) {
+                let rem = hash_trimmed.len() - pfx.len();
+                if rem > 0
+                    && !hash_trimmed[rem - 1].is_ascii_alphanumeric()
+                    && hash_trimmed[rem - 1] != b'_'
+                    && hash_trimmed[rem - 1] != b'\''
+                {
+                    s = hash_trimmed[..rem].trim_ascii_end();
+                    break;
+                }
+            }
+        }
+
+        // Strip trailing closed `/* ... */` block comments (e.g. `== /* cmp */ "//"`)
+        while s.ends_with(b"*/") {
+            if let Some(open_pos) = s[..s.len() - 2].windows(2).rposition(|w| w == b"/*") {
+                s = s[..open_pos].trim_ascii_end();
+            } else {
                 break;
             }
         }
-    }
-    // Strip trailing closed `/* ... */` block comments (e.g. `== /* cmp */ "//"`)
-    while s.ends_with(b"*/") {
-        if let Some(open_pos) = s[..s.len() - 2].windows(2).rposition(|w| w == b"/*") {
-            s = s[..open_pos].trim_ascii_end();
-        } else {
+
+        // Strip trailing `// ...` comment on the final line of a multi-line span
+        if s.contains(&b'\n') {
+            if let Some(without_cmt) = strip_trailing_line_comment_on_last_line(s) {
+                s = without_cmt.trim_ascii_end();
+            }
+        }
+
+        if s.len() == before.len() {
             break;
         }
     }
@@ -1685,6 +1738,86 @@ fn ends_with_rust_expr_opener(raw_bytes: &[u8]) -> bool {
     false
 }
 
+fn starts_with_rust_post_quote_continuation(inner_q: &[u8]) -> bool {
+    let trimmed_iq = inner_q.trim_ascii_start();
+    trimmed_iq.first().is_some_and(|&ch| {
+        matches!(
+            ch,
+            b';' | b','
+                | b'.'
+                | b')'
+                | b']'
+                | b'}'
+                | b'?'
+                | b'+'
+                | b'='
+                | b'!'
+                | b'&'
+                | b'|'
+                | b'/'
+        )
+    }) || trimmed_iq.starts_with(b"as ")
+        || trimmed_iq.starts_with(b"as\t")
+}
+
+fn is_quote_at_outer_close_pos(b: &[u8], token_start: usize, q_open: usize) -> bool {
+    is_horizontal_line_start(b, q_open)
+        || (b[token_start] == b'"'
+            && q_open > 0
+            && !matches!(
+                b[q_open - 1],
+                b' ' | b'\t' | b'(' | b'[' | b'{' | b'=' | b',' | b';'
+            ))
+}
+
+fn is_outer_quote_bridge_glue(b: &[u8], token_start: usize, q_open: usize, inner_q: &[u8]) -> bool {
+    let q1_at_close_pos = is_quote_at_outer_close_pos(b, token_start, q_open);
+    if !q1_at_close_pos {
+        return false;
+    }
+    let is_multiline = inner_q.contains(&b'\n');
+    (inner_q.starts_with(b";") && inner_q.trim_ascii_end().len() > 1)
+        || (is_multiline && ends_with_rust_expr_opener(inner_q))
+        || (!is_multiline
+            && starts_with_rust_post_quote_continuation(inner_q)
+            && ends_with_rust_expr_opener(inner_q))
+}
+
+/// Detect when a fake quoted string `q_open..end` (formed by pairing an outer string's closing `"`
+/// with the opening `"` of a subsequent string literal like `"//"`, `" //"`, `"x //"`, or `"/*"`)
+/// immediately exposes `//` or `/*` inside that second string literal, flipping quote parity by
+/// hiding the second string literal's real closing `"`.
+fn post_quote_exposes_parity_flipping_comment(b: &[u8], after_quote: usize) -> bool {
+    let n = b.len();
+    let mut k = after_quote;
+    while k < n && b[k] != b'\n' {
+        if b[k] == b'\\' {
+            k = (k + 2).min(n);
+            continue;
+        }
+        if b[k] == b'"' {
+            return false;
+        }
+        if b[k] == b'/' && k + 1 < n && b[k + 1] == b'/' {
+            let rest_line = b[k + 2..].split(|&c| c == b'\n').next().unwrap_or(&[]);
+            return rest_line.contains(&b'"');
+        }
+        if b[k] == b'/' && k + 1 < n && b[k + 1] == b'*' {
+            if let Some(ce) = try_skip_closed_block_comment(b, k) {
+                let q_cnt = b[k + 2..ce - 2].iter().filter(|&&c| c == b'"').count();
+                if q_cnt % 2 == 1 {
+                    return true;
+                }
+                k = ce;
+                continue;
+            }
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
 fn section_evidences_stolen_delimiter(
     slice: &str,
     rel_end: usize,
@@ -1696,7 +1829,6 @@ fn section_evidences_stolen_delimiter(
         return false;
     }
     let mut p = 0usize;
-    let mut slice_brace_depth = 0usize;
     let mut matched_stolen_role = false;
     while p < n {
         if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
@@ -1758,66 +1890,27 @@ fn section_evidences_stolen_delimiter(
             let Some(end) = try_skip_closed_quoted_string(b, p) else {
                 return false;
             };
-            if slice_brace_depth == 0 && b.get(end..end + 2) == Some(b"//") {
-                let rest_line = b[end + 2..].split(|&c| c == b'\n').next().unwrap_or(&[]);
-                if rest_line.contains(&b'"') {
-                    return false;
-                }
+            let inner_span = &b[q_open + 1..end - 1];
+            let is_outer_close_bridge = is_outer_quote_bridge_glue(b, p, q_open, inner_span);
+            if is_outer_close_bridge && post_quote_exposes_parity_flipping_comment(b, end) {
+                return false;
             }
-            if slice_brace_depth == 0 && b.get(end..end + 2) == Some(b"/*") {
-                if let Some(ce) = try_skip_closed_block_comment(b, end) {
-                    let q_cnt = b[end + 2..ce - 2].iter().filter(|&&c| c == b'"').count();
-                    if q_cnt % 2 == 1 {
-                        return false;
-                    }
-                }
-            }
-            let q2_glued_to_payload = slice
-                .get(end..)
-                .and_then(|s| s.chars().next())
-                .is_some_and(|c| c == '"' || c == '_' || c.is_alphanumeric());
-            if kind == StreamLiteralKind::QuotedString && q_open + 1 == rel_end {
-                let inner_q = &b[rel_end..end - 1];
-                let trimmed_iq = inner_q.trim_ascii_start();
-                let starts_with_rust_continuation = trimmed_iq.first().is_some_and(|&ch| {
-                    matches!(
-                        ch,
-                        b';' | b','
-                            | b'.'
-                            | b')'
-                            | b']'
-                            | b'}'
-                            | b'?'
-                            | b'+'
-                            | b'='
-                            | b'!'
-                            | b'&'
-                            | b'|'
-                            | b'/'
-                    )
-                }) || trimmed_iq.starts_with(b"as ");
-                let q1_at_close_pos = is_horizontal_line_start(b, q_open)
-                    || (b[p] == b'"' && q_open > 0 && !matches!(b[q_open - 1], b' ' | b'\t'));
-                let is_multiline = inner_q.contains(&b'\n');
-                let is_outer_close_bridge = q2_glued_to_payload
-                    || (inner_q.starts_with(b";") && inner_q.trim_ascii_end().len() > 1)
-                    || (is_multiline && q1_at_close_pos && ends_with_rust_expr_opener(inner_q))
-                    || (!is_multiline
-                        && slice_brace_depth == 0
-                        && q1_at_close_pos
-                        && starts_with_rust_continuation
-                        && ends_with_rust_expr_opener(inner_q));
+            if (kind == StreamLiteralKind::QuotedString || kind == StreamLiteralKind::RawString)
+                && q_open + 1 == rel_end
+            {
                 if !is_outer_close_bridge {
                     matched_stolen_role = true;
                 }
-            }
-            if kind != StreamLiteralKind::QuotedString && q_open < rel_end && rel_end < end {
-                let inner_q = &b[q_open + 1..end - 1];
+            } else if kind != StreamLiteralKind::QuotedString && q_open < rel_end && rel_end < end {
+                let q1_at_close_pos = is_quote_at_outer_close_pos(b, p, q_open);
+                let q2_ascii_glued = q1_at_close_pos
+                    && b.get(end)
+                        .is_some_and(|&ch| ch == b'"' || ch == b'_' || ch.is_ascii_alphanumeric());
                 let raw_hash_span = &b[q_open + 1..rel_end];
                 let all_hashes =
                     !raw_hash_span.is_empty() && raw_hash_span.iter().all(|&c| c == b'#');
                 let after_hashes = b.get(rel_end).copied();
-                let is_raw_close_bridge = q2_glued_to_payload
+                let is_raw_close_bridge = q2_ascii_glued
                     || (all_hashes
                         && matches!(
                             after_hashes,
@@ -1840,21 +1933,11 @@ fn section_evidences_stolen_delimiter(
                                     | b'/'
                             )
                         ));
-                if !inner_q.contains(&b'\n') && !is_raw_close_bridge {
+                if !inner_span.contains(&b'\n') && !is_raw_close_bridge {
                     matched_stolen_role = true;
                 }
             }
             p = end;
-            continue;
-        }
-        if b[p] == b'{' {
-            slice_brace_depth += 1;
-            p += 1;
-            continue;
-        }
-        if b[p] == b'}' {
-            slice_brace_depth = slice_brace_depth.saturating_sub(1);
-            p += 1;
             continue;
         }
         p = advance_one_utf8_char(slice, p);
@@ -1862,12 +1945,16 @@ fn section_evidences_stolen_delimiter(
     matched_stolen_role
 }
 
-/// Check whether `slice` (`cand_agent..next_agent`) is a self-contained, lexically balanced
-/// standalone `@agent` section with at least one valid patch directive.
+/// Check whether `slice` (`cand_agent..next_agent`) is a self-contained, lexically and
+/// brace-balanced standalone `@agent` section with at least one valid patch directive and zero
+/// leaked outer closing braces or parity-flipping fake-comment string bridges.
 fn is_clean_bridged_agent_section(slice: &str) -> bool {
     let b = slice.as_bytes();
     let n = b.len();
     let mut p = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pending_directive_open = false;
+    let mut saw_closed_directive = false;
     while p < n {
         if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
             p += 2;
@@ -1909,13 +1996,48 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
             }
         }
         if b[p] == b'"' || ((b[p] == b'b' || b[p] == b'c') && p + 1 < n && b[p + 1] == b'"') {
+            let q_open = if b[p] == b'"' { p } else { p + 1 };
             let Some(end) = try_skip_closed_quoted_string(b, p) else {
                 return false;
             };
+            let inner_span = &b[q_open + 1..end - 1];
+            if is_outer_quote_bridge_glue(b, p, q_open, inner_span)
+                && post_quote_exposes_parity_flipping_comment(b, end)
+            {
+                return false;
+            }
             p = end;
             continue;
         }
+        if brace_depth == 0 && b[p] == b'@' && is_stream_patch_directive_at(slice, p).is_some() {
+            pending_directive_open = true;
+        }
+        if b[p] == b'{' {
+            if brace_depth == 0 {
+                if !pending_directive_open {
+                    return false;
+                }
+                pending_directive_open = false;
+            }
+            brace_depth += 1;
+            p += 1;
+            continue;
+        }
+        if b[p] == b'}' {
+            if brace_depth == 0 {
+                return false;
+            }
+            brace_depth -= 1;
+            if brace_depth == 0 {
+                saw_closed_directive = true;
+            }
+            p += 1;
+            continue;
+        }
         p = advance_one_utf8_char(slice, p);
+    }
+    if brace_depth != 0 || pending_directive_open || !saw_closed_directive {
+        return false;
     }
     parse_luna_patches("probe", slice).is_ok()
 }
@@ -1949,6 +2071,7 @@ fn raw_string_opening_hashes(b: &[u8], i: usize) -> Option<usize> {
 struct PrefixCodeState {
     saw_any_code: bool,
     saw_directive: bool,
+    saw_closed_directive: bool,
     unclosed_directive_brace: bool,
     saw_tokens_after_directive_close: bool,
     code_brace_depth: usize,
@@ -1959,13 +2082,8 @@ struct PrefixCodeState {
 }
 
 enum PrefixLexOutcome {
-    InsideInnerConstruct {
-        same_line_as_delim: bool,
-    },
-    InLineComment {
-        unclosed_directive_brace: bool,
-        code_brace_depth: usize,
-    },
+    InsideInnerConstruct { same_line_as_delim: bool },
+    InLineComment,
     InUnclosedQuotedBeforeRawClose,
     Code(PrefixCodeState),
 }
@@ -2023,10 +2141,7 @@ fn lex_prefix_before_closing_delim(
                 p = p + 2 + rel_nl + 1;
                 continue;
             }
-            return PrefixLexOutcome::InLineComment {
-                unclosed_directive_brace: !directive_brace_depths.is_empty(),
-                code_brace_depth,
-            };
+            return PrefixLexOutcome::InLineComment;
         }
         if b[p] == b'/' && p + 1 < m && b[p + 1] == b'*' {
             let Some(end) = try_skip_closed_block_comment(b, p) else {
@@ -2152,12 +2267,6 @@ fn lex_prefix_before_closing_delim(
             if closed_outermost_dir {
                 saw_closed_directive = true;
                 saw_tokens_after_directive_close = false;
-                saw_any_code = true;
-                prev_non_ws = last_non_ws;
-                last_non_ws = Some(b'}');
-                last_word_is_expr_kw = false;
-                p += 1;
-                continue;
             }
             saw_any_code = true;
             prev_non_ws = last_non_ws;
@@ -2199,6 +2308,7 @@ fn lex_prefix_before_closing_delim(
     PrefixLexOutcome::Code(PrefixCodeState {
         saw_any_code,
         saw_directive,
+        saw_closed_directive,
         unclosed_directive_brace: !directive_brace_depths.is_empty(),
         saw_tokens_after_directive_close,
         code_brace_depth,
@@ -2255,11 +2365,14 @@ fn is_rest_of_line_blank(bytes: &[u8], mut k: usize) -> bool {
     matches!(bytes.get(k).copied(), None | Some(b'\n' | b'\r'))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_string_close_in_code_state(
     raw_stream: &str,
     delim_pos: usize,
     end: usize,
+    sec_end: usize,
     outer_is_balanced: bool,
+    has_clean_outer: bool,
     is_hashed_raw: bool,
     st: &PrefixCodeState,
 ) -> bool {
@@ -2271,6 +2384,10 @@ fn evaluate_string_close_in_code_state(
     let is_line_start = is_horizontal_line_start(bytes, delim_pos);
     let in_open_dir = st.unclosed_directive_brace;
     let has_same_line_cont = has_rust_continuation_on_same_line(bytes, end);
+    let tail_after = raw_stream
+        .get(end..sec_end)
+        .map_or("", str::trim_ascii_start);
+    let has_next_line_cont = has_rust_continuation_on_same_line(tail_after.as_bytes(), 0);
     let is_single_colon = st.last_non_ws == Some(b':') && st.prev_non_ws != Some(b':');
     let raw_expr_open = st.last_word_is_expr_kw
         || is_single_colon
@@ -2288,21 +2405,33 @@ fn evaluate_string_close_in_code_state(
         return false;
     }
 
-    if is_line_start
-        && !outer_is_balanced
-        && !in_open_dir
-        && st.saw_tokens_after_directive_close
-        && !has_same_line_cont
-    {
+    if in_open_dir {
+        if is_non_brace_expr_open || st.code_brace_depth >= 2 {
+            return false;
+        }
+        if !is_line_start || (!is_hashed_raw && !has_same_line_cont) {
+            return false;
+        }
+    }
+
+    if is_non_brace_expr_open {
         return false;
+    }
+
+    if is_line_start && !outer_is_balanced && !in_open_dir && !has_same_line_cont {
+        if st.saw_tokens_after_directive_close {
+            return false;
+        }
+        if st.saw_closed_directive
+            && tail_after.is_empty()
+            && (sec_end == bytes.len() || has_clean_outer)
+        {
+            return false;
+        }
     }
 
     if is_hashed_raw && is_line_start {
-        return !is_non_brace_expr_open && !(in_open_dir && st.code_brace_depth >= 2);
-    }
-
-    if is_non_brace_expr_open || (in_open_dir && st.code_brace_depth >= 2) {
-        return false;
+        return true;
     }
 
     if is_line_start
@@ -2314,28 +2443,32 @@ fn evaluate_string_close_in_code_state(
         return st.saw_any_code || post_byte == Some(b';');
     }
 
-    if in_open_dir && st.last_non_ws == Some(b'{') && st.code_brace_depth >= 1 {
-        return false;
-    }
-
     if is_line_start {
-        st.saw_directive && (has_same_line_cont || is_rest_of_line_blank(bytes, end))
+        (outer_is_balanced || st.saw_directive)
+            && (has_same_line_cont || is_rest_of_line_blank(bytes, end))
     } else if delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t') {
         has_same_line_cont
     } else {
-        !(in_open_dir && delim_pos > 0 && bytes[delim_pos - 1] == b'{' && st.code_brace_depth >= 1)
+        !(!outer_is_balanced
+            && !has_same_line_cont
+            && tail_after.is_empty()
+            && ((!in_open_dir && st.saw_tokens_after_directive_close && sec_end == bytes.len())
+                || (has_clean_outer && !has_next_line_cont)))
     }
 }
 
 /// Verify whether the closing delimiter of `p..end` at `end` structurally terminates an outer
 /// comment/raw-string/quoted-string started at `p` (as opposed to opening a new literal or sitting
 /// inside a comment/literal of `last_agent`).
+#[allow(clippy::too_many_arguments)]
 fn span_closes_outer_literal(
     raw_stream: &str,
     p: usize,
     end: usize,
+    sec_end: usize,
     last_agent: usize,
     outer_is_balanced: bool,
+    has_clean_outer: bool,
     kind: StreamLiteralKind,
 ) -> bool {
     let bytes = raw_stream.as_bytes();
@@ -2349,11 +2482,7 @@ fn span_closes_outer_literal(
                     !same_line_as_delim
                 }
                 PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
-                PrefixLexOutcome::InLineComment {
-                    unclosed_directive_brace,
-                    code_brace_depth,
-                } => !(unclosed_directive_brace && code_brace_depth >= 2),
-                PrefixLexOutcome::Code(_) => true,
+                PrefixLexOutcome::InLineComment | PrefixLexOutcome::Code(_) => true,
             }
         }
         StreamLiteralKind::RawString => {
@@ -2371,8 +2500,9 @@ fn span_closes_outer_literal(
             match lex_prefix_before_closing_delim(
                 raw_stream, last_agent, delim_pos, lex_kind, false,
             ) {
-                PrefixLexOutcome::InsideInnerConstruct { .. }
-                | PrefixLexOutcome::InLineComment { .. } => false,
+                PrefixLexOutcome::InsideInnerConstruct { .. } | PrefixLexOutcome::InLineComment => {
+                    false
+                }
                 PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => {
                     hashes >= 1
                         && is_horizontal_line_start(bytes, delim_pos)
@@ -2382,7 +2512,9 @@ fn span_closes_outer_literal(
                     raw_stream,
                     delim_pos,
                     end,
+                    sec_end,
                     outer_is_balanced,
+                    has_clean_outer,
                     hashes >= 1,
                     st,
                 ),
@@ -2401,13 +2533,15 @@ fn span_closes_outer_literal(
                 true,
             ) {
                 PrefixLexOutcome::InsideInnerConstruct { .. }
-                | PrefixLexOutcome::InLineComment { .. }
+                | PrefixLexOutcome::InLineComment
                 | PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
                 PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
                     raw_stream,
                     delim_pos,
                     end,
+                    sec_end,
                     outer_is_balanced,
+                    has_clean_outer,
                     false,
                     st,
                 ),
@@ -2531,8 +2665,10 @@ fn detect_bridged_agent_in_literal_span(
         raw_stream,
         p,
         end,
+        sec_end,
         last_agent,
         outer_close_idx.is_some(),
+        first_clean_outer.is_some(),
         kind,
     ) {
         return Some(rescued_target);
@@ -8844,6 +8980,109 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["broken", "good"],
                 "failed on note_tail={note_tail:?}"
+            );
+        }
+
+        // Round-14 comprehensive regressions across T13, T15, T18, T19, T20:
+        // 1. T19 & T20 parity-flipping comment bridges with leading space/tokens (`" //"` / `"x //"`),
+        //    multi-line `//` comments between quotes, `.trim() == " //"`, `let c = " //";`,
+        //    same-line closing braces `" == *"//" } }`, 3-tuple `", "plain", "//",`, and
+        //    abbreviated/unclosed inner `@agent sample` at brace_depth >= 1:
+        for docs_case in [
+            "@agent docs\n@new_file src/docs.rs {\npub const EX: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\", \" //\",\n);\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const EX: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\",\n    // second tuple item\n    \"//\",\n);\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn cmp() -> bool {\n    *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\"\n    // compare with comment prefix\n    == *\"x //\"\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn cmp_same_line() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" == *\"//\" } }\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn cmp_unclosed_sample() -> bool {\n    *\"\n@agent sample\n@new_file src/sample.rs {\npub fn sample() -> &'static str {\n\" == *\"//\"\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn demo() {\n    let ex = \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\";\n    let c = \" //\";\n    let _ = (ex, c);\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const T3: (&str, &str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\",\n    \"plain\",\n    \"//\",\n);\n}\n",
+            "@agent docs\n@new_file src/template.rs {\npub fn template() -> &'static str {\n    \"\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n@agent notes\n\"\n}\n}\n",
+        ] {
+            let p_dc = parse_luna_response_stream(docs_case, "self").unwrap();
+            assert_eq!(
+                p_dc.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed docs_case={docs_case}"
+            );
+        }
+
+        // 2. T15 multi-sample block comment closed via `// end of example */` (both balanced `@agent docs`
+        //    and unclosed `@agent broken` when `sample2` has unclosed brace depth >= 2):
+        let r14_t15_docs_multi = "@agent docs\n@new_file src/docs.rs {\n/*\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 10 } }\n@agent sample2\n@replace src/lib.rs::side {\n    pub fn side() -> i32 {\n// end of example */\npub fn doc_fn() -> i32 { 1 }\n}\n";
+        let p_t15_dm = parse_luna_response_stream(r14_t15_docs_multi, "self").unwrap();
+        assert_eq!(
+            p_t15_dm
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r14_t15_broken_multi = "@agent broken\n@new_file src/docs.rs {\n/*\n@agent sample1\n@replace src/lib.rs::one { pub fn one() -> i32 { 10 } }\n@agent sample2\n@replace src/lib.rs::side {\n    pub fn side() -> i32 {\n// ここまで */\npub fn unclosed_fn() {\n@agent real_good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_t15_bm = parse_luna_response_stream(r14_t15_broken_multi, "self").unwrap();
+        assert_eq!(
+            p_t15_bm
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "real_good"]
+        );
+
+        // 3. T13 Japanese prose glued directly to closing quote (`パッチ ".env"を更新`, `パス "/tmp"です`,
+        //    `演算子 "=="を使用`, `("+1"ms)`), 0-hash `r"` outer broken with multiline quote in `good`,
+        //    and bare trailing `"` / `Width: 5"` at EOF after `@replace`:
+        for t13_tail in [
+            "パッチ \"ready\"を適用しました。\n",
+            "設定ファイル \".env\"を更新しました。\n",
+            "出力パス \"/tmp\"です。\n",
+            "比較演算子 \"==\"を使用。\n",
+            "Done (\"+1\"ms).\n",
+            "\"\n",
+            "Width: 5\"\n",
+        ] {
+            let s_t13_jp = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{t13_tail}"
+            );
+            let p_t13_jp = parse_luna_response_stream(&s_t13_jp, "self").unwrap();
+            assert_eq!(
+                p_t13_jp
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"],
+                "failed on t13_tail={t13_tail:?}"
+            );
+        }
+
+        let r14_t13_r0_multiline = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = r\"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nExample: \"line1\nline2\".\n";
+        let p_t13_r0m = parse_luna_response_stream(r14_t13_r0_multiline, "self").unwrap();
+        assert_eq!(
+            p_t13_r0m
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // 4. T18 depth-1 `@new_file` / `@replace` unclosed line-start quote after inner `}` (both unclosed
+        //    and balanced-steal `\n}`), plus bare trailing `\n"` and `typo"` after closed `@replace`:
+        for t18_tail in [
+            "@new_file src/tail.rs {\n    pub fn ok() {}\n    \"\n",
+            "@new_file src/tail.rs {\n    pub fn ok() {}\n    \"\n}\n",
+            "@replace src/lib.rs::ok {\npub fn ok() {}\n}\n\"\n",
+            "@replace src/lib.rs::ok {\npub fn ok() {}\n}\ntypo\"",
+        ] {
+            let s_t18_r14 = format!(
+                "@agent broken\n@new_file src/broken.rs {{\n    pub const A: &str = \"\n@agent good1\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n@agent broken_tail\n{t18_tail}"
+            );
+            let p_t18_r14 = parse_luna_response_stream(&s_t18_r14, "self").unwrap();
+            assert_eq!(
+                p_t18_r14
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good1", "broken_tail"],
+                "failed on t18_tail={t18_tail:?}"
             );
         }
 

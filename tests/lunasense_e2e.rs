@@ -7718,6 +7718,49 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         .unwrap()
         .contains("x * 103"));
 
+    // 2k. Round-14 comprehensive E2E across T13, T15, T18, T19, T20:
+    //     - `docs_r14` creates `src/docs_r14.rs` containing multi-sample `/* ... // ここまで */`,
+    //       `", " //",`, and `*"..." == *"x //"` without splitting out any fake `@agent`
+    //     - `broken_r14` leaves an unclosed quote
+    //     - `good_r14` updates `src/lib.rs::side` to `x * 107` with Japanese prose `設定 ".env"を更新`
+    //     - `broken_tail_r14` opens `@new_file src/tail_r14.rs { pub fn ok() {} "` at depth 1
+    let r14_stream = "@agent docs_r14\n@new_file src/docs_r14.rs {\n/*\n@agent sample_blk1\n@new_file src/evil_blk1.rs { pub fn e1() {} }\n@agent sample_blk2\n@replace src/lib.rs::side {\n    pub fn side(x: i32) -> i32 {\n// ここまで */\npub const EX: (&str, &str) = (\n    \"\n@agent sample_tup\n@new_file src/evil_tup.rs { pub fn e2() {} }\nDone!\n\",\n    // second element\n    \" //\",\n);\npub fn cmp_deref() -> bool {\n    *\"\n@agent sample_cmp\n@new_file src/evil_cmp.rs { pub fn e3() {} }\n\" == *\"x //\"\n}\n}\n@agent broken_r14\n@new_file src/broken_r14.rs {\npub const A: &str = \"\n@agent good_r14\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 107\n}\n}\n設定ファイル \".env\"を更新しました。\n@agent broken_tail_r14\n@new_file src/tail_r14.rs {\n    pub fn ok() {}\n    \"\n}\n";
+    let mut c2k = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2k.stdin
+        .take()
+        .unwrap()
+        .write_all(r14_stream.as_bytes())
+        .unwrap();
+    let res2k = c2k.wait_with_output().unwrap();
+    assert!(res2k.status.success());
+    let out2k = String::from_utf8_lossy(&res2k.stdout);
+    assert!(
+        out2k.contains("\"promoted_agents\":[\"docs_r14\",\"good_r14\"]")
+            && out2k.contains("\"isolated_agents\":[\"broken_r14\",\"broken_tail_r14\"]"),
+        "out2k={out2k}"
+    );
+    assert!(repo.join("src/docs_r14.rs").is_file());
+    assert!(!repo.join("src/evil_blk1.rs").exists());
+    assert!(!repo.join("src/evil_tup.rs").exists());
+    assert!(!repo.join("src/evil_cmp.rs").exists());
+    assert!(!repo.join("src/tail_r14.rs").exists());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 107"));
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
