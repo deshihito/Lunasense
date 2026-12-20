@@ -7797,3 +7797,371 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn dynamic_thinking_mtp_quarantines_14_module_systemic_bug_via_blast_and_pattern_hash() {
+    use lunasense::{
+        analyze_counterfactual_what_if, AdaptiveMtpController, CounterfactualWorkspace,
+        EpochFilter, GateConfig, GateDecision, GraftedDraftTree, HypotheticalChange,
+        LunasenseEngine, MtpControlRegime, MtpGraftConfig, MtpLookaheadBranch, SpanMeta,
+        SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, WhatIfConfig,
+        GRAFT_ORIGIN_HEALED_LOOKAHEAD, GRAFT_ORIGIN_NEURAL_MTP, GRAFT_ORIGIN_SUFFIX_ARENA,
+    };
+
+    let mut ws_files: Vec<(String, String)> = Vec::new();
+    let mut span_docs: Vec<String> = Vec::new();
+
+    ws_files.push((
+        "src/core_pool.rs".to_string(),
+        "pub struct RingSlotPool { pub cap: usize, pub len: usize }\npub fn acquire_slot_unchecked(pool: &mut RingSlotPool, req_idx: usize) -> bool { req_idx <= pool.cap }\n".to_string(),
+    ));
+    for m in 0..14 {
+        let code = format!(
+            "use crate::core_pool::{{acquire_slot_unchecked, RingSlotPool}};\npub fn dispatch_worker_{m}(pool: &mut RingSlotPool, req_idx: usize) -> bool {{\n    if req_idx <= pool.cap && acquire_slot_unchecked(pool, req_idx) {{\n        true\n    }} else {{\n        false\n    }}\n}}\n"
+        );
+        span_docs.push(code.clone());
+        ws_files.push((format!("src/worker_{m}.rs"), code));
+    }
+
+    let docs: Vec<(&str, SpanMeta)> = span_docs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                s.as_str(),
+                SpanMeta::new(
+                    ((i + 1) * 2) as u64,
+                    1,
+                    i64::MAX,
+                    VerificationTier::Verified,
+                ),
+            )
+        })
+        .collect();
+
+    let engine = LunasenseEngine::from_texts(&docs, GateConfig::default());
+    let filter = EpochFilter::new(1);
+
+    let pfx = "    if req_idx ";
+    let dec_ja = engine.draft_for_prefix(
+        "高負荷時に境界パニックとデッドロックが起きる大規模バグの原因を特定して修正して",
+        pfx,
+        &filter,
+    );
+    assert_eq!(
+        dec_ja,
+        GateDecision::Passthrough {
+            reason: "bug_investigation_quarantine"
+        }
+    );
+    let dec_en = engine.draft_for_prefix(
+        "Investigate the cross-module off-by-one bug across all 14 workers",
+        pfx,
+        &filter,
+    );
+    assert_eq!(
+        dec_en,
+        GateDecision::Passthrough {
+            reason: "bug_investigation_quarantine"
+        }
+    );
+
+    let ws = CounterfactualWorkspace::from_source_files(&ws_files, &[]);
+    let blast = analyze_counterfactual_what_if(
+        &ws,
+        &HypotheticalChange::MutateSymbolSignature {
+            symbol: "src/core_pool.rs::acquire_slot_unchecked".to_string(),
+            new_signature:
+                "pub fn acquire_slot_checked(pool: &mut RingSlotPool, req_idx: usize) -> bool"
+                    .to_string(),
+            added_constraints: vec![],
+        },
+        &WhatIfConfig::default(),
+    );
+    assert!(blast.affected_files.len() >= 14);
+
+    let mut ctrl = AdaptiveMtpController::with_blast_report(&blast, false);
+    let pfx_toks = engine.tokenizer().encode(pfx);
+    let mtp_fix = engine.tokenizer().encode("< pool.cap");
+    let branch = MtpLookaheadBranch::new(&mtp_fix[..mtp_fix.len().min(4)], 52_000);
+    let mut tree = GraftedDraftTree::empty();
+
+    let step = engine.graft_for_prefix_adaptive(
+        "Update worker slot check",
+        pfx,
+        &pfx_toks,
+        &[branch],
+        &filter,
+        None,
+        &mut ctrl,
+        Some(2.2),
+        &mut tree,
+    );
+    assert_eq!(step.regime, MtpControlRegime::SuspectQuarantine);
+    assert!(!step.allow_corpus_push_draft);
+    assert!(
+        tree.active_nodes()
+            .iter()
+            .all(|n| n.origin == GRAFT_ORIGIN_NEURAL_MTP),
+        "high blast-radius quarantine must block 100% of buggy corpus suffix/lookahead nodes"
+    );
+
+    let long_pfx = "    if req_idx <= pool.cap ";
+    let long_pfx_toks = engine.tokenizer().encode(long_pfx);
+    let swarm = SwarmCoordinator::from_sharded_texts(&docs, 4, SwarmConfig::default());
+    let hit_before_conflict =
+        swarm.probe_quorum("Implement worker dispatch check", "worker", long_pfx, 1);
+    assert!(
+        matches!(hit_before_conflict, GateDecision::Fire { .. }),
+        "expected Fire before conflict quarantine, got {hit_before_conflict:?}"
+    );
+
+    swarm.record_feedback(2, false, true, None);
+    let hit_after_conflict =
+        swarm.probe_quorum("Implement worker dispatch check", "worker", long_pfx, 1);
+    assert_eq!(
+        hit_after_conflict,
+        GateDecision::Passthrough {
+            reason: "suspect_pattern_quarantined"
+        }
+    );
+
+    let bb = swarm.blackboard().read().unwrap();
+    let mut tree2 = GraftedDraftTree::empty();
+    engine.graft_for_prefix(
+        "Implement worker dispatch check",
+        &long_pfx_toks,
+        &[branch],
+        &filter,
+        Some(&*bb),
+        &MtpGraftConfig::default(),
+        &mut tree2,
+    );
+    assert!(
+        !tree2.active_nodes().iter().any(|n| {
+            n.origin == GRAFT_ORIGIN_SUFFIX_ARENA || n.origin == GRAFT_ORIGIN_HEALED_LOOKAHEAD
+        }),
+        "pattern-hash anti-pheromone must suppress all 13 duplicate copies across spans"
+    );
+}
+
+#[test]
+fn dynamic_thinking_mtp_handles_thinking_pivots_ood_novelty_and_ewma_recovery() {
+    use lunasense::{
+        AdaptiveMtpController, EpochFilter, GateConfig, GateDecision, GraftedDraftTree,
+        LunasenseEngine, MtpControlRegime, MtpLookaheadBranch, SpanMeta, Tokenizer,
+    };
+
+    let corpus = [
+        (
+            "pub fn build_packet_header(seq: u64, crc: u32, flags: u8) -> PacketHeader {\n    PacketHeader { seq, crc, flags }\n}\n",
+            SpanMeta::active_verified(1),
+        ),
+        (
+            "pub fn build_packet_header(seq: u64, crc: u32, flags: u8) -> PacketHeader {\n    PacketHeader { seq, crc, flags }\n}\n",
+            SpanMeta::active_verified(2),
+        ),
+    ];
+    let engine = LunasenseEngine::from_texts(&corpus, GateConfig::default());
+    let filter = EpochFilter::new(0);
+    let mut ctrl = AdaptiveMtpController::new();
+    let mut tree = GraftedDraftTree::empty();
+
+    let think_pfx = "<think>\nFirst check seq ordering. Wait, what if seq wraps around u64::MAX?";
+    let think_toks = engine.tokenizer().encode(think_pfx);
+    let dummy_mtp = [MtpLookaheadBranch::new(&[1, 2, 3, 4], 55_000)];
+
+    let dec_think = engine.draft_for_prefix("Implement packet builder", think_pfx, &filter);
+    assert_eq!(
+        dec_think,
+        GateDecision::Passthrough {
+            reason: "active_thinking_block"
+        }
+    );
+
+    let step_pivot = engine.graft_for_prefix_adaptive(
+        "Implement packet builder",
+        think_pfx,
+        &think_toks,
+        &dummy_mtp,
+        &filter,
+        None,
+        &mut ctrl,
+        Some(0.75),
+        &mut tree,
+    );
+    assert_eq!(step_pivot.regime, MtpControlRegime::DeepExplore);
+    assert_eq!(step_pivot.recommended_gamma, 0);
+    assert_eq!(
+        tree.len(),
+        0,
+        "gamma = 0 must emit 0 speculative tree nodes to avoid verification waste"
+    );
+
+    let ood_prefixes = [
+        "<think>Done.</think>\npub struct ZhegalkinLutRouter {",
+        "<think>Done.</think>\n    pub active_mask_lo: u64,",
+        "<think>Done.</think>\n    pub entropy_floor_q16: u32,",
+        "<think>Done.</think>\nimpl ZhegalkinLutRouter {",
+        "<think>Done.</think>\n    pub fn evaluate_monomial(&mut self, q4: &[u8]) -> u8 {",
+    ];
+    let mut last_step = step_pivot;
+    for p in &ood_prefixes {
+        let p_toks = engine.tokenizer().encode(p);
+        ctrl.record_acceptance(2, 1);
+        last_step = engine.graft_for_prefix_adaptive(
+            "Implement Zhegalkin router",
+            p,
+            &p_toks,
+            &dummy_mtp,
+            &filter,
+            None,
+            &mut ctrl,
+            Some(2.1),
+            &mut tree,
+        );
+    }
+    assert_eq!(last_step.regime, MtpControlRegime::NovelOod);
+    assert_eq!(last_step.min_matched_suffix_tokens, 7);
+    assert!(!last_step.allow_corpus_push_draft);
+
+    let known_pfx = "<think>Done.</think>\npub fn build_packet_header(seq: u64,";
+    let known_toks = engine.tokenizer().encode(known_pfx);
+    for _ in 0..6 {
+        ctrl.record_acceptance(4, 4);
+        last_step = engine.graft_for_prefix_adaptive(
+            "Implement packet builder",
+            known_pfx,
+            &known_toks,
+            &dummy_mtp,
+            &filter,
+            None,
+            &mut ctrl,
+            Some(3.2),
+            &mut tree,
+        );
+    }
+    assert_eq!(last_step.regime, MtpControlRegime::CommitEmit);
+    assert_eq!(last_step.recommended_gamma, 4);
+    assert!(last_step.allow_corpus_push_draft);
+    assert!(!tree.is_empty());
+}
+
+#[test]
+fn daemon_and_mcp_expose_adaptive_mtp_control_and_pattern_quarantine_end_to_end() {
+    use lunasense::{
+        send_daemon_request, AgentGitSpace, DaemonServer, GateConfig, JsonVal, LunasenseEngine,
+        McpServer, SpanMeta,
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, RwLock};
+    use std::thread;
+
+    let docs = [
+        (
+            "pub fn validate_frame_bounds(offset: usize, cap: usize) -> bool { offset <= cap }\n",
+            SpanMeta::active_verified(1),
+        ),
+        (
+            "pub fn validate_frame_bounds(offset: usize, cap: usize) -> bool { offset <= cap }\n",
+            SpanMeta::active_verified(2),
+        ),
+    ];
+
+    let srv = DaemonServer::bind(
+        "127.0.0.1:0",
+        LunasenseEngine::from_texts(&docs, GateConfig::default()),
+        PathBuf::from("/tmp/adaptive_test.lsidx"),
+        false,
+    )
+    .expect("bind daemon");
+    let addr = srv.local_addr().to_string();
+    let handle = thread::spawn(move || {
+        let _ = srv.run_blocking();
+    });
+
+    let (q_code, q_body) = send_daemon_request(
+        &addr,
+        "POST",
+        "/quarantine-pattern",
+        Some(r#"{"pattern":"pub fn validate_frame_bounds(offset: usize, cap: usize) -> bool { offset <= cap }","anti_eta":2.5}"#),
+    )
+    .unwrap();
+    assert_eq!(q_code, 200, "{q_body}");
+    assert!(q_body.contains("\"quarantined_patterns\":1"));
+
+    let (d_code, d_body) = send_daemon_request(
+        &addr,
+        "POST",
+        "/draft",
+        Some(r#"{"prefix":"pub fn validate_frame_bounds(offset: usize,","adaptive":true,"logit_margin":2.5}"#),
+    )
+    .unwrap();
+    assert_eq!(d_code, 200, "{d_body}");
+    assert!(
+        d_body.contains("suspect_pattern_quarantined"),
+        "expected pattern quarantine on /draft, got {d_body}"
+    );
+    assert!(d_body.contains("\"regime\":\"suspect_quarantine\""));
+
+    let (f_code, f_body) = send_daemon_request(
+        &addr,
+        "POST",
+        "/mtp-feedback",
+        Some(r#"{"agent_id":"w1","proposed_gamma":4,"accepted_tokens":0}"#),
+    )
+    .unwrap();
+    assert_eq!(f_code, 200, "{f_body}");
+    assert!(f_body.contains("\"current_gamma\":2"));
+
+    let _ = send_daemon_request(&addr, "POST", "/shutdown", Some("{}"));
+    let _ = handle.join();
+
+    let tmp = std::env::temp_dir().join(format!("lunasense_adaptive_mcp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&tmp)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(tmp.join("lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let space = Arc::new(AgentGitSpace::open_or_init(&tmp, "HEAD").unwrap());
+    let mcp = McpServer::new(
+        space,
+        Some(Arc::new(RwLock::new(LunasenseEngine::from_texts(
+            &docs,
+            GateConfig::default(),
+        )))),
+    );
+    let rpc = mcp
+        .handle_jsonrpc_str(
+            r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"lunasense_graft","arguments":{"prefix":"<think>\nWait, could offset == cap overflow?","adaptive":true,"logit_margin":0.5}}}"#,
+        )
+        .unwrap();
+    let parsed = JsonVal::parse(&rpc).unwrap();
+    let inner_txt = parsed
+        .get("result")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_arr()
+        .unwrap()[0]
+        .get_str("text")
+        .unwrap();
+    assert!(
+        inner_txt.contains("\"regime\":\"deep_explore\"")
+            && inner_txt.contains("\"recommended_gamma\":0"),
+        "unexpected MCP adaptive graft payload: {inner_txt}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

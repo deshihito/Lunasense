@@ -1,13 +1,15 @@
 //! **Lunasense (`v0.6.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
 //! Integrated **AgentGit Native Shared Space**, **`MTP × Lunasense` Healed Lookahead Tree Grafting**,
-//! **`25,000B` Contract Bitmask DFA**, and **`< 150 µs` Counterfactual What-If + `< 10 µs` UNSAT** engine.
+//! **Closed-Loop Dynamic Thinking-MTP Control (`AdaptiveMtpController`)**, **`25,000B` Contract Bitmask DFA**,
+//! and **`< 150 µs` Counterfactual What-If + `< 10 µs` UNSAT** engine.
 //!
-//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens, accelerates local LLM
-//! tree-attention speculative decoding, and eliminates multi-agent text/ABI/spec conflicts via
-//! **Stigmergic Contract Crystallization**, **Ant-Colony Pheromone Routing**, **Honeybee Quorum
-//! Consensus**, **Exclusive Multi-Granularity Symbol/File Leases**, **Zero-Worktree Git Object
-//! Staging (`refs/lunasense/space/*`)**, **N-Way In-Memory `git merge-tree` Synthesis**, and a
-//! built-in **JSON-RPC 2.0 MCP Server**.
+//! Shortcuts black-box cloud LLM internal reasoning (`Thinking`) tokens, dynamically prevents
+//! speculative latency inversion and systemic-bug corpus inertia across `<think>` pivots and OOD
+//! designs, accelerates local LLM tree-attention speculative decoding, and eliminates multi-agent
+//! text/ABI/spec conflicts via **Stigmergic Contract Crystallization**, **Ant-Colony Pheromone
+//! Routing**, **Canonical Pattern-Hash Quarantine**, **Honeybee Quorum Consensus**, **Exclusive
+//! Multi-Granularity Symbol/File Leases**, **Zero-Worktree Git Object Staging (`refs/lunasense/space/*`)**,
+//! **N-Way In-Memory `git merge-tree` Synthesis**, and a built-in **JSON-RPC 2.0 MCP Server**.
 
 #![forbid(unsafe_code)]
 
@@ -61,16 +63,20 @@ pub use dfa::{
     VOCAB_200K_BYTES, VOCAB_200K_SIZE, VOCAB_200K_WORDS,
 };
 pub use gate::{
-    compute_bayesian_lcb, detect_override_intent, format_tail_push, truncate_to_syntactic_boundary,
-    GateConfig, GateDecision, SafetyGate,
+    compute_bayesian_lcb, detect_bug_investigation_intent, detect_novelty_intent,
+    detect_override_intent, detect_reasoning_pivot_tail, format_tail_push,
+    is_unclosed_thinking_prefix, truncate_to_syntactic_boundary, GateConfig, GateDecision,
+    SafetyGate,
 };
 pub use graft::{
-    synthesize_healed_mtp_graft, DraftTreeNode, GraftedDraftTree, LunasenseSuffixSource,
+    synthesize_healed_mtp_graft, AdaptiveMtpController, AdaptiveMtpSignals, AdaptiveSessionStore,
+    AdaptiveStepDecision, DraftTreeNode, GraftedDraftTree, LunasenseSuffixSource, MtpControlRegime,
     MtpGraftConfig, MtpLookaheadBranch, SuffixContinuationSource, SuffixProposalBuf,
     SuffixQueryLimits, DEFAULT_MIN_MTP_GRAFT_CONFIDENCE_Q16, DEFAULT_TAU_SCORE_Q16,
     GRAFTED_TREE_WIRE_BYTES, GRAFT_ORIGIN_HEALED_LOOKAHEAD, GRAFT_ORIGIN_NEURAL_MTP,
-    GRAFT_ORIGIN_SUFFIX_ARENA, MAX_GRAFT_BRANCH_DEGREE, MAX_GRAFT_LOOKAHEAD_K, MAX_MTP_BRANCHES,
-    MAX_MTP_LOOKAHEAD_TOKENS, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, MTP_ONLY_SPAN_ORD,
+    GRAFT_ORIGIN_SUFFIX_ARENA, MAX_ADAPTIVE_SESSIONS, MAX_GRAFT_BRANCH_DEGREE,
+    MAX_GRAFT_LOOKAHEAD_K, MAX_MTP_BRANCHES, MAX_MTP_LOOKAHEAD_TOKENS, MAX_TOTAL_GRAFT_DEPTH,
+    MAX_TREE_NODES, MTP_ONLY_SPAN_ORD,
 };
 pub use json::JsonVal;
 pub use mcp::{
@@ -88,9 +94,9 @@ pub use suffix::{
     crc32_ieee, InputSpan, RawDraftResult, RootCandidate, SuffixIndex, MAX_DRAFT_DEPTH, Q16_ONE,
 };
 pub use swarm::{
-    extract_primary_symbol, CompactForageHit, ContractCrystal, ForageHit, PheromoneEntry,
-    StigmergicBlackboard, SwarmConfig, SwarmCoordinator, SwarmExecutionPlan, SwarmModuleSpec,
-    SwarmWorkerAssignment,
+    extract_primary_symbol, normalize_code_pattern_hash, CompactForageHit, ContractCrystal,
+    ForageHit, PheromoneEntry, StigmergicBlackboard, SwarmConfig, SwarmCoordinator,
+    SwarmExecutionPlan, SwarmModuleSpec, SwarmWorkerAssignment,
 };
 pub use tokenizer::{SubwordTokenizer, TokenId, Tokenizer};
 pub use verify::{
@@ -216,14 +222,25 @@ impl<T: Tokenizer> LunasenseEngine<T> {
         prefix_text: &str,
         oracle: &O,
     ) -> GateDecision {
-        if self.gate.config().enable_override_intent_guard && detect_override_intent(user_prompt) {
+        let gcfg = self.gate.config();
+        if gcfg.enable_override_intent_guard && detect_override_intent(user_prompt) {
             return GateDecision::Passthrough {
                 reason: "override_intent_detected",
             };
         }
+        if gcfg.enable_bug_inertia_guard && detect_bug_investigation_intent(user_prompt) {
+            return GateDecision::Passthrough {
+                reason: "bug_investigation_quarantine",
+            };
+        }
+        if gcfg.suppress_in_thinking_block && is_unclosed_thinking_prefix(prefix_text) {
+            return GateDecision::Passthrough {
+                reason: "active_thinking_block",
+            };
+        }
 
-        let min_sfx = self.gate.config().min_matched_suffix_tokens;
-        let raw = if self.gate.config().enable_bpe_healing {
+        let min_sfx = gcfg.min_matched_suffix_tokens;
+        let raw = if gcfg.enable_bpe_healing {
             self.index
                 .propose_healed(&self.tokenizer, prefix_text, oracle, min_sfx, 49_152)
         } else {
@@ -237,6 +254,101 @@ impl<T: Tokenizer> LunasenseEngine<T> {
         };
 
         self.gate.evaluate(user_prompt, prefix_text, &raw, &decoded)
+    }
+
+    /// Propose a closed-loop adaptive Push-MTP continuation governed by [`AdaptiveMtpController`]
+    /// and optional [`StigmergicBlackboard`] span + canonical pattern-hash quarantine.
+    pub fn draft_for_prefix_adaptive<O: ValidityOracle>(
+        &self,
+        user_prompt: &str,
+        prefix_text: &str,
+        oracle: &O,
+        blackboard: Option<&StigmergicBlackboard>,
+        controller: &mut AdaptiveMtpController,
+        logit_margin: Option<f32>,
+    ) -> (GateDecision, AdaptiveStepDecision) {
+        let gcfg = self.gate.config();
+        let min_sfx = gcfg.min_matched_suffix_tokens;
+        let raw = if gcfg.enable_bpe_healing {
+            self.index
+                .propose_healed(&self.tokenizer, prefix_text, oracle, min_sfx, 49_152)
+        } else {
+            let toks = self.tokenizer.encode(prefix_text);
+            self.index.propose(&toks, oracle)
+        };
+        let decoded = match &raw.healed_utf8 {
+            Some(s) => s.clone(),
+            None => self.tokenizer.decode(&raw.tokens),
+        };
+        let touches_suspect = blackboard.is_some_and(|bb| {
+            let span_bad = bb
+                .pheromone_entry(raw.primary_span_id)
+                .is_some_and(|e| e.anti_eta >= DEFAULT_BAN_ANTI_ETA);
+            let pat_bad = bb.is_pattern_quarantined(prefix_text, &decoded, DEFAULT_BAN_ANTI_ETA);
+            let closed_bad = truncate_to_syntactic_boundary(prefix_text, &decoded)
+                .is_some_and(|c| bb.is_pattern_quarantined(prefix_text, &c, DEFAULT_BAN_ANTI_ETA));
+            span_bad || pat_bad || closed_bad
+        });
+
+        let sig = AdaptiveMtpSignals::from_prefix(
+            prefix_text,
+            raw.matched_suffix_len,
+            logit_margin,
+            touches_suspect,
+        );
+        let step = controller.decide(user_prompt, sig);
+
+        if gcfg.enable_override_intent_guard && detect_override_intent(user_prompt) {
+            return (
+                GateDecision::Passthrough {
+                    reason: "override_intent_detected",
+                },
+                step,
+            );
+        }
+        if gcfg.enable_bug_inertia_guard && detect_bug_investigation_intent(user_prompt) {
+            return (
+                GateDecision::Passthrough {
+                    reason: "bug_investigation_quarantine",
+                },
+                step,
+            );
+        }
+        if gcfg.suppress_in_thinking_block && sig.in_thinking_block {
+            return (
+                GateDecision::Passthrough {
+                    reason: "active_thinking_block",
+                },
+                step,
+            );
+        }
+        if touches_suspect {
+            return (
+                GateDecision::Passthrough {
+                    reason: "suspect_pattern_quarantined",
+                },
+                step,
+            );
+        }
+        if !step.allow_corpus_push_draft {
+            return (
+                GateDecision::Passthrough {
+                    reason: step.regime.as_str(),
+                },
+                step,
+            );
+        }
+
+        let dec = self.gate.evaluate_with_overrides(
+            user_prompt,
+            prefix_text,
+            &raw,
+            &decoded,
+            step.min_matched_suffix_tokens,
+            step.min_bayesian_lcb,
+            touches_suspect,
+        );
+        (dec, step)
     }
 
     /// Synthesize a unified `<= 128`-node [`GraftedDraftTree`] combining neural `mtp_branches`
@@ -266,6 +378,52 @@ impl<T: Tokenizer> LunasenseEngine<T> {
             cfg,
             out_tree,
         );
+    }
+
+    /// Synthesize a unified [`GraftedDraftTree`] governed dynamically by [`AdaptiveMtpController`]
+    /// (`gamma_t` neural lookahead truncation, OOD suffix elevation, `<think>` pivot gating, and
+    /// cross-module bug / canonical pattern-hash quarantine).
+    #[allow(clippy::too_many_arguments)]
+    pub fn graft_for_prefix_adaptive<O: ValidityOracle>(
+        &self,
+        user_prompt: &str,
+        prefix_text: &str,
+        prefix_tokens: &[TokenId],
+        mtp_branches: &[MtpLookaheadBranch],
+        oracle: &O,
+        blackboard: Option<&StigmergicBlackboard>,
+        controller: &mut AdaptiveMtpController,
+        logit_margin: Option<f32>,
+        out_tree: &mut GraftedDraftTree,
+    ) -> AdaptiveStepDecision {
+        let raw = self.index.propose(prefix_tokens, oracle);
+        let decoded = self.tokenizer.decode(&raw.tokens);
+        let touches_suspect = blackboard.is_some_and(|bb| {
+            let span_bad = bb
+                .pheromone_entry(raw.primary_span_id)
+                .is_some_and(|e| e.anti_eta >= DEFAULT_BAN_ANTI_ETA);
+            let pat_bad = bb.is_pattern_quarantined(prefix_text, &decoded, DEFAULT_BAN_ANTI_ETA);
+            let closed_bad = truncate_to_syntactic_boundary(prefix_text, &decoded)
+                .is_some_and(|c| bb.is_pattern_quarantined(prefix_text, &c, DEFAULT_BAN_ANTI_ETA));
+            span_bad || pat_bad || closed_bad
+        });
+        let sig = AdaptiveMtpSignals::from_prefix(
+            prefix_text,
+            raw.matched_suffix_len,
+            logit_margin,
+            touches_suspect,
+        );
+        let step = controller.decide(user_prompt, sig);
+        self.graft_for_prefix(
+            user_prompt,
+            prefix_tokens,
+            mtp_branches,
+            oracle,
+            blackboard,
+            &step.graft_config,
+            out_tree,
+        );
+        step
     }
 
     /// Transform a user prompt by appending verified continuations for any probes that pass [`SafetyGate`],

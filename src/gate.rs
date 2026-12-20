@@ -1,5 +1,6 @@
-//! Safety Gate (`G4`: Dirichlet/Bayesian LCB + Zero-Alloc Override-Intent Detector +
-//! Multi-Language Syntactic Boundary Closure + Prefix-Cache-Safe Tail Framing).
+//! Safety Gate (`G4`: Dirichlet/Bayesian LCB + Zero-Alloc Override/Bug/Novelty Intent &
+//! `<think>` Reasoning-Pivot Detectors + Multi-Language Syntactic Boundary Closure +
+//! Prefix-Cache-Safe Tail Framing).
 
 use crate::suffix::{RawDraftResult, Q16_ONE};
 
@@ -16,6 +17,12 @@ pub struct GateConfig {
     pub require_syntactic_closure: bool,
     /// Automatically passthrough (`None`) when the user prompt requests an intentional breaking redesign.
     pub enable_override_intent_guard: bool,
+    /// Automatically quarantine Push-MTP corpus injection when investigating bugs, panics, or deadlocks
+    /// so repeated buggy idioms cannot anchor root-cause reasoning (`default: true`).
+    pub enable_bug_inertia_guard: bool,
+    /// Suppress Push-MTP corpus prompt injection while `prefix_text` is inside an unclosed
+    /// `<think>` / `<thinking>` reasoning block (`default: true`).
+    pub suppress_in_thinking_block: bool,
     /// Enable 1-Token BPE Subword Boundary Healing.
     pub enable_bpe_healing: bool,
 }
@@ -36,6 +43,8 @@ impl Default for GateConfig {
             min_bayesian_lcb: 0.80,
             require_syntactic_closure: true,
             enable_override_intent_guard: true,
+            enable_bug_inertia_guard: true,
+            suppress_in_thinking_block: true,
             enable_bpe_healing: true,
         }
     }
@@ -85,6 +94,11 @@ pub fn compute_bayesian_lcb(
 }
 
 #[inline]
+const fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
 fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -104,6 +118,44 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool
             }
             if j == needle_lower.len() {
                 return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Word-boundary-safe ASCII case-insensitive phrase matcher (`0` heap allocations).
+///
+/// Ensures both start and end boundaries of `needle_lower` do not split an ASCII identifier
+/// (`[A-Za-z0-9_]`), so `"bug"` matches `"fix bug"` or `"(bug)"` without matching `"debug"` or `"bug_id"`.
+#[inline]
+fn contains_ascii_word_phrase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    let check_left = is_ascii_word_byte(first);
+    let check_right = is_ascii_word_byte(needle_lower[needle_lower.len() - 1]);
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && (!check_left || i == 0 || !is_ascii_word_byte(haystack[i - 1]))
+        {
+            let mut j = 1usize;
+            while j < needle_lower.len() && haystack[i + j].to_ascii_lowercase() == needle_lower[j]
+            {
+                j += 1;
+            }
+            if j == needle_lower.len() {
+                let end = i + needle_lower.len();
+                if !check_right || end == haystack.len() || !is_ascii_word_byte(haystack[end]) {
+                    return true;
+                }
             }
         }
         i += 1;
@@ -158,6 +210,226 @@ pub fn detect_override_intent(user_prompt: &str) -> bool {
     false
 }
 
+/// Zero-allocation Bug / Root-Cause Investigation Intent Detector (`< 40 ns`, 0 heap allocs).
+///
+/// Detects defect diagnosis and systemic bug-fix prompts so high-frequency buggy corpus idioms
+/// cannot force false confidence (`p_LCB -> 1.0`) during root-cause analysis or cross-module fixes.
+pub fn detect_bug_investigation_intent(user_prompt: &str) -> bool {
+    if user_prompt.is_empty() {
+        return false;
+    }
+    const EN_WORD_PHRASES: &[&[u8]] = &[
+        b"bug",
+        b"bugs",
+        b"deadlock",
+        b"deadlocks",
+        b"race condition",
+        b"data race",
+        b"off-by-one",
+        b"out-of-bounds",
+        b"out of bounds",
+        b"memory leak",
+        b"use-after-free",
+        b"segfault",
+        b"panic",
+        b"panics",
+        b"regression",
+        b"root cause",
+        b"data corruption",
+    ];
+    const JA_MARKERS: &[&str] = &[
+        "バグ",
+        "デッドロック",
+        "競合状態",
+        "データ競合",
+        "パニック",
+        "範囲外アクセス",
+        "範囲外",
+        "メモリリーク",
+        "不具合",
+        "原因を特定",
+        "原因調査",
+        "デグレ",
+    ];
+    let hb = user_prompt.as_bytes();
+    for &phrase in EN_WORD_PHRASES {
+        if contains_ascii_word_phrase(hb, phrase) {
+            return true;
+        }
+    }
+    if !user_prompt.is_ascii() {
+        for &m in JA_MARKERS {
+            if user_prompt.contains(m) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-allocation Greenfield / High-Novelty Architecture Intent Detector (`< 40 ns`, 0 heap allocs).
+///
+/// Signals that the user is designing unseen algorithms or greenfield modules where short `4`-token
+/// corpus matches are likely coincidental syntax collisions.
+pub fn detect_novelty_intent(user_prompt: &str) -> bool {
+    if user_prompt.is_empty() {
+        return false;
+    }
+    const EN_WORD_PHRASES: &[&[u8]] = &[
+        b"from scratch",
+        b"novel algorithm",
+        b"novel architecture",
+        b"new architecture",
+        b"brand new",
+        b"brand-new",
+        b"greenfield",
+    ];
+    const JA_MARKERS: &[&str] = &[
+        "ゼロから",
+        "フルスクラッチ",
+        "スクラッチで",
+        "新規アーキテクチャ",
+        "新規アルゴリズム",
+        "新規ルータ",
+        "新しい方式",
+    ];
+    let hb = user_prompt.as_bytes();
+    for &phrase in EN_WORD_PHRASES {
+        if contains_ascii_word_phrase(hb, phrase) {
+            return true;
+        }
+    }
+    if !user_prompt.is_ascii() {
+        for &m in JA_MARKERS {
+            if user_prompt.contains(m) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_line_start_whitespace_only(bytes: &[u8], tag_pos: usize) -> bool {
+    let mut k = tag_pos;
+    while k > 0 {
+        let prev = bytes[k - 1];
+        if prev == b'\n' || prev == b'\r' {
+            return true;
+        }
+        if prev != b' ' && prev != b'\t' {
+            return false;
+        }
+        k -= 1;
+    }
+    true
+}
+
+#[inline]
+fn match_ascii_tag_at(bytes: &[u8], pos: usize, tag_lower: &[u8]) -> Option<usize> {
+    let end = pos.checked_add(tag_lower.len())?;
+    if end > bytes.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < tag_lower.len() {
+        if bytes[pos + i].to_ascii_lowercase() != tag_lower[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(end)
+}
+
+/// Returns `true` if `prefix_text` is currently inside an unclosed line-leading `<think>` or
+/// `<thinking>` reasoning block (`0` heap allocations).
+///
+/// Requires opening `<think>` / `<thinking>` tags to appear at start-of-input or after line-leading
+/// horizontal whitespace so string literals in code (such as `let s = "<think>";`) never false-fire.
+pub fn is_unclosed_thinking_prefix(prefix_text: &str) -> bool {
+    let bytes = prefix_text.as_bytes();
+    let mut last_open_end: Option<usize> = None;
+    let mut last_close_end: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end) = match_ascii_tag_at(bytes, i, b"</thinking>")
+                .or_else(|| match_ascii_tag_at(bytes, i, b"</think>"))
+            {
+                last_close_end = Some(end);
+                i = end;
+                continue;
+            }
+            if is_line_start_whitespace_only(bytes, i) {
+                if let Some(end) = match_ascii_tag_at(bytes, i, b"<thinking>")
+                    .or_else(|| match_ascii_tag_at(bytes, i, b"<think>"))
+                {
+                    last_open_end = Some(end);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    match (last_open_end, last_close_end) {
+        (Some(open_pos), Some(close_pos)) => open_pos > close_pos,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when the trailing window of `prefix_text` exhibits a high-entropy hypothesis
+/// pivot or open question (`Wait,`, `However,`, `Actually,`, `待てよ`, `しかし、`, `仮説`, `?`).
+pub fn detect_reasoning_pivot_tail(prefix_text: &str) -> bool {
+    let trimmed = prefix_text.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return true;
+    }
+    let mut tail_start = trimmed.len().saturating_sub(128);
+    while tail_start < trimmed.len() && !trimmed.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &trimmed[tail_start..];
+    let tb = tail.as_bytes();
+    const EN_PIVOTS: &[&[u8]] = &[
+        b"wait,",
+        b"wait -",
+        b"wait:",
+        b"wait.",
+        b"however,",
+        b"actually,",
+        b"on second thought",
+        b"alternatively,",
+        b"let's reconsider",
+    ];
+    const JA_PIVOTS: &[&str] = &[
+        "待てよ",
+        "いや、",
+        "しかし、",
+        "それとも",
+        "仮説",
+        "別の原因",
+        "見直すと",
+    ];
+    for &p in EN_PIVOTS {
+        if contains_ascii_word_phrase(tb, p) {
+            return true;
+        }
+    }
+    if !tail.is_ascii() {
+        for &p in JA_PIVOTS {
+            if tail.contains(p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Truncate `draft_str` (following `prefix_str`) to the last balanced syntactic boundary
 /// (`;`, top-level `\n`, signature header before `{`, or outer closing `)` / `}` / `]`) where
 /// `()`, `{}`, `[]`, and generic `<>` depths return to `0`. Returns `None` if no closed
@@ -171,9 +443,18 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
     let mut brace: i32 = 0;
     let mut bracket: i32 = 0;
     let mut angle: i32 = 0;
-    let mut prev_dash = false;
+    let mut prev_arrow_lead = false;
 
-    for ch in prefix_str.chars() {
+    let is_generic_open_next = |next_ch: Option<char>| -> bool {
+        matches!(
+            next_ch,
+            Some(c) if !c.is_whitespace() && c != '=' && c != '<' && c != '-'
+        )
+    };
+
+    let mut p_iter = prefix_str.chars().peekable();
+    while let Some(ch) = p_iter.next() {
+        let next_ch = p_iter.peek().copied();
         match ch {
             '(' => paren += 1,
             ')' => paren = (paren - 1).max(0),
@@ -181,15 +462,17 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
             '}' => brace = (brace - 1).max(0),
             '[' => bracket += 1,
             ']' => bracket = (bracket - 1).max(0),
-            '<' => angle += 1,
-            '>' if !prev_dash => angle = (angle - 1).max(0),
+            '<' if is_generic_open_next(next_ch) => angle += 1,
+            '>' if !prev_arrow_lead && next_ch != Some('=') => angle = (angle - 1).max(0),
             _ => {}
         }
-        prev_dash = ch == '-';
+        prev_arrow_lead = ch == '-' || ch == '=';
     }
 
     let mut last_cut: Option<usize> = None;
-    for (idx, ch) in draft_str.char_indices() {
+    let mut d_iter = draft_str.char_indices().peekable();
+    while let Some((idx, ch)) = d_iter.next() {
+        let next_ch = d_iter.peek().map(|&(_, c)| c);
         let after = idx + ch.len_utf8();
         match ch {
             '(' => paren += 1,
@@ -218,8 +501,8 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
                     last_cut = Some(after);
                 }
             }
-            '<' => angle += 1,
-            '>' if !prev_dash => {
+            '<' if is_generic_open_next(next_ch) => angle += 1,
+            '>' if !prev_arrow_lead && next_ch != Some('=') => {
                 angle = (angle - 1).max(0);
             }
             ';' if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => {
@@ -230,7 +513,7 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
             }
             _ => {}
         }
-        prev_dash = ch == '-';
+        prev_arrow_lead = ch == '-' || ch == '=';
     }
 
     let cut = last_cut?;
@@ -287,15 +570,55 @@ impl SafetyGate {
         raw: &RawDraftResult,
         decoded_draft: &str,
     ) -> GateDecision {
+        self.evaluate_with_overrides(
+            user_prompt,
+            prefix_text,
+            raw,
+            decoded_draft,
+            self.cfg.min_matched_suffix_tokens,
+            self.cfg.min_bayesian_lcb,
+            false,
+        )
+    }
+
+    /// Evaluate a [`RawDraftResult`] with dynamic minimum suffix length, Bayesian LCB threshold,
+    /// and explicit suspect-pattern quarantine overrides supplied by [`crate::AdaptiveMtpController`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_overrides(
+        &self,
+        user_prompt: &str,
+        prefix_text: &str,
+        raw: &RawDraftResult,
+        decoded_draft: &str,
+        min_matched_suffix_tokens: usize,
+        min_bayesian_lcb: f64,
+        suspect_quarantined: bool,
+    ) -> GateDecision {
         if self.cfg.enable_override_intent_guard && detect_override_intent(user_prompt) {
             return GateDecision::Passthrough {
                 reason: "override_intent_detected",
             };
         }
+        if self.cfg.enable_bug_inertia_guard && detect_bug_investigation_intent(user_prompt) {
+            return GateDecision::Passthrough {
+                reason: "bug_investigation_quarantine",
+            };
+        }
+        if self.cfg.suppress_in_thinking_block && is_unclosed_thinking_prefix(prefix_text) {
+            return GateDecision::Passthrough {
+                reason: "active_thinking_block",
+            };
+        }
+        if suspect_quarantined {
+            return GateDecision::Passthrough {
+                reason: "suspect_pattern_quarantined",
+            };
+        }
         if raw.active_match_count == 0 || decoded_draft.is_empty() {
             return GateDecision::Passthrough { reason: "no_match" };
         }
-        if raw.matched_suffix_len < self.cfg.min_matched_suffix_tokens {
+        let effective_min_sfx = min_matched_suffix_tokens.max(self.cfg.min_matched_suffix_tokens);
+        if raw.matched_suffix_len < effective_min_sfx {
             return GateDecision::Passthrough {
                 reason: "suffix_too_short",
             };
@@ -307,7 +630,14 @@ impl SafetyGate {
             raw.matched_suffix_len,
             self.cfg.bayesian_prior_alpha0,
         );
-        if lcb < self.cfg.min_bayesian_lcb {
+        let effective_min_lcb = if min_bayesian_lcb.is_finite() {
+            min_bayesian_lcb
+                .clamp(0.0, 1.0)
+                .max(self.cfg.min_bayesian_lcb)
+        } else {
+            1.0
+        };
+        if lcb < effective_min_lcb {
             return GateDecision::Passthrough {
                 reason: "below_bayesian_lcb",
             };
@@ -334,5 +664,62 @@ impl SafetyGate {
             matched_suffix_len: raw.matched_suffix_len,
             used_bpe_healing: raw.used_bpe_healing,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug_and_novelty_intent_detectors_respect_word_boundaries() {
+        assert!(detect_bug_investigation_intent(
+            "Investigate cross-module deadlock and off-by-one bug across workers"
+        ));
+        assert!(detect_bug_investigation_intent(
+            "高負荷時にデッドロックと範囲外パニックが起きる大規模バグを修正して"
+        ));
+        // Must NOT false-fire on `debug`, `debugger`, or `debug_assert` identifiers
+        assert!(!detect_bug_investigation_intent(
+            "Implement debug logger and debug_assert helper wrapper"
+        ));
+        assert!(!detect_bug_investigation_intent(
+            "Commit batch with active ledger API"
+        ));
+
+        assert!(detect_novelty_intent(
+            "Design a novel architecture from scratch for 4-bit routing"
+        ));
+        assert!(detect_novelty_intent(
+            "ゼロから新規アーキテクチャのルータを実装して"
+        ));
+        assert!(!detect_novelty_intent("Add new field to existing struct"));
+    }
+
+    #[test]
+    fn thinking_block_and_pivot_detectors_ignore_string_literals_and_closed_blocks() {
+        assert!(is_unclosed_thinking_prefix(
+            "<think>\nLet us check the lock acquisition order..."
+        ));
+        assert!(!is_unclosed_thinking_prefix(
+            "<think>\nChecked lock order.\n</think>\npub fn acquire("
+        ));
+        assert!(is_unclosed_thinking_prefix(
+            "<think>pass 1</think>\n<thinking>\nWait, what if index wraps?"
+        ));
+        // String literal inside Rust code must NOT be treated as an open `<think>` block
+        assert!(!is_unclosed_thinking_prefix(
+            "pub fn strip_tag(s: &str) -> bool {\n    let marker = \"<think>\";\n    s.starts_with(marker)"
+        ));
+
+        assert!(detect_reasoning_pivot_tail(
+            "<think>\nInitial idea looks fine. Wait, could req_idx equal pool.cap?"
+        ));
+        assert!(detect_reasoning_pivot_tail(
+            "<think>\nロック順序は問題なさそう。待てよ、初期化レースの可能性は"
+        ));
+        assert!(!detect_reasoning_pivot_tail(
+            "pub fn compute_checksum(data: &[u8]) -> u32 {"
+        ));
     }
 }

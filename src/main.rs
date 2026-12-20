@@ -7,12 +7,12 @@ use lunasense::{
     render_zero_shot_claude_md, run_blitz, run_list_symbols, run_pack,
     send_daemon_request_with_token, try_generate_daemon_auth_token,
     verify_multiplexed_rust_candidates, write_agent_mcp_configs,
-    zero_shot_orchestration_instructions, AgentGitSpace, BlitzConfig, BlitzResponseInput,
-    BvocabTokenizer, ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig,
-    GateDecision, GraftedDraftTree, HypotheticalChange, JsonVal, LunasenseEngine, McpServer,
-    MtpGraftConfig, MtpLookaheadBranch, PackTarget, SpanMeta, SubwordTokenizer, SwarmConfig,
-    SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k, WhatIfConfig,
-    AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
+    zero_shot_orchestration_instructions, AdaptiveMtpController, AgentGitSpace, BlitzConfig,
+    BlitzResponseInput, BvocabTokenizer, ContractDfaState, DaemonServer, EpochFilter, FileArtifact,
+    GateConfig, GateDecision, GraftedDraftTree, HypotheticalChange, JsonVal, LunasenseEngine,
+    McpServer, MtpGraftConfig, MtpLookaheadBranch, PackTarget, SpanMeta, StigmergicBlackboard,
+    SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k,
+    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_BAN_ANTI_ETA, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -33,8 +33,8 @@ fn print_usage() {
         "Lunasense v{} — Zero-dependency Epistemic Push-MTP, Stigmergic Swarm & AgentGit Shared Space\n\n\
          Usage:\n  \
            lunasense index <path>... [-o <out.lsidx>] [--epoch N] [--tier verified|corroborated|quarantined]\n  \
-           lunasense draft --index <in.lsidx> --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--json]\n  \
-           lunasense graft --index <in.lsidx> --prefix <code_prefix> [--mtp <t1,t2:prob> ...] [--prompt <txt>] [--epoch N] [--json]\n  \
+           lunasense draft --index <in.lsidx> --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--adaptive] [--logit-margin F] [--blast-files N] [--quarantine-pattern <txt> ...] [--json]\n  \
+           lunasense graft --index <in.lsidx> --prefix <code_prefix> [--mtp <t1,t2:prob> ...] [--prompt <txt>] [--epoch N] [--adaptive] [--logit-margin F] [--blast-files N] [--quarantine-pattern <txt> ...] [--json]\n  \
            lunasense dfa-mask --agent <id> [--state free|owned|neighbor|literal] [--recent <txt>] [--index <in.lsidx>] [--repo <git_dir>]\n  \
            lunasense serve --index <in.lsidx> [--repo <git_dir>] [--addr 127.0.0.1:18765]\n  \
            lunasense query --prefix <code_prefix> [--prompt <user_prompt>] [--epoch N] [--addr 127.0.0.1:18765]\n  \
@@ -623,6 +623,12 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
     let mut prefix: Option<String> = None;
     let mut prompt = String::new();
     let mut epoch: i64 = 0;
+    let mut adaptive = false;
+    let mut logit_margin: Option<f32> = None;
+    let mut blast_files: usize = 0;
+    let mut blast_symbols: usize = 0;
+    let mut ewma_alpha: Option<f64> = None;
+    let mut quarantine_patterns: Vec<String> = Vec::new();
     let mut as_json = false;
 
     let mut i = 0usize;
@@ -648,6 +654,53 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
                     .parse::<i64>()
                     .map_err(|_| "invalid --epoch integer")?;
             }
+            "--adaptive" => adaptive = true,
+            "--logit-margin" => {
+                i += 1;
+                let m = args
+                    .get(i)
+                    .ok_or("missing --logit-margin value")?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --logit-margin float")?;
+                logit_margin = Some(m);
+                adaptive = true;
+            }
+            "--blast-files" => {
+                i += 1;
+                blast_files = args
+                    .get(i)
+                    .ok_or("missing --blast-files value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --blast-files integer")?;
+                adaptive = true;
+            }
+            "--blast-symbols" => {
+                i += 1;
+                blast_symbols = args
+                    .get(i)
+                    .ok_or("missing --blast-symbols value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --blast-symbols integer")?;
+                adaptive = true;
+            }
+            "--ewma-alpha" => {
+                i += 1;
+                let a = args
+                    .get(i)
+                    .ok_or("missing --ewma-alpha value")?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --ewma-alpha float")?;
+                ewma_alpha = Some(a);
+                adaptive = true;
+            }
+            "--quarantine-pattern" => {
+                i += 1;
+                quarantine_patterns.push(
+                    args.get(i)
+                        .ok_or("missing --quarantine-pattern value")?
+                        .clone(),
+                );
+            }
             "--json" => as_json = true,
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -658,10 +711,54 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
     let pfx = prefix.ok_or("missing `--prefix <code_prefix>`")?;
     let engine = load_engine_from_file(&idx_file)?;
 
+    let mut bb = StigmergicBlackboard::new();
+    for pat in &quarantine_patterns {
+        let _ = bb.quarantine_pattern(pat, 2.5);
+    }
+
     let t0 = Instant::now();
     let filter = EpochFilter::new(epoch);
-    let dec = engine.draft_for_prefix(&prompt, &pfx, &filter);
+    let (dec, adaptive_step) = if adaptive {
+        let mut ctrl = AdaptiveMtpController::new();
+        if blast_files > 0 || blast_symbols > 0 {
+            ctrl.set_blast_context(blast_symbols, blast_files, false);
+        }
+        if let Some(a) = ewma_alpha {
+            ctrl.set_ewma_alpha(a);
+        }
+        let (d, s) = engine.draft_for_prefix_adaptive(
+            &prompt,
+            &pfx,
+            &filter,
+            if quarantine_patterns.is_empty() {
+                None
+            } else {
+                Some(&bb)
+            },
+            &mut ctrl,
+            logit_margin,
+        );
+        (d, Some(s))
+    } else {
+        let mut d = engine.draft_for_prefix(&prompt, &pfx, &filter);
+        if !quarantine_patterns.is_empty() {
+            if let GateDecision::Fire {
+                ref continuation, ..
+            } = d
+            {
+                if bb.is_pattern_quarantined(&pfx, continuation, DEFAULT_BAN_ANTI_ETA) {
+                    d = GateDecision::Passthrough {
+                        reason: "suspect_pattern_quarantined",
+                    };
+                }
+            }
+        }
+        (d, None)
+    };
     let us = t0.elapsed().as_nanos() as f64 / 1000.0;
+    let adaptive_suffix = adaptive_step
+        .map(|s| format!(",\"adaptive\":{}", s.to_json_val().to_json_string()))
+        .unwrap_or_default();
 
     match dec {
         GateDecision::Fire {
@@ -673,7 +770,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
         } => {
             if as_json {
                 println!(
-                    "{{\"status\":\"fire\",\"latency_us\":{us:.2},\"bayesian_lcb\":{bayesian_lcb:.4},\"matched_suffix_len\":{matched_suffix_len},\"used_bpe_healing\":{used_bpe_healing},\"continuation\":\"{}\",\"full_reference\":\"{}\"}}",
+                    "{{\"status\":\"fire\",\"latency_us\":{us:.2},\"bayesian_lcb\":{bayesian_lcb:.4},\"matched_suffix_len\":{matched_suffix_len},\"used_bpe_healing\":{used_bpe_healing},\"continuation\":\"{}\",\"full_reference\":\"{}\"{adaptive_suffix}}}",
                     escape_json(&continuation),
                     escape_json(&full_reference)
                 );
@@ -686,7 +783,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
         GateDecision::Passthrough { reason } => {
             if as_json {
                 println!(
-                    "{{\"status\":\"passthrough\",\"reason\":\"{reason}\",\"latency_us\":{us:.2}}}"
+                    "{{\"status\":\"passthrough\",\"reason\":\"{reason}\",\"latency_us\":{us:.2}{adaptive_suffix}}}"
                 );
             } else {
                 println!("[PASSTHROUGH {us:.2} µs | reason={reason}]");
@@ -1397,6 +1494,12 @@ fn cmd_graft(args: &[String]) -> Result<(), String> {
     let mut prompt = String::new();
     let mut epoch: i64 = 0;
     let mut mtp_specs: Vec<String> = Vec::new();
+    let mut adaptive = false;
+    let mut logit_margin: Option<f32> = None;
+    let mut blast_files: usize = 0;
+    let mut blast_symbols: usize = 0;
+    let mut ewma_alpha: Option<f64> = None;
+    let mut quarantine_patterns: Vec<String> = Vec::new();
     let mut as_json = false;
 
     let mut i = 0usize;
@@ -1430,6 +1533,53 @@ fn cmd_graft(args: &[String]) -> Result<(), String> {
                     .parse::<i64>()
                     .map_err(|_| "invalid --epoch integer")?;
             }
+            "--adaptive" => adaptive = true,
+            "--logit-margin" => {
+                i += 1;
+                let m = args
+                    .get(i)
+                    .ok_or("missing --logit-margin value")?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --logit-margin float")?;
+                logit_margin = Some(m);
+                adaptive = true;
+            }
+            "--blast-files" => {
+                i += 1;
+                blast_files = args
+                    .get(i)
+                    .ok_or("missing --blast-files value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --blast-files integer")?;
+                adaptive = true;
+            }
+            "--blast-symbols" => {
+                i += 1;
+                blast_symbols = args
+                    .get(i)
+                    .ok_or("missing --blast-symbols value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --blast-symbols integer")?;
+                adaptive = true;
+            }
+            "--ewma-alpha" => {
+                i += 1;
+                let a = args
+                    .get(i)
+                    .ok_or("missing --ewma-alpha value")?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --ewma-alpha float")?;
+                ewma_alpha = Some(a);
+                adaptive = true;
+            }
+            "--quarantine-pattern" => {
+                i += 1;
+                quarantine_patterns.push(
+                    args.get(i)
+                        .ok_or("missing --quarantine-pattern value")?
+                        .clone(),
+                );
+            }
             "--json" => as_json = true,
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -1452,27 +1602,74 @@ fn cmd_graft(args: &[String]) -> Result<(), String> {
         mtp_branches.push(MtpLookaheadBranch::parse_cli_spec(spec)?);
     }
 
+    let mut bb = StigmergicBlackboard::new();
+    for pat in &quarantine_patterns {
+        let _ = bb.quarantine_pattern(pat, 2.5);
+    }
+    let bb_opt = if quarantine_patterns.is_empty() {
+        None
+    } else {
+        Some(&bb)
+    };
+
     let t0 = Instant::now();
     let filter = EpochFilter::new(epoch);
     let mut tree = GraftedDraftTree::empty();
-    engine.graft_for_prefix(
-        &prompt,
-        &prefix_tokens,
-        &mtp_branches,
-        &filter,
-        None,
-        &MtpGraftConfig::default(),
-        &mut tree,
-    );
+    let adaptive_step = if adaptive {
+        let mut ctrl = AdaptiveMtpController::new();
+        if blast_files > 0 || blast_symbols > 0 {
+            ctrl.set_blast_context(blast_symbols, blast_files, false);
+        }
+        if let Some(a) = ewma_alpha {
+            ctrl.set_ewma_alpha(a);
+        }
+        Some(engine.graft_for_prefix_adaptive(
+            &prompt,
+            &pfx,
+            &prefix_tokens,
+            &mtp_branches,
+            &filter,
+            bb_opt,
+            &mut ctrl,
+            logit_margin,
+            &mut tree,
+        ))
+    } else {
+        engine.graft_for_prefix(
+            &prompt,
+            &prefix_tokens,
+            &mtp_branches,
+            &filter,
+            bb_opt,
+            &MtpGraftConfig::default(),
+            &mut tree,
+        );
+        None
+    };
     let us = t0.elapsed().as_nanos() as f64 / 1000.0;
 
-    let out = lunasense::JsonVal::Obj(vec![
+    let mut fields = vec![
         ("ok".to_string(), lunasense::JsonVal::Bool(true)),
         ("latency_us".to_string(), lunasense::JsonVal::Num(us)),
         ("tree".to_string(), tree.to_json_val()),
-    ]);
+    ];
+    if let Some(step) = adaptive_step {
+        fields.push(("adaptive".to_string(), step.to_json_val()));
+    }
+    let out = lunasense::JsonVal::Obj(fields);
     if as_json {
         println!("{}", out.to_json_string());
+    } else if let Some(step) = adaptive_step {
+        println!(
+            "[GRAFT {us:.2} µs | regime={} | gamma={} | nodes={} | max_depth={} | direct_sfx={} | mtp_seed={} | healed_graft={}]",
+            step.regime.as_str(),
+            step.recommended_gamma,
+            tree.len(),
+            tree.max_depth_reached,
+            tree.direct_matched_suffix_len,
+            tree.mtp_seed_nodes,
+            tree.grafted_lookahead_nodes
+        );
     } else {
         println!(
             "[GRAFT {us:.2} µs | nodes={} | max_depth={} | direct_sfx={} | mtp_seed={} | healed_graft={}]",

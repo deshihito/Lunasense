@@ -3,13 +3,14 @@
 //! multi-process Stigmergic Space across concurrent coding agents).
 
 use crate::blast::{HypotheticalChange, WhatIfConfig};
-use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
+use crate::dfa::{ContractDfaState, VocabBitmask200k, DEFAULT_BAN_ANTI_ETA, VOCAB_200K_SIZE};
 use crate::gate::{GateConfig, GateDecision};
-use crate::graft::{GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
+use crate::graft::{AdaptiveSessionStore, GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
 use crate::json::JsonVal;
 use crate::oracle::EpochFilter;
 use crate::space::{AgentGitSpace, FileArtifact};
 use crate::suffix::crc32_ieee;
+use crate::swarm::StigmergicBlackboard;
 use crate::tokenizer::{SubwordTokenizer, Tokenizer};
 use crate::verify::verify_multiplexed_rust_candidates;
 use crate::LunasenseEngine;
@@ -44,6 +45,8 @@ pub struct DaemonState {
     engine: RwLock<LunasenseEngine<SubwordTokenizer>>,
     index_path: RwLock<PathBuf>,
     space: RwLock<Option<Arc<AgentGitSpace>>>,
+    blackboard: RwLock<StigmergicBlackboard>,
+    adaptive_sessions: RwLock<AdaptiveSessionStore>,
     auth_token: RwLock<AuthPolicy>,
     non_loopback: AtomicBool,
     started_at: Instant,
@@ -59,6 +62,8 @@ impl DaemonState {
             engine: RwLock::new(engine),
             index_path: RwLock::new(index_path),
             space: RwLock::new(None),
+            blackboard: RwLock::new(StigmergicBlackboard::new()),
+            adaptive_sessions: RwLock::new(AdaptiveSessionStore::new()),
             auth_token: RwLock::new(AuthPolicy::Disabled),
             non_loopback: AtomicBool::new(false),
             started_at: Instant::now(),
@@ -373,22 +378,114 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
             let _ = write_json_response(stream, 200, &resp);
         }
         ("POST", "/draft") => {
-            let Some(prefix) = json_extract_string(&body, "prefix") else {
+            let parsed_opt = JsonVal::parse(&body).ok();
+            let prefix_opt = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_str("prefix").map(ToOwned::to_owned))
+                .or_else(|| json_extract_string(&body, "prefix"));
+            let Some(prefix) = prefix_opt else {
                 let _ =
                     write_json_response(stream, 400, "{\"ok\":false,\"error\":\"missing_prefix\"}");
                 return;
             };
-            let prompt = json_extract_string(&body, "prompt").unwrap_or_default();
-            let epoch = json_extract_i64(&body, "epoch").unwrap_or(0);
+            let prompt = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_str("prompt").map(ToOwned::to_owned))
+                .or_else(|| json_extract_string(&body, "prompt"))
+                .unwrap_or_default();
+            let epoch = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_i64("epoch"))
+                .or_else(|| json_extract_i64(&body, "epoch"))
+                .unwrap_or(0);
             let filter = EpochFilter::new(epoch);
 
+            if let Some(ref parsed) = parsed_opt {
+                let qpats = parsed.get_str_vec("quarantine_patterns");
+                if !qpats.is_empty() {
+                    let mut bb = state.blackboard.write().expect("blackboard write");
+                    for pat in &qpats {
+                        let _ = bb.quarantine_pattern(pat, 2.5);
+                    }
+                }
+            }
+
+            let adaptive_flag = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_bool("adaptive"))
+                .unwrap_or(false);
+            let logit_margin = parsed_opt
+                .as_ref()
+                .and_then(|v| match v.get("logit_margin") {
+                    Some(JsonVal::Num(n)) => Some(*n as f32),
+                    _ => None,
+                });
+            let blast_files = parsed_opt.as_ref().and_then(|v| v.get_u64("blast_files"));
+            let blast_symbols = parsed_opt.as_ref().and_then(|v| v.get_u64("blast_symbols"));
+            let fb_prop = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_u64("feedback_proposed_gamma"));
+            let fb_acc = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_u64("feedback_accepted_tokens"));
+            let use_adaptive = adaptive_flag
+                || logit_margin.is_some()
+                || blast_files.is_some()
+                || blast_symbols.is_some()
+                || fb_prop.is_some();
+            let agent_id = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_str("agent_id"))
+                .unwrap_or("default");
+
             let t0 = Instant::now();
-            let decision = {
+            let (decision, adaptive_step) = if use_adaptive {
                 let g = state.engine.read().expect("engine read");
-                g.draft_for_prefix(&prompt, &prefix, &filter)
+                let bb = state.blackboard.read().expect("blackboard read");
+                let mut sessions = state.adaptive_sessions.write().expect("adaptive write");
+                let (dec, step) = sessions.with_session(agent_id, |ctrl| {
+                    if blast_files.is_some() || blast_symbols.is_some() {
+                        ctrl.set_blast_context(
+                            blast_symbols.unwrap_or(0) as usize,
+                            blast_files.unwrap_or(0) as usize,
+                            false,
+                        );
+                    }
+                    if let Some(pg) = fb_prop {
+                        ctrl.record_acceptance(pg as usize, fb_acc.unwrap_or(0) as usize);
+                    }
+                    g.draft_for_prefix_adaptive(
+                        &prompt,
+                        &prefix,
+                        &filter,
+                        Some(&*bb),
+                        ctrl,
+                        logit_margin,
+                    )
+                });
+                (dec, Some(step))
+            } else {
+                let g = state.engine.read().expect("engine read");
+                let bb = state.blackboard.read().expect("blackboard read");
+                let mut dec = g.draft_for_prefix(&prompt, &prefix, &filter);
+                if let GateDecision::Fire {
+                    ref continuation, ..
+                } = dec
+                {
+                    if bb.is_pattern_quarantined(&prefix, continuation, DEFAULT_BAN_ANTI_ETA) {
+                        dec = GateDecision::Passthrough {
+                            reason: "suspect_pattern_quarantined",
+                        };
+                    }
+                }
+                (dec, None)
             };
             let engine_us = t0.elapsed().as_nanos() as f64 / 1000.0;
             state.queries_served.fetch_add(1, Ordering::Relaxed);
+
+            let adaptive_suffix = adaptive_step
+                .map(|s| format!(",\"adaptive\":{}", s.to_json_val().to_json_string()))
+                .unwrap_or_default();
 
             match decision {
                 GateDecision::Fire {
@@ -400,7 +497,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 } => {
                     state.fires_total.fetch_add(1, Ordering::Relaxed);
                     let resp = format!(
-                        "{{\"ok\":true,\"status\":\"fire\",\"engine_latency_us\":{engine_us:.2},\"bayesian_lcb\":{bayesian_lcb:.4},\"matched_suffix_len\":{matched_suffix_len},\"used_bpe_healing\":{used_bpe_healing},\"continuation\":\"{}\",\"full_reference\":\"{}\"}}",
+                        "{{\"ok\":true,\"status\":\"fire\",\"engine_latency_us\":{engine_us:.2},\"bayesian_lcb\":{bayesian_lcb:.4},\"matched_suffix_len\":{matched_suffix_len},\"used_bpe_healing\":{used_bpe_healing},\"continuation\":\"{}\",\"full_reference\":\"{}\"{adaptive_suffix}}}",
                         escape_json(&continuation),
                         escape_json(&full_reference)
                     );
@@ -408,11 +505,98 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 }
                 GateDecision::Passthrough { reason } => {
                     let resp = format!(
-                        "{{\"ok\":true,\"status\":\"passthrough\",\"reason\":\"{reason}\",\"engine_latency_us\":{engine_us:.2}}}"
+                        "{{\"ok\":true,\"status\":\"passthrough\",\"reason\":\"{reason}\",\"engine_latency_us\":{engine_us:.2}{adaptive_suffix}}}"
                     );
                     let _ = write_json_response(stream, 200, &resp);
                 }
             }
+        }
+        ("POST", "/quarantine-pattern") => {
+            let parsed = match JsonVal::parse(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":\"invalid_json: {}\"}}",
+                        escape_json(&e)
+                    );
+                    let _ = write_json_response(stream, 400, &msg);
+                    return;
+                }
+            };
+            let anti_eta = match parsed.get("anti_eta") {
+                Some(JsonVal::Num(n)) if n.is_finite() && *n > 0.0 => *n,
+                None => 2.5,
+                _ => {
+                    let _ = write_json_response(
+                        stream,
+                        400,
+                        "{\"ok\":false,\"error\":\"invalid_anti_eta\"}",
+                    );
+                    return;
+                }
+            };
+            let mut patterns = parsed.get_str_vec("patterns");
+            if let Some(single) = parsed.get_str("pattern") {
+                if !single.trim().is_empty() {
+                    patterns.push(single.to_string());
+                }
+            }
+            if patterns.is_empty() {
+                let _ = write_json_response(
+                    stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"missing_pattern\"}",
+                );
+                return;
+            }
+            let mut bb = state.blackboard.write().expect("blackboard write");
+            let mut added = 0usize;
+            for pat in &patterns {
+                if bb.quarantine_pattern(pat, anti_eta).is_some() {
+                    added += 1;
+                }
+            }
+            let total = bb.quarantined_pattern_count();
+            let resp = format!(
+                "{{\"ok\":true,\"accepted_patterns\":{added},\"quarantined_patterns\":{total}}}"
+            );
+            let _ = write_json_response(stream, 200, &resp);
+        }
+        ("POST", "/mtp-feedback") => {
+            let parsed = match JsonVal::parse(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":\"invalid_json: {}\"}}",
+                        escape_json(&e)
+                    );
+                    let _ = write_json_response(stream, 400, &msg);
+                    return;
+                }
+            };
+            let agent_id = parsed.get_str("agent_id").unwrap_or("default");
+            let prop = parsed.get_u64("proposed_gamma").unwrap_or(0) as usize;
+            let acc = parsed.get_u64("accepted_tokens").unwrap_or(0) as usize;
+            let b_files = parsed.get_u64("blast_files");
+            let b_syms = parsed.get_u64("blast_symbols");
+            let suspect = parsed.get_bool("touches_suspect_span").unwrap_or(false);
+            let mut sessions = state.adaptive_sessions.write().expect("adaptive write");
+            let (ewma, gamma) = sessions.with_session(agent_id, |ctrl| {
+                if b_files.is_some() || b_syms.is_some() || suspect {
+                    ctrl.set_blast_context(
+                        b_syms.unwrap_or(0) as usize,
+                        b_files.unwrap_or(0) as usize,
+                        suspect,
+                    );
+                }
+                if prop > 0 {
+                    ctrl.record_acceptance(prop, acc);
+                }
+                (ctrl.ewma_alpha(), ctrl.current_gamma())
+            });
+            let resp =
+                format!("{{\"ok\":true,\"ewma_alpha\":{ewma:.4},\"current_gamma\":{gamma}}}");
+            let _ = write_json_response(stream, 200, &resp);
         }
         ("POST", "/augment") => {
             let prompt = json_extract_string(&body, "prompt").unwrap_or_default();
@@ -472,6 +656,8 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                     let spans = new_engine.index().num_spans();
                     *state.engine.write().expect("engine write") = new_engine;
                     *state.index_path.write().expect("path write") = target_path.clone();
+                    *state.blackboard.write().expect("blackboard write") =
+                        StigmergicBlackboard::new();
                     let resp = format!(
                         "{{\"ok\":true,\"tokens\":{tokens},\"spans\":{spans},\"index_path\":\"{}\"}}",
                         escape_json(&target_path.display().to_string())
@@ -535,31 +721,92 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 }
             }
 
+            let qpats = parsed.get_str_vec("quarantine_patterns");
+            if !qpats.is_empty() {
+                let mut bb = state.blackboard.write().expect("blackboard write");
+                for pat in &qpats {
+                    let _ = bb.quarantine_pattern(pat, 2.5);
+                }
+            }
+            let adaptive_flag = parsed.get_bool("adaptive").unwrap_or(false);
+            let logit_margin = match parsed.get("logit_margin") {
+                Some(JsonVal::Num(n)) => Some(*n as f32),
+                _ => None,
+            };
+            let blast_files = parsed.get_u64("blast_files");
+            let blast_symbols = parsed.get_u64("blast_symbols");
+            let fb_prop = parsed.get_u64("feedback_proposed_gamma");
+            let fb_acc = parsed.get_u64("feedback_accepted_tokens");
+            let use_adaptive = adaptive_flag
+                || logit_margin.is_some()
+                || blast_files.is_some()
+                || blast_symbols.is_some()
+                || fb_prop.is_some();
+            let agent_id = parsed.get_str("agent_id").unwrap_or("default");
+
             let t0 = Instant::now();
             let mut tree = GraftedDraftTree::empty();
-            {
+            let adaptive_step = {
                 let g = state.engine.read().expect("engine read");
-                g.graft_for_prefix(
-                    prompt,
-                    &prefix_tokens,
-                    &mtp_branches,
-                    &filter,
-                    None,
-                    &MtpGraftConfig::default(),
-                    &mut tree,
-                );
-            }
+                let bb = state.blackboard.read().expect("blackboard read");
+                if use_adaptive {
+                    let decoded_pfx = match parsed.get_str("prefix") {
+                        Some(p) => p.to_string(),
+                        None => g.tokenizer().decode(&prefix_tokens),
+                    };
+                    let mut sessions = state.adaptive_sessions.write().expect("adaptive write");
+                    let step = sessions.with_session(agent_id, |ctrl| {
+                        if blast_files.is_some() || blast_symbols.is_some() {
+                            ctrl.set_blast_context(
+                                blast_symbols.unwrap_or(0) as usize,
+                                blast_files.unwrap_or(0) as usize,
+                                false,
+                            );
+                        }
+                        if let Some(pg) = fb_prop {
+                            ctrl.record_acceptance(pg as usize, fb_acc.unwrap_or(0) as usize);
+                        }
+                        g.graft_for_prefix_adaptive(
+                            prompt,
+                            &decoded_pfx,
+                            &prefix_tokens,
+                            &mtp_branches,
+                            &filter,
+                            Some(&*bb),
+                            ctrl,
+                            logit_margin,
+                            &mut tree,
+                        )
+                    });
+                    Some(step)
+                } else {
+                    g.graft_for_prefix(
+                        prompt,
+                        &prefix_tokens,
+                        &mtp_branches,
+                        &filter,
+                        Some(&*bb),
+                        &MtpGraftConfig::default(),
+                        &mut tree,
+                    );
+                    None
+                }
+            };
             let engine_us = t0.elapsed().as_nanos() as f64 / 1000.0;
             state.queries_served.fetch_add(1, Ordering::Relaxed);
             if !tree.is_empty() {
                 state.fires_total.fetch_add(1, Ordering::Relaxed);
             }
 
-            let out = JsonVal::Obj(vec![
+            let mut fields = vec![
                 ("ok".to_string(), JsonVal::Bool(true)),
                 ("engine_latency_us".to_string(), JsonVal::Num(engine_us)),
                 ("tree".to_string(), tree.to_json_val()),
-            ]);
+            ];
+            if let Some(step) = adaptive_step {
+                fields.push(("adaptive".to_string(), step.to_json_val()));
+            }
+            let out = JsonVal::Obj(fields);
             let _ = write_json_response(stream, 200, &out.to_json_string());
         }
         ("POST", "/dfa-mask") => {
@@ -1217,12 +1464,13 @@ fn handle_graft_bin_route(stream: &mut TcpStream, state: &DaemonState, raw_body:
 
     {
         let g = state.engine.read().expect("engine read");
+        let bb = state.blackboard.read().expect("blackboard read");
         g.graft_for_prefix(
             prompt_str,
             &prefix_tokens,
             &mtp_branches,
             &filter,
-            None,
+            Some(&*bb),
             &MtpGraftConfig::default(),
             &mut tree,
         );

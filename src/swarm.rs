@@ -1,9 +1,12 @@
 //! **Stigmergic Epistemic Swarm Engine (`v0.3.0`)** — Swarm Intelligence Theory
 //! (Grassé Stigmergy + Dorigo Ant-Colony Pheromone Dynamics + Honeybee Quorum Consensus +
-//! 1-Hop Receptive-Field DAG Decoupling) built on top of [`LunasenseEngine`].
+//! Canonical Pattern-Hash Anti-Pheromone Quarantine + 1-Hop Receptive-Field DAG Decoupling)
+//! built on top of [`LunasenseEngine`].
 
+use crate::dfa::DEFAULT_BAN_ANTI_ETA;
 use crate::gate::{
-    detect_override_intent, truncate_to_syntactic_boundary, GateConfig, GateDecision,
+    detect_bug_investigation_intent, detect_override_intent, truncate_to_syntactic_boundary,
+    GateConfig, GateDecision,
 };
 use crate::oracle::{EpochFilter, SpanMeta, ValidityOracle, VerificationTier};
 use crate::suffix::{InputSpan, SuffixIndex, Q16_ONE};
@@ -25,6 +28,252 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     } else {
         h
     }
+}
+
+#[inline]
+const fn is_ident_or_utf8_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Maximum distinct canonical code-pattern hashes retained in [`StigmergicBlackboard`].
+pub const MAX_QUARANTINED_PATTERNS: usize = 4_096;
+
+/// If `raw[pos..]` starts with a valid Rust character literal (`'x'`, `'\n'`, `'\x7f'`, `'\u{...}'`),
+/// return the exclusive byte index immediately after its closing `'`; returns `None` for lifetimes (`'a`, `'static`, `'_`).
+fn scan_rust_char_literal_end(raw: &str, pos: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    if bytes.get(pos) != Some(&b'\'') || pos + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[pos + 1] == b'\\' {
+        let mut j = pos + 2;
+        let cap = (pos + 14).min(bytes.len());
+        while j < cap {
+            if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                return None;
+            }
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        None
+    } else {
+        let ch = raw[pos + 1..].chars().next()?;
+        if ch == '\'' || ch == '\n' || ch == '\r' {
+            return None;
+        }
+        let close_pos = pos + 1 + ch.len_utf8();
+        if bytes.get(close_pos) == Some(&b'\'') {
+            Some(close_pos + 1)
+        } else {
+            None
+        }
+    }
+}
+
+fn strip_line_comment_and_trailing_delim(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut end = bytes.len();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(lit_end) = scan_rust_char_literal_end(raw, i) {
+                i = lit_end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let mut slice = raw[..end].trim();
+    while let Some(stripped) = slice
+        .strip_suffix(';')
+        .or_else(|| slice.strip_suffix('{'))
+        .map(str::trim_end)
+    {
+        slice = stripped;
+    }
+    slice
+}
+
+fn is_import_or_attr_header(trimmed: &str) -> bool {
+    trimmed.starts_with("use ")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("mod ")
+        || trimmed.starts_with("pub mod ")
+        || trimmed.starts_with("#[")
+        || trimmed.starts_with("#![")
+}
+
+/// Compute a whitespace- and trailing-delimiter-invariant `64`-bit FNV-1a fingerprint for a
+/// non-trivial code clause (`0` heap allocations for single-line clauses).
+///
+/// Returns `None` for comments, import/attribute headers, or trivial snippets (`< 12` canonical
+/// non-whitespace bytes or fewer than `2` identifier/literal runs) so short boilerplate tokens
+/// such as `else {` or `Ok(())` can never over-quarantine unrelated code.
+pub fn normalize_code_pattern_hash(snippet: &str) -> Option<u64> {
+    let cleaned = strip_line_comment_and_trailing_delim(snippet);
+    if cleaned.len() < 12 || is_import_or_attr_header(cleaned) {
+        return None;
+    }
+    let bytes = cleaned.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut canonical_len = 0usize;
+    let mut ident_runs = 0usize;
+    let mut prev_was_ident = false;
+    let mut pending_ws = false;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            canonical_len += 1;
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+                prev_was_ident = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            pending_ws = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'\'' {
+            if let Some(lit_end) = scan_rust_char_literal_end(cleaned, i) {
+                pending_ws = false;
+                for &cb in &bytes[i..lit_end] {
+                    h ^= cb as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                    canonical_len += 1;
+                }
+                ident_runs += 1;
+                prev_was_ident = false;
+                i = lit_end;
+                continue;
+            }
+        }
+
+        let cur_is_ident = is_ident_or_utf8_byte(b);
+        if pending_ws {
+            if prev_was_ident && cur_is_ident {
+                h ^= b' ' as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                canonical_len += 1;
+                ident_runs += 1;
+            }
+            pending_ws = false;
+        } else if cur_is_ident && !prev_was_ident {
+            ident_runs += 1;
+        }
+
+        if b == b'"' {
+            in_str = true;
+            ident_runs += 1;
+        }
+
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        canonical_len += 1;
+        prev_was_ident = cur_is_ident;
+        i += 1;
+    }
+
+    if canonical_len < 12 || ident_runs < 2 {
+        return None;
+    }
+    Some(if h == 0 { 1 } else { h })
+}
+
+fn is_common_rust_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "if" | "else"
+            | "let"
+            | "mut"
+            | "pub"
+            | "fn"
+            | "return"
+            | "match"
+            | "for"
+            | "in"
+            | "while"
+            | "loop"
+            | "true"
+            | "false"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "None"
+            | "Self"
+            | "self"
+            | "super"
+            | "crate"
+            | "const"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "usize"
+            | "u64"
+            | "u32"
+            | "u16"
+            | "u8"
+            | "i64"
+            | "i32"
+            | "bool"
+            | "str"
+            | "String"
+            | "Result"
+            | "Option"
+    )
+}
+
+fn has_substantive_domain_identifiers(clause: &str) -> bool {
+    let cleaned = strip_line_comment_and_trailing_delim(clause);
+    if cleaned.len() < 18 || is_import_or_attr_header(cleaned) {
+        return false;
+    }
+    let domain_idents = extract_identifiers(cleaned)
+        .into_iter()
+        .filter(|id| !is_common_rust_keyword(id))
+        .count();
+    domain_idents >= 2
 }
 
 /// Configuration for [`SwarmCoordinator`].
@@ -149,6 +398,10 @@ pub enum CompactForageHit {
     CrystalId(u32),
     /// Suppressed by Override-Intent Guard.
     OverridePassthrough,
+    /// Suppressed by Bug-Investigation Inertia Guard.
+    BugQuarantinePassthrough,
+    /// Suppressed by Canonical Pattern-Hash Quarantine.
+    SuspectPatternPassthrough,
     /// No quorum candidate met threshold.
     NoQuorum,
 }
@@ -160,7 +413,8 @@ struct FastSlot {
 }
 
 /// Shared Stigmergic Blackboard with an **Open-Addressed FNV-1a Fast Crystal Table** (`< 20 ns`
-/// read lookup, zero SipHash overhead, zero atomic cache-line bouncing across threads).
+/// read lookup, zero SipHash overhead, zero atomic cache-line bouncing across threads) and
+/// **Canonical Pattern-Hash Anti-Pheromone Quarantine** for cross-module bug isolation.
 #[derive(Debug, Default)]
 pub struct StigmergicBlackboard {
     /// Dense arena of crystallized contracts indexed by `crystal_id`.
@@ -174,6 +428,8 @@ pub struct StigmergicBlackboard {
     crystals_by_symbol: HashMap<String, Arc<ContractCrystal>>,
     /// Span ID -> ACO pheromone state.
     pheromones: HashMap<u64, PheromoneEntry>,
+    /// Canonical normalized code-pattern hash -> cumulative repellent `anti_eta`.
+    quarantined_patterns: HashMap<u64, f64>,
     /// Count of fresh scout crystallizations.
     pub crystallizations: u64,
 }
@@ -227,6 +483,126 @@ impl StigmergicBlackboard {
         self.pheromones
             .get(&span_id)
             .map_or(1.0, |e| e.effective_weight())
+    }
+
+    /// Deposit repellent `anti_eta_delta` against a normalized code pattern (and any substantive
+    /// clauses within a multi-line span) so identical buggy idioms duplicated across other files
+    /// or `span_id`s are simultaneously quarantined in `O(1)`.
+    pub fn quarantine_pattern(
+        &mut self,
+        pattern_snippet: &str,
+        anti_eta_delta: f64,
+    ) -> Option<u64> {
+        if !anti_eta_delta.is_finite() || anti_eta_delta <= 0.0 {
+            return None;
+        }
+        let mut insert_bounded = |hash: u64, delta: f64| {
+            if !self.quarantined_patterns.contains_key(&hash)
+                && self.quarantined_patterns.len() >= MAX_QUARANTINED_PATTERNS
+            {
+                if let Some((&evict_k, _)) = self
+                    .quarantined_patterns
+                    .iter()
+                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                {
+                    self.quarantined_patterns.remove(&evict_k);
+                }
+            }
+            *self.quarantined_patterns.entry(hash).or_insert(0.0) += delta;
+        };
+        let mut primary = normalize_code_pattern_hash(pattern_snippet);
+        if let Some(h) = primary {
+            insert_bounded(h, anti_eta_delta);
+        }
+        if pattern_snippet.contains('\n') || pattern_snippet.contains(';') {
+            for line in pattern_snippet.lines() {
+                for clause in line.split(';') {
+                    if has_substantive_domain_identifiers(clause) {
+                        if let Some(ch) = normalize_code_pattern_hash(clause) {
+                            insert_bounded(ch, anti_eta_delta);
+                            if primary.is_none() {
+                                primary = Some(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        primary
+    }
+
+    /// Number of distinct canonical code-pattern hashes currently carrying repellent `anti_eta`.
+    #[inline]
+    pub fn quarantined_pattern_count(&self) -> usize {
+        self.quarantined_patterns.len()
+    }
+
+    /// Clear all pattern-level anti-pheromone entries.
+    pub fn clear_quarantined_patterns(&mut self) {
+        self.quarantined_patterns.clear();
+    }
+
+    /// Return the maximum repellent `anti_eta` matching `candidate_text` (`0.0` if unquarantined).
+    #[inline]
+    pub fn pattern_anti_eta(&self, candidate_text: &str) -> f64 {
+        self.pattern_anti_eta_with_prefix("", candidate_text)
+    }
+
+    /// Return the maximum repellent `anti_eta` matching `candidate_text` or the reconstructed
+    /// current line `(prefix_last_line + first_candidate_clause)` (`0.0` if unquarantined).
+    pub fn pattern_anti_eta_with_prefix(&self, prefix_text: &str, candidate_text: &str) -> f64 {
+        if self.quarantined_patterns.is_empty() || candidate_text.trim().is_empty() {
+            return 0.0;
+        }
+        let mut max_eta = 0.0_f64;
+        if let Some(h) = normalize_code_pattern_hash(candidate_text) {
+            if let Some(&eta) = self.quarantined_patterns.get(&h) {
+                max_eta = max_eta.max(eta);
+            }
+        }
+        for line in candidate_text.lines() {
+            for clause in line.split(';') {
+                if let Some(ch) = normalize_code_pattern_hash(clause) {
+                    if let Some(&eta) = self.quarantined_patterns.get(&ch) {
+                        max_eta = max_eta.max(eta);
+                    }
+                }
+            }
+        }
+        let prefix_tail = prefix_text.rsplit('\n').next().unwrap_or(prefix_text);
+        if !prefix_tail.trim().is_empty() {
+            let cand_head = candidate_text
+                .lines()
+                .next()
+                .unwrap_or(candidate_text)
+                .split(';')
+                .next()
+                .unwrap_or(candidate_text);
+            let combined = format!("{prefix_tail}{cand_head}");
+            if let Some(ch) = normalize_code_pattern_hash(&combined) {
+                if let Some(&eta) = self.quarantined_patterns.get(&ch) {
+                    max_eta = max_eta.max(eta);
+                }
+            }
+        }
+        max_eta
+    }
+
+    /// Returns `true` when `(prefix_text, candidate_text)` matches a quarantined code pattern
+    /// at or above `threshold` (e.g. [`DEFAULT_BAN_ANTI_ETA`]).
+    #[inline]
+    pub fn is_pattern_quarantined(
+        &self,
+        prefix_text: &str,
+        candidate_text: &str,
+        threshold: f64,
+    ) -> bool {
+        let thr = if threshold.is_finite() {
+            threshold.max(0.0)
+        } else {
+            DEFAULT_BAN_ANTI_ETA
+        };
+        self.pattern_anti_eta_with_prefix(prefix_text, candidate_text) >= thr
     }
 
     /// Clear all crystallized contracts (e.g. after conflict invalidation).
@@ -479,7 +855,8 @@ impl SwarmCoordinator {
         &self.blackboard
     }
 
-    /// Deposit positive or repellent anti-pheromone feedback for `span_id` and evict stale crystals on conflict.
+    /// Deposit positive or repellent anti-pheromone feedback for `span_id`, propagate canonical
+    /// pattern-hash quarantine across duplicate clauses in other shards, and evict stale crystals.
     pub fn record_feedback(
         &self,
         span_id: u64,
@@ -487,9 +864,24 @@ impl SwarmCoordinator {
         conflict_detected: bool,
         _invalidate_at_epoch: Option<i64>,
     ) {
+        let mut decoded_conflicts = Vec::new();
+        if conflict_detected {
+            for shard in &self.shards {
+                for (span_idx, meta) in shard.engine.index().span_metas().into_iter().enumerate() {
+                    if meta.span_id == span_id {
+                        if let Some(txt) = shard.engine.decode_span_preview(span_idx, 512) {
+                            decoded_conflicts.push(txt);
+                        }
+                    }
+                }
+            }
+        }
         let mut bb = self.blackboard.write().expect("blackboard write");
         bb.update_pheromone(span_id, corroborated, conflict_detected, &self.cfg);
         if conflict_detected {
+            for txt in &decoded_conflicts {
+                let _ = bb.quarantine_pattern(txt, self.cfg.repellent_gamma);
+            }
             bb.clear_crystals();
         }
     }
@@ -509,10 +901,16 @@ impl SwarmCoordinator {
         if self.gate_cfg.enable_override_intent_guard && detect_override_intent(user_prompt) {
             return ForageHit::Passthrough("override_intent_detected");
         }
+        if self.gate_cfg.enable_bug_inertia_guard && detect_bug_investigation_intent(user_prompt) {
+            return ForageHit::Passthrough("bug_investigation_quarantine");
+        }
 
         {
             let bb = self.blackboard.read().expect("blackboard read");
             if let Some(c) = bb.get_arc_by_prefix(prefix_text) {
+                if bb.is_pattern_quarantined(prefix_text, &c.continuation, DEFAULT_BAN_ANTI_ETA) {
+                    return ForageHit::Passthrough("suspect_pattern_quarantined");
+                }
                 return ForageHit::Crystal(Arc::clone(c));
             }
         }
@@ -523,46 +921,64 @@ impl SwarmCoordinator {
         let mut global_best_len = 0usize;
         let mut total_mass = 0.0_f64;
         let mut votes: HashMap<String, f64> = HashMap::new();
+        let mut quarantined_any = false;
 
-        for shard in &self.shards {
-            let raw = shard.engine.index().propose_healed(
-                shard.engine.tokenizer(),
-                prefix_text,
-                &filter,
-                min_sfx,
-                32_768,
-            );
-            if raw.active_match_count == 0
-                || raw.matched_suffix_len < min_sfx
-                || raw.matched_suffix_len < global_best_len
-            {
-                continue;
+        {
+            let bb = self.blackboard.read().expect("blackboard read");
+            for shard in &self.shards {
+                let raw = shard.engine.index().propose_healed(
+                    shard.engine.tokenizer(),
+                    prefix_text,
+                    &filter,
+                    min_sfx,
+                    32_768,
+                );
+                if raw.active_match_count == 0
+                    || raw.matched_suffix_len < min_sfx
+                    || raw.matched_suffix_len < global_best_len
+                {
+                    continue;
+                }
+                let decoded = match &raw.healed_utf8 {
+                    Some(s) => s.clone(),
+                    None => shard.engine.tokenizer().decode(&raw.tokens),
+                };
+                let Some(closed_cont) = truncate_to_syntactic_boundary(prefix_text, &decoded)
+                else {
+                    continue;
+                };
+
+                let span_eta = bb
+                    .pheromone_entry(raw.primary_span_id)
+                    .map_or(0.0, |e| e.anti_eta);
+                let pat_eta = bb.pattern_anti_eta_with_prefix(prefix_text, &closed_cont);
+                let combined_eta = span_eta.max(pat_eta);
+                if combined_eta >= DEFAULT_BAN_ANTI_ETA {
+                    quarantined_any = true;
+                    continue;
+                }
+
+                if raw.matched_suffix_len > global_best_len {
+                    global_best_len = raw.matched_suffix_len;
+                    total_mass = 0.0;
+                    votes.clear();
+                }
+
+                let w = shard.mean_active_tier_weight * (-combined_eta).exp();
+                let shard_support = w
+                    * (raw.active_match_count as f64)
+                    * ((raw.root_top_prob_q16 as f64) / (Q16_ONE as f64));
+                let shard_total = shard.mean_active_tier_weight * (raw.active_match_count as f64);
+                total_mass += shard_total;
+
+                *votes.entry(closed_cont).or_insert(0.0) += shard_support;
             }
-            let decoded = match &raw.healed_utf8 {
-                Some(s) => s.clone(),
-                None => shard.engine.tokenizer().decode(&raw.tokens),
-            };
-            let Some(closed_cont) = truncate_to_syntactic_boundary(prefix_text, &decoded) else {
-                continue;
-            };
-
-            if raw.matched_suffix_len > global_best_len {
-                global_best_len = raw.matched_suffix_len;
-                total_mass = 0.0;
-                votes.clear();
-            }
-
-            let w = shard.mean_active_tier_weight;
-            let shard_support = w
-                * (raw.active_match_count as f64)
-                * ((raw.root_top_prob_q16 as f64) / (Q16_ONE as f64));
-            let shard_total = w * (raw.active_match_count as f64);
-            total_mass += shard_total;
-
-            *votes.entry(closed_cont).or_insert(0.0) += shard_support;
         }
 
         if votes.is_empty() || total_mass <= 0.0 {
+            if quarantined_any {
+                return ForageHit::Passthrough("suspect_pattern_quarantined");
+            }
             return ForageHit::Passthrough("no_quorum_candidate");
         }
 
@@ -639,6 +1055,7 @@ impl SwarmCoordinator {
 
         let n_threads = self.cfg.worker_threads.max(1);
         let check_override = self.gate_cfg.enable_override_intent_guard;
+        let check_bug = self.gate_cfg.enable_bug_inertia_guard;
         let chunk_sz = queries.len().div_ceil(n_threads).max(1);
         let mut out = vec![CompactForageHit::NoQuorum; queries.len()];
 
@@ -646,13 +1063,24 @@ impl SwarmCoordinator {
             let bb_guard = self.blackboard.read().expect("blackboard read");
             let bb_ref = &*bb_guard;
 
+            let classify_cached = |cid: u32, pfx: &str| -> CompactForageHit {
+                if let Some(c) = bb_ref.crystal_by_id(cid) {
+                    if bb_ref.is_pattern_quarantined(pfx, &c.continuation, DEFAULT_BAN_ANTI_ETA) {
+                        return CompactForageHit::SuspectPatternPassthrough;
+                    }
+                }
+                CompactForageHit::CrystalId(cid)
+            };
+
             let per_thread_missing: Vec<Vec<&str>> = if n_threads == 1 || queries.len() < 512 {
                 let mut miss = Vec::new();
                 for (slot, &(prompt, pfx)) in out.iter_mut().zip(queries.iter()) {
                     if check_override && detect_override_intent(prompt) {
                         *slot = CompactForageHit::OverridePassthrough;
+                    } else if check_bug && detect_bug_investigation_intent(prompt) {
+                        *slot = CompactForageHit::BugQuarantinePassthrough;
                     } else if let Some(cid) = bb_ref.lookup_fast_id(pfx) {
-                        *slot = CompactForageHit::CrystalId(cid);
+                        *slot = classify_cached(cid, pfx);
                     } else {
                         miss.push(pfx);
                     }
@@ -669,8 +1097,10 @@ impl SwarmCoordinator {
                             for (slot, &(prompt, pfx)) in out_chunk.iter_mut().zip(q_chunk.iter()) {
                                 if check_override && detect_override_intent(prompt) {
                                     *slot = CompactForageHit::OverridePassthrough;
+                                } else if check_bug && detect_bug_investigation_intent(prompt) {
+                                    *slot = CompactForageHit::BugQuarantinePassthrough;
                                 } else if let Some(cid) = bb_ref.lookup_fast_id(pfx) {
-                                    *slot = CompactForageHit::CrystalId(cid);
+                                    *slot = classify_cached(cid, pfx);
                                 } else {
                                     local_miss.push(pfx);
                                 }
@@ -750,6 +1180,12 @@ impl SwarmCoordinator {
                 }
                 CompactForageHit::OverridePassthrough => GateDecision::Passthrough {
                     reason: "override_intent_detected",
+                },
+                CompactForageHit::BugQuarantinePassthrough => GateDecision::Passthrough {
+                    reason: "bug_investigation_quarantine",
+                },
+                CompactForageHit::SuspectPatternPassthrough => GateDecision::Passthrough {
+                    reason: "suspect_pattern_quarantined",
                 },
                 CompactForageHit::NoQuorum => GateDecision::Passthrough {
                     reason: "no_quorum_candidate",
@@ -987,4 +1423,57 @@ fn render_receptive_field_prompt(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_pattern_hash_matches_across_whitespace_and_mid_line_prefixes() {
+        let a = normalize_code_pattern_hash(
+            "    if req_idx <= pool.cap && acquire_slot_unchecked(pool, req_idx) { // buggy check",
+        )
+        .expect("substantive pattern");
+        let b = normalize_code_pattern_hash(
+            "if  req_idx<=pool.cap && acquire_slot_unchecked( pool , req_idx );",
+        )
+        .expect("substantive pattern");
+        assert_eq!(a, b);
+
+        // Lifetimes (`'a`, `'static`) must NOT be misparsed as unclosed character literals!
+        let lt1 = normalize_code_pattern_hash(
+            "pub fn borrow_slot<'a>(pool: &'a mut RingSlotPool, tag: &'static str) -> bool // trailing note",
+        )
+        .expect("lifetime sig 1");
+        let lt2 = normalize_code_pattern_hash(
+            "pub fn borrow_slot<'a>( pool : &'a mut   RingSlotPool , tag : &'static str )->bool;",
+        )
+        .expect("lifetime sig 2");
+        assert_eq!(lt1, lt2);
+
+        // Trivial lines and imports must return None so they never poison unrelated code
+        assert_eq!(normalize_code_pattern_hash("else {"), None);
+        assert_eq!(normalize_code_pattern_hash("Ok(())"), None);
+        assert_eq!(
+            normalize_code_pattern_hash("use crate::core_pool::RingSlotPool;"),
+            None
+        );
+
+        let mut bb = StigmergicBlackboard::new();
+        bb.quarantine_pattern(
+            "if req_idx <= pool.cap && acquire_slot_unchecked(pool, req_idx) {",
+            2.5,
+        );
+        assert!(bb.is_pattern_quarantined(
+            "    if req_idx ",
+            "<= pool.cap && acquire_slot_unchecked(pool, req_idx)",
+            DEFAULT_BAN_ANTI_ETA
+        ));
+        assert!(!bb.is_pattern_quarantined(
+            "    if req_idx ",
+            "< pool.cap && acquire_slot_checked(pool, req_idx)",
+            DEFAULT_BAN_ANTI_ETA
+        ));
+    }
 }
