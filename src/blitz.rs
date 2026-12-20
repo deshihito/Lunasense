@@ -1485,52 +1485,322 @@ fn find_header_insert_offset(src: &str) -> usize {
     offset
 }
 
-/// Remove untracked build artifacts under `rel_dir` inside `cleanroom_root` while preserving any
-/// Git-tracked files or directories (matching case-insensitively whenever `case_insensitive_fs`
-/// is `true`, e.g. preserving tracked `Target/fixture.txt` when cleaning `"target"`).
+fn physical_entry_id(path: &Path, meta: &fs::Metadata) -> Option<PhysicalDirId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some(PhysicalDirId::Unix(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        fs::canonicalize(path).ok().map(PhysicalDirId::Canonical)
+    }
+}
+
+/// Physical filesystem identity table for Git-tracked entries inside `cleanroom_root`.
+///
+/// Protects tracked files and ancestor directories even when the filesystem normalizes or
+/// case-folds names differently from raw Git tree bytes (e.g. HFS+/APFS NFD `cafe\u{0301}.txt` vs
+/// Git NFC `caf\u{00e9}.txt`), and fails closed whenever physical identity cannot be confirmed.
+#[derive(Default)]
+struct TrackedPhysicalProtection {
+    protected_leaves: BTreeSet<PhysicalDirId>,
+    protected_dirs: BTreeSet<PhysicalDirId>,
+    dirs_with_unresolvable_non_ascii: BTreeSet<PhysicalDirId>,
+    dirs_with_unresolvable_any: BTreeSet<PhysicalDirId>,
+    has_global_unresolvable: bool,
+}
+
+impl TrackedPhysicalProtection {
+    fn for_cleanup_targets(
+        cleanroom_root: &Path,
+        tree_paths: &BTreeSet<Vec<u8>>,
+        cleanup_targets: &[String],
+    ) -> Self {
+        let mut prot = Self::default();
+        let Some(root_id) = fs::symlink_metadata(cleanroom_root)
+            .ok()
+            .and_then(|m| physical_entry_id(cleanroom_root, &m))
+        else {
+            prot.has_global_unresolvable = true;
+            return prot;
+        };
+
+        let mut target_top_ids = BTreeSet::new();
+        for rel_tgt in cleanup_targets {
+            let top_seg = rel_tgt.split('/').next().unwrap_or("");
+            if top_seg.is_empty() {
+                continue;
+            }
+            let top_path = cleanroom_root.join(top_seg);
+            if let Ok(m) = fs::symlink_metadata(&top_path) {
+                if let Some(id) = physical_entry_id(&top_path, &m) {
+                    target_top_ids.insert(id);
+                } else {
+                    prot.has_global_unresolvable = true;
+                }
+            }
+        }
+
+        let mut top_dir_cache: BTreeMap<Vec<u8>, Option<PhysicalDirId>> = BTreeMap::new();
+        let mut anc_cache: BTreeMap<Vec<u8>, Option<PhysicalDirId>> = BTreeMap::new();
+
+        for tp in tree_paths {
+            let first_slash = tp.iter().position(|&b| b == b'/');
+            if let Some(s0) = first_slash {
+                let top_bytes = &tp[..s0];
+                let top_id_opt = if let Some(cached) = top_dir_cache.get(top_bytes) {
+                    cached.clone()
+                } else {
+                    let resolved = cleanroom_join_raw(cleanroom_root, top_bytes)
+                        .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+                        .and_then(|(p, m)| physical_entry_id(&p, &m));
+                    top_dir_cache.insert(top_bytes.to_vec(), resolved.clone());
+                    resolved
+                };
+                match top_id_opt {
+                    Some(ref tid) => {
+                        if !target_top_ids.contains(tid) {
+                            continue;
+                        }
+                    }
+                    None => {
+                        prot.protected_dirs.insert(root_id.clone());
+                        prot.dirs_with_unresolvable_any.insert(root_id.clone());
+                        if !top_bytes.is_ascii() {
+                            prot.dirs_with_unresolvable_non_ascii
+                                .insert(root_id.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let mut last_parent_id = root_id.clone();
+            let mut failed_anc = false;
+            let mut prev_start = 0usize;
+            for (idx, &b) in tp.iter().enumerate() {
+                if b == b'/' && idx > 0 {
+                    let anc_slice = &tp[..idx];
+                    let seg_slice = &tp[prev_start..idx];
+                    prev_start = idx + 1;
+                    let anc_id_opt = if let Some(cached) = anc_cache.get(anc_slice) {
+                        cached.clone()
+                    } else {
+                        let resolved = cleanroom_join_raw(cleanroom_root, anc_slice)
+                            .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+                            .and_then(|(p, m)| physical_entry_id(&p, &m));
+                        anc_cache.insert(anc_slice.to_vec(), resolved.clone());
+                        resolved
+                    };
+                    if let Some(aid) = anc_id_opt {
+                        prot.protected_dirs.insert(aid.clone());
+                        last_parent_id = aid;
+                    } else {
+                        prot.protected_dirs.insert(last_parent_id.clone());
+                        prot.dirs_with_unresolvable_any
+                            .insert(last_parent_id.clone());
+                        if !seg_slice.is_ascii() {
+                            prot.dirs_with_unresolvable_non_ascii
+                                .insert(last_parent_id.clone());
+                        }
+                        failed_anc = true;
+                        break;
+                    }
+                }
+            }
+            if failed_anc {
+                continue;
+            }
+            let leaf_seg = &tp[prev_start..];
+            let leaf_id_opt = cleanroom_join_raw(cleanroom_root, tp)
+                .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+                .and_then(|(p, m)| physical_entry_id(&p, &m));
+            if let Some(lid) = leaf_id_opt {
+                prot.protected_leaves.insert(lid);
+            } else {
+                prot.protected_dirs.insert(last_parent_id.clone());
+                prot.dirs_with_unresolvable_any
+                    .insert(last_parent_id.clone());
+                if !leaf_seg.is_ascii() {
+                    prot.dirs_with_unresolvable_non_ascii.insert(last_parent_id);
+                }
+            }
+        }
+        prot
+    }
+}
+
+fn clean_untracked_target_entry(
+    entry_path: &Path,
+    parent_id: Option<&PhysicalDirId>,
+    rel_path_opt: Option<&str>,
+    tree_paths: &BTreeSet<Vec<u8>>,
+    prot: &TrackedPhysicalProtection,
+    case_insensitive_fs: bool,
+) {
+    let Ok(meta) = fs::symlink_metadata(entry_path) else {
+        return;
+    };
+    let entry_id = physical_entry_id(entry_path, &meta);
+    if let Some(ref id) = entry_id {
+        if prot.protected_leaves.contains(id) {
+            return;
+        }
+    }
+
+    let seg_is_non_ascii = entry_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or(true, |s| !s.is_ascii());
+    if prot.has_global_unresolvable && (entry_id.is_none() || seg_is_non_ascii) {
+        return;
+    }
+    if let Some(pid) = parent_id {
+        if entry_id.is_none() && prot.dirs_with_unresolvable_any.contains(pid) {
+            return;
+        }
+        if seg_is_non_ascii && prot.dirs_with_unresolvable_non_ascii.contains(pid) {
+            return;
+        }
+    }
+
+    let collides_by_id = entry_id
+        .as_ref()
+        .is_some_and(|id| prot.protected_dirs.contains(id));
+    let collides_by_path = rel_path_opt
+        .is_some_and(|rel| collides_with_existing_tree(rel, tree_paths, case_insensitive_fs));
+
+    if !collides_by_id && !collides_by_path {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = remove_dir_all_strict(entry_path);
+        } else {
+            let _ = fs::remove_file(entry_path).or_else(|_| fs::remove_dir(entry_path));
+        }
+        return;
+    }
+
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+
+    let Ok(rd) = fs::read_dir(entry_path) else {
+        return;
+    };
+    for child in rd.flatten() {
+        let child_path = child.path();
+        let child_name = child.file_name();
+        let child_rel = match (rel_path_opt, child_name.to_str()) {
+            (Some(base), Some(name_str)) => Some(format!("{base}/{name_str}")),
+            _ => None,
+        };
+        clean_untracked_target_entry(
+            &child_path,
+            entry_id.as_ref(),
+            child_rel.as_deref(),
+            tree_paths,
+            prot,
+            case_insensitive_fs,
+        );
+    }
+}
+
+/// Remove untracked build artifacts under validated Cleanroom-relative `rel_dir` while preserving
+/// any Git-tracked files or directories (by physical inode/handle identity, case-insensitive path
+/// collision, and fail-closed Unicode normalization safety).
 fn clean_untracked_target_subtree(
     cleanroom_root: &Path,
     rel_dir: &str,
     tree_paths: &BTreeSet<Vec<u8>>,
+    prot: &TrackedPhysicalProtection,
     case_insensitive_fs: bool,
 ) {
-    let dir_path = cleanroom_root.join(rel_dir);
-    let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+    let Some(root_id) = fs::symlink_metadata(cleanroom_root)
+        .ok()
+        .and_then(|m| physical_entry_id(cleanroom_root, &m))
+    else {
         return;
     };
-    if !collides_with_existing_tree(rel_dir, tree_paths, case_insensitive_fs) {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            let _ = remove_dir_all_strict(&dir_path);
-        } else {
-            let _ = fs::remove_file(&dir_path).or_else(|_| fs::remove_dir(&dir_path));
-        }
-        let mut parent_rel = rel_dir;
-        while let Some(slash) = parent_rel.rfind('/') {
-            parent_rel = &parent_rel[..slash];
-            if parent_rel.is_empty()
-                || collides_with_existing_tree(parent_rel, tree_paths, case_insensitive_fs)
-            {
-                break;
-            }
-            if fs::remove_dir(cleanroom_root.join(parent_rel)).is_err() {
-                break;
-            }
-        }
+    let segs: Vec<&str> = rel_dir.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
         return;
     }
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(&dir_path) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
+    let mut cur_path = cleanroom_root.to_path_buf();
+    let mut cur_parent_id = root_id;
+    for (i, seg) in segs.iter().enumerate() {
+        if *seg == "." || *seg == ".." || seg.contains('\\') || seg.contains(':') {
+            return;
+        }
+        cur_path.push(seg);
+        let Ok(m) = fs::symlink_metadata(&cur_path) else {
+            return;
         };
-        let child_rel = format!("{rel_dir}/{name_str}");
-        clean_untracked_target_subtree(cleanroom_root, &child_rel, tree_paths, case_insensitive_fs);
+        let cid = physical_entry_id(&cur_path, &m);
+        if i + 1 < segs.len() {
+            if cid
+                .as_ref()
+                .is_some_and(|id| prot.protected_leaves.contains(id))
+            {
+                return;
+            }
+            if prot.has_global_unresolvable && (cid.is_none() || !seg.is_ascii()) {
+                return;
+            }
+            if cid.is_none() && prot.dirs_with_unresolvable_any.contains(&cur_parent_id) {
+                return;
+            }
+            if !seg.is_ascii()
+                && prot
+                    .dirs_with_unresolvable_non_ascii
+                    .contains(&cur_parent_id)
+            {
+                return;
+            }
+            let Some(next_pid) = cid else {
+                return;
+            };
+            cur_parent_id = next_pid;
+        }
+    }
+
+    clean_untracked_target_entry(
+        &cur_path,
+        Some(&cur_parent_id),
+        Some(rel_dir),
+        tree_paths,
+        prot,
+        case_insensitive_fs,
+    );
+
+    let mut parent_rel = rel_dir;
+    while let Some(slash) = parent_rel.rfind('/') {
+        parent_rel = &parent_rel[..slash];
+        if parent_rel.is_empty()
+            || collides_with_existing_tree(parent_rel, tree_paths, case_insensitive_fs)
+        {
+            break;
+        }
+        let mut p_path = cleanroom_root.to_path_buf();
+        for pseg in parent_rel.split('/').filter(|s| !s.is_empty()) {
+            p_path.push(pseg);
+        }
+        let Ok(pmeta) = fs::symlink_metadata(&p_path) else {
+            break;
+        };
+        if let Some(pid) = physical_entry_id(&p_path, &pmeta) {
+            if prot.protected_dirs.contains(&pid) || prot.protected_leaves.contains(&pid) {
+                break;
+            }
+        } else {
+            break;
+        }
+        if fs::remove_dir(&p_path).is_err() {
+            break;
+        }
     }
 }
 
@@ -2360,8 +2630,12 @@ fn update_toml_value_bracket_depth(fragment: &str, depth: &mut usize) -> Result<
 /// `--verify` commands. Honors a safe relative `[build] target-dir = "<subpath>"` inside
 /// `cleanroom_dir/.cargo/config*` (`32652f1d_0002`) while confining any missing or external target
 /// setting to `cleanroom_dir/target`.
-fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
-    let default_tgt = cleanroom_dir.join("target");
+/// Parse `[build] target-dir` inside `cleanroom_dir/.cargo/config*` into a strictly confined,
+/// `/`-separated relative sub-path (treating both `/` and `\` as separators on all platforms and
+/// rejecting `..`, `:`, `.git`, absolute paths, and symlink components so path conversions can
+/// never escape `cleanroom_dir`).
+fn resolve_cleanroom_fallback_target_rel(cleanroom_dir: &Path) -> String {
+    let default_rel = || "target".to_string();
     let dot_cargo = cleanroom_dir.join(".cargo");
     let legacy_cfg = dot_cargo.join("config");
     let toml_cfg = dot_cargo.join("config.toml");
@@ -2374,14 +2648,14 @@ fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
     {
         toml_cfg
     } else {
-        return default_tgt;
+        return default_rel();
     };
 
     let Ok(txt) = fs::read_to_string(&cfg_path) else {
-        return default_tgt;
+        return default_rel();
     };
     if txt.contains("\"\"\"") || txt.contains("'''") {
-        return default_tgt;
+        return default_rel();
     }
 
     let mut in_build = false;
@@ -2396,7 +2670,7 @@ fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
         }
         if val_depth > 0 {
             if update_toml_value_bracket_depth(cleaned, &mut val_depth).is_err() {
-                return default_tgt;
+                return default_rel();
             }
             continue;
         }
@@ -2407,20 +2681,20 @@ fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
                 continue;
             }
             let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-                return default_tgt;
+                return default_rel();
             };
             let Ok(segs) = split_toml_dotted_keys(inner) else {
-                return default_tgt;
+                return default_rel();
             };
             in_build = segs.len() == 1 && segs[0].eq_ignore_ascii_case("build");
             in_other = !in_build;
             continue;
         }
         let Some((k, val)) = split_toml_top_level_assignment(cleaned) else {
-            return default_tgt;
+            return default_rel();
         };
         let Ok(key_segs) = split_toml_dotted_keys(k) else {
-            return default_tgt;
+            return default_rel();
         };
         let is_build_target_dir =
             (in_build && key_segs.len() == 1 && key_segs[0].eq_ignore_ascii_case("target-dir"))
@@ -2431,44 +2705,59 @@ fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
                     && key_segs[1].eq_ignore_ascii_case("target-dir"));
         if is_build_target_dir {
             let Some(parsed) = parse_toml_string_value(val) else {
-                return default_tgt;
+                return default_rel();
             };
             configured_rel = Some(parsed);
         } else if update_toml_value_bracket_depth(val, &mut val_depth).is_err() {
-            return default_tgt;
+            return default_rel();
         }
     }
 
     let Some(raw_rel) = configured_rel else {
-        return default_tgt;
+        return default_rel();
     };
-    let rel_p = Path::new(&raw_rel);
-    if raw_rel.is_empty() || rel_p.is_absolute() {
-        return default_tgt;
+    if raw_rel.is_empty()
+        || raw_rel.starts_with('/')
+        || raw_rel.starts_with('\\')
+        || raw_rel.contains(':')
+        || raw_rel.contains('\0')
+        || Path::new(&raw_rel).is_absolute()
+    {
+        return default_rel();
     }
     let mut resolved = cleanroom_dir.to_path_buf();
-    let mut pushed_any = false;
-    for comp in rel_p.components() {
-        match comp {
-            std::path::Component::Normal(seg) => {
-                if seg == ".git" {
-                    return default_tgt;
-                }
-                resolved.push(seg);
-                if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return default_tgt;
-                }
-                pushed_any = true;
-            }
-            std::path::Component::CurDir => {}
-            _ => return default_tgt,
+    let mut clean_segs: Vec<&str> = Vec::new();
+    for seg in raw_rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if seg == ".." || seg.eq_ignore_ascii_case(".git") {
+            return default_rel();
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {}
+            _ => return default_rel(),
+        }
+        resolved.push(seg);
+        if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+            return default_rel();
+        }
+        clean_segs.push(seg);
     }
-    if pushed_any && resolved.starts_with(cleanroom_dir) {
-        resolved
+    if clean_segs.is_empty() || !resolved.starts_with(cleanroom_dir) {
+        default_rel()
     } else {
-        default_tgt
+        clean_segs.join("/")
     }
+}
+
+fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
+    let mut out = cleanroom_dir.to_path_buf();
+    for seg in resolve_cleanroom_fallback_target_rel(cleanroom_dir).split('/') {
+        out.push(seg);
+    }
+    out
 }
 
 /// Merge a single `.cargo/config*` file into `merged` using Cargo's closest-wins rule (`defining_root`
@@ -4471,14 +4760,17 @@ fn prepare_isolated_cleanroom(
         if legacy_host_deps.is_dir() && !legacy_clean_deps.is_dir() {
             let _ = copy_dir_recursive_isolated(&legacy_host_deps, &legacy_clean_deps);
         }
-        let fb_tgt = resolve_cleanroom_fallback_target_dir(guard.path());
-        let rel_fb = fb_tgt
-            .strip_prefix(guard.path())
-            .unwrap_or_else(|_| Path::new("target"));
-        if rel_fb != Path::new("target") {
-            let cfg_host_deps = repo_root.join(rel_fb).join("debug/deps");
-            let cfg_clean_deps = fb_tgt.join("debug/deps");
-            if cfg_host_deps.is_dir() && !cfg_clean_deps.is_dir() {
+        let rel_fb = resolve_cleanroom_fallback_target_rel(guard.path());
+        if rel_fb != "target" {
+            let mut cfg_host_deps = repo_root.to_path_buf();
+            let mut cfg_clean_deps = guard.path().to_path_buf();
+            for seg in rel_fb.split('/') {
+                cfg_host_deps.push(seg);
+                cfg_clean_deps.push(seg);
+            }
+            cfg_host_deps.extend(["debug", "deps"]);
+            cfg_clean_deps.extend(["debug", "deps"]);
+            if cfg_host_deps.is_dir() && fs::symlink_metadata(&cfg_clean_deps).is_err() {
                 let _ = copy_dir_recursive_isolated(&cfg_host_deps, &cfg_clean_deps);
             }
         }
@@ -4906,14 +5198,7 @@ pub fn run_blitz(
             });
         }
 
-        let rel_cleanroom_target = |p: &Path| -> String {
-            p.strip_prefix(cleanroom.path())
-                .unwrap_or_else(|_| Path::new("target"))
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
-        let rel_pass1_target =
-            rel_cleanroom_target(&resolve_cleanroom_fallback_target_dir(cleanroom.path()));
+        let rel_pass1_target = resolve_cleanroom_fallback_target_rel(cleanroom.path());
         let rollback_bump_time = SystemTime::now()
             .checked_add(std::time::Duration::from_secs(2))
             .unwrap_or_else(SystemTime::now);
@@ -4931,11 +5216,9 @@ pub fn run_blitz(
         }
 
         // Phase 1: Remove all untracked Pass-1 target artifacts BEFORE writing Pass-2 files or
-        // re-seeding `debug/deps` (so nested `[build] target-dir = "target/ci"` is never wiped by a
-        // subsequent `"target"` cleanup, and tracked `Target/fixture.txt` is preserved on
-        // case-insensitive filesystems).
-        let rel_base_target =
-            rel_cleanroom_target(&resolve_cleanroom_fallback_target_dir(cleanroom.path()));
+        // re-seeding `debug/deps`, protecting tracked paths by physical inode/handle identity,
+        // case-insensitive path checks, and fail-closed Unicode normalization safety.
+        let rel_base_target = resolve_cleanroom_fallback_target_rel(cleanroom.path());
         let mut cleanup_targets = Vec::with_capacity(3);
         for cand in [rel_pass1_target, rel_base_target, "target".to_string()] {
             let is_dup = cleanup_targets.iter().any(|existing: &String| {
@@ -4949,11 +5232,17 @@ pub fn run_blitz(
                 cleanup_targets.push(cand);
             }
         }
+        let tracked_prot = TrackedPhysicalProtection::for_cleanup_targets(
+            cleanroom.path(),
+            &tree_paths,
+            &cleanup_targets,
+        );
         for rel_tgt in &cleanup_targets {
             clean_untracked_target_subtree(
                 cleanroom.path(),
                 rel_tgt,
                 &tree_paths,
+                &tracked_prot,
                 case_insensitive_fs,
             );
         }
@@ -4986,8 +5275,7 @@ pub fn run_blitz(
             for rel in pass2_files.keys() {
                 effective_pass2_paths.insert(rel.as_bytes().to_vec());
             }
-            let pass2_cr_target = resolve_cleanroom_fallback_target_dir(cleanroom.path());
-            let rel_pass2_target = rel_cleanroom_target(&pass2_cr_target);
+            let rel_pass2_target = resolve_cleanroom_fallback_target_rel(cleanroom.path());
             for rel_seed_tgt in ["target", rel_pass2_target.as_str()] {
                 let rel_deps = format!("{rel_seed_tgt}/debug/deps");
                 if collides_with_existing_tree(
@@ -4997,8 +5285,14 @@ pub fn run_blitz(
                 ) {
                     continue;
                 }
-                let host_deps = repo_root.join(rel_seed_tgt).join("debug/deps");
-                let clean_deps = cleanroom.path().join(rel_seed_tgt).join("debug/deps");
+                let mut host_deps = repo_root.to_path_buf();
+                let mut clean_deps = cleanroom.path().to_path_buf();
+                for seg in rel_seed_tgt.split('/').filter(|s| !s.is_empty()) {
+                    host_deps.push(seg);
+                    clean_deps.push(seg);
+                }
+                host_deps.extend(["debug", "deps"]);
+                clean_deps.extend(["debug", "deps"]);
                 if host_deps.is_dir() && fs::symlink_metadata(&clean_deps).is_err() {
                     let _ = copy_dir_recursive_isolated(&host_deps, &clean_deps);
                 }
@@ -5211,33 +5505,106 @@ mod pass2_target_cleanup_tests {
     use super::*;
 
     #[test]
-    fn clean_untracked_target_subtree_preserves_case_insensitive_tracked_target_files() {
+    fn clean_untracked_target_subtree_preserves_case_insensitive_and_mixed_nfc_nfd_tracked_files() {
         let tmp =
             std::env::temp_dir().join(format!("lunasense_ut_clean_target_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("target/debug/deps")).unwrap();
         fs::create_dir_all(tmp.join("target/ci/debug")).unwrap();
+        // On-disk decomposed NFD filenames (`cafe\u{0301}.txt` and `nai\u{0308}ve/donne\u{0301}es.txt`)
+        // while `tree_paths` stores composed NFC bytes (`caf\u{00e9}.txt` and `na\u{00ef}ve/donn\u{00e9}es.txt`).
+        let nfd_file = "target/cafe\u{0301}.txt";
+        let nfd_subdir = "target/nai\u{0308}ve";
+        let nfd_subfile = "target/nai\u{0308}ve/donne\u{0301}es.txt";
+        fs::create_dir_all(tmp.join(nfd_subdir)).unwrap();
         fs::write(tmp.join("target/fixture.txt"), b"tracked_fixture").unwrap();
+        fs::write(tmp.join(nfd_file), b"tracked_cafe_nfd").unwrap();
+        fs::write(tmp.join(nfd_subfile), b"tracked_donnees_nfd").unwrap();
         fs::write(tmp.join("target/CACHEDIR.TAG"), b"untracked_tag").unwrap();
         fs::write(tmp.join("target/debug/deps/stale.rmeta"), b"stale").unwrap();
         fs::write(tmp.join("target/ci/debug/stale_ci.rmeta"), b"stale_ci").unwrap();
 
         let mut tree_paths = BTreeSet::new();
         tree_paths.insert(b"Target/fixture.txt".to_vec());
+        tree_paths.insert("target/caf\u{00e9}.txt".as_bytes().to_vec());
+        tree_paths.insert("target/na\u{00ef}ve/donn\u{00e9}es.txt".as_bytes().to_vec());
 
-        // Simulating a case-insensitive filesystem (`case_insensitive_fs = true`), `"target"`
-        // collides with tracked `"Target/fixture.txt"`, so `"fixture.txt"` MUST survive while
-        // untracked `CACHEDIR.TAG`, `debug/`, and `ci/` are removed.
-        clean_untracked_target_subtree(&tmp, "target/ci", &tree_paths, true);
-        clean_untracked_target_subtree(&tmp, "target", &tree_paths, true);
+        let cleanup_targets = vec!["target/ci".to_string(), "target".to_string()];
+        let prot =
+            TrackedPhysicalProtection::for_cleanup_targets(&tmp, &tree_paths, &cleanup_targets);
+
+        clean_untracked_target_subtree(&tmp, "target/ci", &tree_paths, &prot, true);
+        clean_untracked_target_subtree(&tmp, "target", &tree_paths, &prot, true);
 
         assert_eq!(
             fs::read(tmp.join("target/fixture.txt")).unwrap(),
             b"tracked_fixture"
         );
+        assert_eq!(
+            fs::read(tmp.join(nfd_file)).unwrap(),
+            b"tracked_cafe_nfd",
+            "mixed NFC-in-Git vs NFD-on-disk tracked file must never be deleted"
+        );
+        assert_eq!(
+            fs::read(tmp.join(nfd_subfile)).unwrap(),
+            b"tracked_donnees_nfd",
+            "mixed NFC-in-Git vs NFD-on-disk tracked subdirectory file must never be deleted"
+        );
         assert!(!tmp.join("target/CACHEDIR.TAG").exists());
         assert!(!tmp.join("target/debug").exists());
         assert!(!tmp.join("target/ci").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_cleanroom_fallback_target_rel_blocks_backslash_traversal_and_normalizes_separators()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "lunasense_ut_target_rel_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cr = tmp.join("cleanroom");
+        let outside_victim = tmp.join("victim");
+        fs::create_dir_all(cr.join(".cargo")).unwrap();
+        fs::create_dir_all(&outside_victim).unwrap();
+        fs::write(outside_victim.join("keep.txt"), b"must_survive").unwrap();
+
+        for bad in [
+            "..\\victim",
+            "..\\..\\victim",
+            "../victim",
+            "target\\..\\..\\victim",
+            "\\server\\share",
+            "C:\\outside",
+            "/tmp/outside",
+            ".git/hooks",
+            ".GIT\\hooks",
+        ] {
+            fs::write(
+                cr.join(".cargo/config.toml"),
+                format!("[build]\ntarget-dir = '{bad}'\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_cleanroom_fallback_target_rel(&cr),
+                "target",
+                "unsafe target-dir `{bad}` must fall back to `target`"
+            );
+            assert!(
+                resolve_cleanroom_fallback_target_dir(&cr).starts_with(&cr),
+                "resolved fallback dir for `{bad}` escaped cleanroom"
+            );
+        }
+
+        fs::write(
+            cr.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = 'target\\ci'\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_cleanroom_fallback_target_rel(&cr), "target/ci");
+        assert!(outside_victim.join("keep.txt").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -6543,5 +6543,115 @@ fn blitz_pass2_rollback_preserves_nested_target_ci_deps_and_tracked_uppercase_ta
         "fixture_v1\n"
     );
 
+    // 3. Mixed NFC + NFD tracked Unicode files under `target/` + backslash traversal `[build] target-dir`
+    //    (`BUG_03ad883a_0001` & `SEC_03ad883a_0001`):
+    //    - Tracked NFC `target/caf\u{00e9}.txt` and decomposed NFD `target/nai\u{0308}ve.txt` MUST
+    //      both survive Pass-2 target cleanup across Linux, macOS (HFS+/APFS), and Windows.
+    //    - `[build] target-dir = "..\\victim_outside"` in `.cargo/config.toml` MUST fall back to
+    //      `cleanroom/target` and never delete outside directories on Pass-2 rollback!
+    let victim_name = format!("lunasense_sec_victim_{}", std::process::id());
+    let victim_outside = std::env::temp_dir().join(&victim_name);
+    let _ = std::fs::remove_dir_all(&victim_outside);
+    std::fs::create_dir_all(&victim_outside).unwrap();
+    std::fs::write(victim_outside.join("sentinel.txt"), b"untouched").unwrap();
+
+    let repo_uni = base.join("repo_unicode_and_backslash");
+    std::fs::create_dir_all(repo_uni.join("src")).unwrap();
+    std::fs::create_dir_all(repo_uni.join(".cargo")).unwrap();
+    std::fs::create_dir_all(repo_uni.join("target")).unwrap();
+    std::fs::write(
+        repo_uni.join("Cargo.toml"),
+        "[package]\nname = \"unicode_target_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_uni.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = \"..\\\\{victim_name}\"\n"),
+    )
+    .unwrap();
+    let nfc_rel = "target/caf\u{00e9}.txt";
+    let nfd_rel = "target/nai\u{0308}ve.txt";
+    std::fs::write(repo_uni.join(nfc_rel), "cafe_nfc_ok\n").unwrap();
+    std::fs::write(repo_uni.join(nfd_rel), "naive_nfd_ok\n").unwrap();
+    std::fs::write(
+        repo_uni.join("src/a.rs"),
+        "pub fn va() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_uni.join("src/b.rs"),
+        "pub fn vb() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_uni.join("src/lib.rs"),
+        format!(
+            "pub mod a;\npub mod b;\npub const CAFE: &str = include_str!(\"../{nfc_rel}\");\npub const NAIVE: &str = include_str!(\"../{nfd_rel}\");\n"
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.dev"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["config", "core.precomposeunicode", "false"][..],
+        &["add", "-f", "."][..],
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "init mixed NFC/NFD target files + backslash config",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_uni)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let out_uni = Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_ct)
+        .args([
+            "blitz",
+            "--repo",
+            repo_uni.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--verify",
+            if cfg!(windows) {
+                "dir target\\debug >nul"
+            } else {
+                "test -d target/debug"
+            },
+            "--response",
+            &format!("w_bad={}", p_bad.display()),
+            "--response",
+            &format!("w_good={}", p_good.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_uni.status.success(),
+        "mixed NFC/NFD + backslash target-dir Pass-2 partial promotion failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_uni.stdout),
+        String::from_utf8_lossy(&out_uni.stderr)
+    );
+    let stdout_uni = String::from_utf8_lossy(&out_uni.stdout);
+    assert!(
+        stdout_uni.contains("\"promoted_agents\":[\"w_good\"]"),
+        "stdout={stdout_uni}"
+    );
+    assert!(
+        stdout_uni.contains("\"isolated_agents\":[\"w_bad\"]"),
+        "stdout={stdout_uni}"
+    );
+    assert_eq!(
+        std::fs::read(victim_outside.join("sentinel.txt")).unwrap(),
+        b"untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&victim_outside);
     let _ = std::fs::remove_dir_all(&base);
 }
