@@ -7650,6 +7650,40 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         "sample_jp / sample_expr must never be committed! lib={lib_after_r10}"
     );
 
+    // 2i. Round-12 (`59586bae_0002` / T19 & `59586bae_0003` / T20 E2E):
+    let r12_stream = "@agent docs_r12\n@new_file src/docs_r12.rs {\npub const EXAMPLE: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample_evil.rs { pub fn sample() {} }\nDone!\n\", \"//\",\n);\npub fn is_comment_prefix(s: &str) -> bool {\n    s == \"\n@agent sample2\n@new_file src/sample_evil2.rs { pub fn sample2() {} }\n\" || *\"\n@agent sample3\n@new_file src/sample_evil3.rs { pub fn sample3() {} }\n\" == *\"//\"\n}\n}\n";
+    let mut c2i = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2i.stdin
+        .take()
+        .unwrap()
+        .write_all(r12_stream.as_bytes())
+        .unwrap();
+    let res2i = c2i.wait_with_output().unwrap();
+    assert!(res2i.status.success());
+    let out2i = String::from_utf8_lossy(&res2i.stdout);
+    assert!(
+        out2i.contains("\"promoted_agents\":[\"docs_r12\"]")
+            && out2i.contains("\"isolated_agents\":[]"),
+        "out2i={out2i}"
+    );
+    assert!(repo.join("src/docs_r12.rs").is_file());
+    assert!(!repo.join("src/sample_evil.rs").exists());
+    assert!(!repo.join("src/sample_evil2.rs").exists());
+    assert!(!repo.join("src/sample_evil3.rs").exists());
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
