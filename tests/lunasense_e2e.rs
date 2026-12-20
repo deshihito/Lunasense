@@ -8590,7 +8590,7 @@ fn devin_pr13_round2_multiline_expr_rhs_call_quoted_think_tail_and_brace_block_d
 }
 
 #[test]
-fn devin_pr13_round3_newline_else_rhs_if_block_unclosed_raw_string_and_rust_lifetimes() {
+fn devin_pr13_round3_and_round4_newline_else_rhs_if_raw_byte_string_and_quoted_lifetimes() {
     use lunasense::{
         is_unclosed_thinking_prefix, EpochFilter, GateConfig, GateDecision, LunasenseEngine,
         SpanMeta, StigmergicBlackboard, DEFAULT_BAN_ANTI_ETA,
@@ -8663,42 +8663,75 @@ fn devin_pr13_round3_newline_else_rhs_if_block_unclosed_raw_string_and_rust_life
         "standalone candidate with assignment RHS if..else block must also match"
     );
 
-    // --- Round-3 _0003: Unclosed raw strings `r#"#` and `r"` must NOT execute candidate as code ---
+    // --- Round-3 _0003 & Round-4 _0002: Unclosed raw strings (`r#"#`, `r"`, `br##"##`) AND
+    //     code-like blocks inside `br#"..."#` / `cr#"..."#` must NOT trigger false quarantine ---
     let mut bb_raw = StigmergicBlackboard::new();
     bb_raw.quarantine_pattern("broken_lookup(key);", 2.5);
+    bb_raw.quarantine_pattern("if ready_state(ctx) { send_packet(ctx); }", 2.5);
     assert!(
-        !bb_raw.is_pattern_quarantined("let docs = r#"#", " broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
-        "unclosed raw-hash string must treat continuation as string content, not executable code"
+        !bb_raw.is_pattern_quarantined(
+            "let docs = r#\"#",
+            " broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "unclosed raw-hash string must treat continuation as string content"
     );
     assert!(
-        !bb_raw.is_pattern_quarantined("let docs = r"", " broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
-        "unclosed plain raw string must treat continuation as string content, not executable code"
+        !bb_raw.is_pattern_quarantined(
+            "let docs = r\"",
+            " broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "unclosed plain raw string must treat continuation as string content"
     );
     assert!(
-        !bb_raw.is_pattern_quarantined("let docs = br##"##", " broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
+        !bb_raw.is_pattern_quarantined(
+            "let docs = br##\"##",
+            " broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
         "unclosed raw byte string must treat continuation as string content"
     );
     assert!(
-        bb_raw.is_pattern_quarantined("let docs = r#"ok"#; ", "broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
+        !bb_raw.is_pattern_quarantined(
+            "let example = br#\"Example: \"if ready_state(ctx) {",
+            " send_packet(ctx); }\"#;",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed block inside br#\"...\"# raw byte string across cursor split must NOT quarantine"
+    );
+    assert!(
+        !bb_raw.is_pattern_quarantined(
+            "let example = cr#\"Example: \"if ready_state(ctx) {",
+            " send_packet(ctx); }\"#;",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed block inside cr#\"...\"# raw C-string across cursor split must NOT quarantine"
+    );
+    assert!(
+        bb_raw.is_pattern_quarantined(
+            "let docs = r#\"ok\"#; ",
+            "broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
         "closed raw string must still quarantine subsequent executable code"
     );
 
-    // --- Round-3 _0004: Rust lifetimes `'a`, `<'a>`, `&'a str` before and after `</think>` ---
+    // --- Round-3 _0004 & Round-4 _0001: Rust lifetimes (`'a.`, `<'a>`, `&'a str`) vs
+    //     single-quoted `'if </think> appears'` and `'</think>'s` ---
     let lifetime_after_think =
         "<think>Use lifetime 'a.</think> fn borrow<'a>(value: &'a str) -> &'a str {";
     assert!(
         !is_unclosed_thinking_prefix(lifetime_after_think),
-        "Rust lifetimes 'a and <'a> / &'a str must not swallow real </think> tag"
+        "Rust lifetimes must not swallow real closing think tag"
     );
     let docs = [
         (
-            "fn borrow<'a>(value: &'a str) -> &'a str { value }
-",
+            "fn borrow<'a>(value: &'a str) -> &'a str { value }\n",
             SpanMeta::active_verified(1),
         ),
         (
-            "fn borrow<'a>(value: &'a str) -> &'a str { value }
-",
+            "fn borrow<'a>(value: &'a str) -> &'a str { value }\n",
             SpanMeta::active_verified(2),
         ),
     ];
@@ -8710,12 +8743,19 @@ fn devin_pr13_round3_newline_else_rhs_if_block_unclosed_raw_string_and_rust_life
     );
     assert!(
         matches!(dec_lt, GateDecision::Fire { .. }),
-        "expected Fire after <think>Use lifetime 'a.</think> fn borrow<'a>..., got {dec_lt:?}"
+        "expected Fire after closed think with lifetimes, got {dec_lt:?}"
     );
     assert!(!is_unclosed_thinking_prefix(
         "<think>Check lifetime 'custom_lt in fn</think> let ch = 'x';"
     ));
+    // Round-4 _0001: 2-letter word `'if </think> appears'` and possessive `'</think>'s` MUST stay open!
     assert!(is_unclosed_thinking_prefix(
-        "<think>Ensure parser ignores '</think>' and '</think>'+'x' inside single quotes"
+        "<think>Compare 'if </think> appears' before proceeding"
+    ));
+    assert!(is_unclosed_thinking_prefix(
+        "<think>Check the literal '</think>'s spelling"
+    ));
+    assert!(is_unclosed_thinking_prefix(
+        r#"<think>Ensure parser ignores '</think>' and '</think>'+'x' inside single quotes"#
     ));
 }

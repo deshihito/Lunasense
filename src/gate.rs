@@ -407,8 +407,9 @@ fn scan_inline_char_literal_bytes(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-/// Scan a Rust lifetime token (`'a`, `'static`, `'a.`, `<'a>`, `&'a str`, `'_`) at `pos` so lifetimes
-/// inside `<think>` prose or post-`</think>` Rust signatures are never mistaken for inline quotes.
+/// Scan a Rust lifetime token (`'a.`, `<'a>`, `&'a str`, `'_`, `'static`, `lifetime 'a`) at `pos`
+/// using explicit Rust/prose lifetime cues so ordinary single-quoted phrases (`'if </think> appears'`)
+/// are never skipped as lifetimes.
 fn scan_inline_rust_lifetime_bytes(bytes: &[u8], line_start: usize, pos: usize) -> Option<usize> {
     if bytes.get(pos) != Some(&b'\'') {
         return None;
@@ -429,11 +430,14 @@ fn scan_inline_rust_lifetime_bytes(bytes: &[u8], line_start: usize, pos: usize) 
     let next = bytes.get(end).copied().unwrap_or(0);
     let lifetime_prefix = matches!(prev, b'<' | b'&' | b'+' | b':');
     let lifetime_suffix = matches!(next, b'.' | b',' | b')' | b':' | b';' | b'>' | b']' | b'}');
+    let preceded_by_lifetime_word = (pos >= line_start + 9
+        && bytes[pos - 9..pos].eq_ignore_ascii_case(b"lifetime "))
+        || (pos >= line_start + 10 && bytes[pos - 10..pos].eq_ignore_ascii_case(b"lifetimes "));
     if lifetime_prefix
         || lifetime_suffix
+        || preceded_by_lifetime_word
         || ident == b"_"
         || ident == b"static"
-        || (ident.len() <= 2 && ident.iter().all(u8::is_ascii_lowercase))
     {
         return Some(end);
     }
@@ -521,7 +525,14 @@ fn is_tag_enclosed_in_inline_quotes(
             continue;
         }
         if q == b'\'' && b == b'\'' {
-            if m > tag_end && !bytes[m - 1].is_ascii_alphanumeric() {
+            let mid_word_apostrophe = m > tag_end
+                && bytes[m - 1].is_ascii_alphanumeric()
+                && bytes.get(m + 1).is_some_and(u8::is_ascii_alphanumeric);
+            if mid_word_apostrophe {
+                m += 1;
+                continue;
+            }
+            if m > tag_end && !bytes[m - 1].is_ascii_alphanumeric() && bytes[m - 1] != b'>' {
                 if let Some(lit_end) = scan_inline_char_literal_bytes(bytes, m) {
                     m = lit_end;
                     continue;
@@ -530,14 +541,6 @@ fn is_tag_enclosed_in_inline_quotes(
                     m = lt_end;
                     continue;
                 }
-            }
-            let followed_by_ident = bytes
-                .get(m + 1)
-                .is_some_and(|nb| nb.is_ascii_alphanumeric() || *nb == b'_');
-            let preceded_by_lt_or_amp = m > tag_end && matches!(bytes[m - 1], b'<' | b'&');
-            if followed_by_ident || preceded_by_lt_or_amp {
-                m += 1;
-                continue;
             }
             return true;
         } else if b == q {

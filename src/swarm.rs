@@ -91,25 +91,34 @@ fn scan_rust_char_literal_end(raw: &str, pos: usize) -> Option<usize> {
 
 fn scan_rust_raw_string(raw: &str, pos: usize) -> Option<(usize, bool)> {
     let bytes = raw.as_bytes();
-    if bytes.get(pos) != Some(&b'r') {
-        return None;
-    }
-    let valid_boundary = if pos == 0 {
-        true
-    } else {
-        let prev = bytes[pos - 1];
-        if !is_ident_or_utf8_byte(prev) {
-            true
-        } else if prev == b'b' || prev == b'c' {
-            pos == 1 || !is_ident_or_utf8_byte(bytes[pos - 2])
-        } else {
-            false
+    let r_pos = match bytes.get(pos) {
+        Some(&b'r') => {
+            let valid_boundary = if pos == 0 {
+                true
+            } else {
+                let prev = bytes[pos - 1];
+                if !is_ident_or_utf8_byte(prev) {
+                    true
+                } else if prev == b'b' || prev == b'c' {
+                    pos == 1 || !is_ident_or_utf8_byte(bytes[pos - 2])
+                } else {
+                    false
+                }
+            };
+            if !valid_boundary {
+                return None;
+            }
+            pos
         }
+        Some(&b'b' | &b'c') if bytes.get(pos + 1) == Some(&b'r') => {
+            if pos > 0 && is_ident_or_utf8_byte(bytes[pos - 1]) {
+                return None;
+            }
+            pos + 1
+        }
+        _ => return None,
     };
-    if !valid_boundary {
-        return None;
-    }
-    let mut j = pos + 1;
+    let mut j = r_pos + 1;
     while j < bytes.len() && bytes[j] == b'#' {
         j += 1;
     }
@@ -263,7 +272,7 @@ fn ends_inside_comment_or_literal(src: &str) -> bool {
             }
             continue;
         }
-        if b == b'r' {
+        if matches!(b, b'r' | b'b' | b'c') {
             if let Some((raw_end, closed)) = scan_rust_raw_string(src, i) {
                 if !closed {
                     return true;
@@ -383,7 +392,7 @@ fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)>
             continue;
         }
 
-        if b == b'r' {
+        if matches!(b, b'r' | b'b' | b'c') {
             if let Some(raw_end) = scan_rust_raw_string_end(src, i) {
                 if cur_start.is_none() {
                     cur_start = Some(i);
@@ -542,7 +551,7 @@ fn strip_line_comment_and_trailing_delim(raw: &str) -> String {
             }
             continue;
         }
-        if b == b'r' {
+        if matches!(b, b'r' | b'b' | b'c') {
             if let Some(raw_end) = scan_rust_raw_string_end(raw, i) {
                 out.push_str(&raw[i..raw_end]);
                 i = raw_end;
@@ -725,7 +734,7 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
             continue;
         }
 
-        if b == b'r' {
+        if matches!(b, b'r' | b'b' | b'c') {
             if let Some(raw_end) = scan_rust_raw_string_end(src, i) {
                 if stmt_starts[d].is_none() {
                     stmt_starts[d] = Some(i);
@@ -965,7 +974,7 @@ fn extract_top_level_assignment_rhs(clause: &str) -> Option<&str> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'r' {
+        if matches!(b, b'r' | b'b' | b'c') {
             if let Some(raw_end) = scan_rust_raw_string_end(clause, i) {
                 i = raw_end;
                 continue;
