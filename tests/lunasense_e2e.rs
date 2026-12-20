@@ -8716,6 +8716,30 @@ fn devin_pr13_round3_and_round4_newline_else_rhs_if_raw_byte_string_and_quoted_l
         ),
         "closed raw string must still quarantine subsequent executable code"
     );
+    assert!(
+        bb_raw.is_pattern_quarantined(
+            "let docs = br\"ok\"; ",
+            "broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed br\"...\" raw byte string must still quarantine subsequent executable code"
+    );
+    assert!(
+        bb_raw.is_pattern_quarantined(
+            "let docs = br#\"ok\"#; ",
+            "broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed br#\"...\"# raw byte string must count hashes from r_pos and quarantine subsequent code"
+    );
+    assert!(
+        bb_raw.is_pattern_quarantined(
+            "let docs = cr#\"ok\"#; ",
+            "broken_lookup(key);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed cr#\"...\"# raw C-string must count hashes from r_pos and quarantine subsequent code"
+    );
 
     // --- Round-3 _0004 & Round-4 _0001: Rust lifetimes (`'a.`, `<'a>`, `&'a str`) vs
     //     single-quoted `'if </think> appears'` and `'</think>'s` ---
@@ -8754,6 +8778,18 @@ fn devin_pr13_round3_and_round4_newline_else_rhs_if_raw_byte_string_and_quoted_l
     ));
     assert!(is_unclosed_thinking_prefix(
         "<think>Check the literal '</think>'s spelling"
+    ));
+    assert!(
+        !is_unclosed_thinking_prefix(
+            "<think>Use 'a for the return type.</think> Add 'a to the signature.\nfn borrow<'a>(v: &'a str) -> &'a str {"
+        ),
+        "bare 'a lifetime references on both sides of </think> must not be paired as inline quotes"
+    );
+    assert!(is_unclosed_thinking_prefix(
+        "<think>Use 'a when 'if </think> appears' before proceeding"
+    ));
+    assert!(is_unclosed_thinking_prefix(
+        "<think>Use 'a when '</think>' appears in prose"
     ));
     assert!(is_unclosed_thinking_prefix(
         r#"<think>Ensure parser ignores '</think>' and '</think>'+'x' inside single quotes"#

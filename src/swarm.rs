@@ -122,7 +122,7 @@ fn scan_rust_raw_string(raw: &str, pos: usize) -> Option<(usize, bool)> {
     while j < bytes.len() && bytes[j] == b'#' {
         j += 1;
     }
-    let n_hashes = j - (pos + 1);
+    let n_hashes = j - (r_pos + 1);
     if n_hashes > 16 || bytes.get(j) != Some(&b'"') {
         return None;
     }

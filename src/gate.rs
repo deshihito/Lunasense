@@ -448,6 +448,20 @@ fn scan_inline_rust_lifetime_bytes(bytes: &[u8], line_start: usize, pos: usize) 
 /// (`"..."`, `'...'`, or `` `...` ``) on the same line (e.g. `"</think>"` or `'</think>'`),
 /// while returning `false` for closed quotes (`<think>Use "ready"</think>`), nested quotes (`'"'`),
 /// English apostrophes (`Don't`, `users'`), and Rust lifetimes (`'a`, `<'a>`, `&'a str`).
+#[inline]
+fn is_right_attached_single_quote_opener(bytes: &[u8], bound_start: usize, pos: usize) -> bool {
+    let prev_is_open_or_ws = pos == bound_start
+        || bytes[pos - 1].is_ascii_whitespace()
+        || matches!(
+            bytes[pos - 1],
+            b'(' | b'[' | b'{' | b'<' | b'&' | b'+' | b':' | b',' | b'='
+        );
+    let next_starts_ident_or_tag = bytes
+        .get(pos + 1)
+        .is_some_and(|&nb| nb.is_ascii_alphabetic() || nb == b'_' || nb == b'<');
+    prev_is_open_or_ws && next_starts_ident_or_tag
+}
+
 fn is_tag_enclosed_in_inline_quotes(
     bytes: &[u8],
     line_start: usize,
@@ -469,7 +483,7 @@ fn is_tag_enclosed_in_inline_quotes(
                     let mid_word = k > line_start
                         && bytes[k - 1].is_ascii_alphanumeric()
                         && bytes.get(k + 1).is_some_and(u8::is_ascii_alphanumeric);
-                    if mid_word {
+                    if mid_word || is_right_attached_single_quote_opener(bytes, line_start, k) {
                         k += 1;
                         continue;
                     }
@@ -539,6 +553,10 @@ fn is_tag_enclosed_in_inline_quotes(
                 }
                 if let Some(lt_end) = scan_inline_rust_lifetime_bytes(bytes, tag_end, m) {
                     m = lt_end;
+                    continue;
+                }
+                if is_right_attached_single_quote_opener(bytes, tag_end, m) {
+                    m += 1;
                     continue;
                 }
             }
