@@ -5663,3 +5663,109 @@ fn blitz_devin_pr10_cross_branch_vendored_deps_out_dir_nested_target_member_and_
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blitz_partial_rollback_with_custom_verify_rejects_dependent_patch_on_reverted_symbol() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "lunasense_partial_rollback_custom_ver_{}_{}",
+        std::process::id(),
+        ts
+    ));
+    std::fs::create_dir_all(dir.join("crates/core_pkg/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/mid_pkg/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/consumer_pkg/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_pkg\", \"crates/mid_pkg\", \"crates/consumer_pkg\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/core_pkg/Cargo.toml"),
+        "[package]\nname = \"core_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/core_pkg/src/lib.rs"),
+        "pub fn old_api() -> i32 {\n    7\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/mid_pkg/Cargo.toml"),
+        "[package]\nname = \"mid_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_pkg = { path = \"../core_pkg\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/mid_pkg/src/lib.rs"),
+        "pub fn mid_call() -> i32 {\n    core_pkg::old_api()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/consumer_pkg/Cargo.toml"),
+        "[package]\nname = \"consumer_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_pkg = { path = \"../core_pkg\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/consumer_pkg/src/lib.rs"),
+        "pub fn use_core() -> i32 {\n    core_pkg::old_api()\n}\n",
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@lunasense.local"]);
+    run_git(&["config", "user.name", "Lunasense Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init 3-crate workspace"]);
+
+    let custom_ver = if cfg!(windows) {
+        "if exist Cargo.toml (exit 0) else (exit 1)"
+    } else {
+        "test -f Cargo.toml"
+    };
+
+    // Agent A renames `old_api` -> `new_api` in `core_pkg` and introduces a type error in `mid_pkg`.
+    // Agent B calls `core_pkg::new_api()` in `consumer_pkg`.
+    // When Pass-1 isolates Agent A and reverts `core_pkg` back to `old_api`, Pass-2 MUST NOT reuse
+    // Pass-1's `core_pkg` rmeta and MUST fail Agent B's dependent call to `new_api()`!
+    let res = lunasense::run_blitz(
+        &dir,
+        &[
+            lunasense::BlitzResponseInput {
+                agent_id: "w_a".to_string(),
+                raw_text: "@replace crates/core_pkg/src/lib.rs::old_api {\npub fn new_api() -> i32 {\n    7\n}\n}\n@replace crates/mid_pkg/src/lib.rs::mid_call {\npub fn mid_call() -> i32 {\n    \"type_err\"\n}\n}".to_string(),
+            },
+            lunasense::BlitzResponseInput {
+                agent_id: "w_b".to_string(),
+                raw_text: "@replace crates/consumer_pkg/src/lib.rs::use_core {\npub fn use_core() -> i32 {\n    core_pkg::new_api()\n}\n}".to_string(),
+            },
+        ],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: true,
+            fast_rmeta: false,
+            verify_cmd: Some(custom_ver.to_string()),
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("must reject dependent partial commit".to_string()),
+        },
+    );
+    assert!(
+        res.is_err(),
+        "Pass-2 after reverting w_a must recompile core_pkg and reject w_b's call to reverted new_api()"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

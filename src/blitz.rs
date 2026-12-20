@@ -2145,8 +2145,115 @@ fn compute_dir_tree_sha256(root: &Path) -> Result<String, ()> {
     Ok(hasher.finish_hex())
 }
 
+fn config_file_has_source_replacement(path: &Path) -> bool {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return true;
+    };
+    for line in txt.lines() {
+        let cleaned = strip_toml_unquoted_comment(line)
+            .trim()
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.starts_with("[source")
+            || cleaned.starts_with("source.")
+            || cleaned.starts_with("replace-with")
+            || cleaned.starts_with("local-registry")
+            || cleaned.starts_with("directory")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return true;
+    };
+    for line in txt.lines() {
+        let cleaned = strip_toml_unquoted_comment(line)
+            .trim()
+            .to_ascii_lowercase();
+        if cleaned.starts_with("[patch")
+            || cleaned.starts_with("[replace")
+            || cleaned.starts_with("patch.")
+            || cleaned.starts_with("replace.")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect package names from `cleanroom_dir/Cargo.lock` that come strictly from an immutable
+/// `registry+...` source with a non-empty cryptographic `checksum = "..."`.
+fn collect_immutable_registry_lock_pkgs(lock_path: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(txt) = fs::read_to_string(lock_path) else {
+        return out;
+    };
+    let mut in_pkg = false;
+    let mut cur_name: Option<String> = None;
+    let mut cur_is_registry = false;
+    let mut cur_has_checksum = false;
+
+    let flush =
+        |out: &mut BTreeSet<String>, name: &Option<String>, is_reg: bool, has_cksum: bool| {
+            if is_reg && has_cksum {
+                if let Some(n) = name {
+                    out.insert(n.replace('-', "_"));
+                    out.insert(n.clone());
+                }
+            }
+        };
+
+    for line in txt.lines() {
+        let t = strip_toml_unquoted_comment(line).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('[') {
+            if in_pkg {
+                flush(&mut out, &cur_name, cur_is_registry, cur_has_checksum);
+            }
+            in_pkg = t == "[[package]]";
+            cur_name = None;
+            cur_is_registry = false;
+            cur_has_checksum = false;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some((k, val)) = t.split_once('=') {
+            match k.trim() {
+                "name" => {
+                    cur_name = parse_toml_string_value(val).filter(|s| !s.is_empty());
+                }
+                "source" => {
+                    cur_is_registry =
+                        parse_toml_string_value(val).is_some_and(|s| s.starts_with("registry+"));
+                }
+                "checksum" => {
+                    cur_has_checksum = parse_toml_string_value(val)
+                        .is_some_and(|s| s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_pkg {
+        flush(&mut out, &cur_name, cur_is_registry, cur_has_checksum);
+    }
+    out
+}
+
 struct CleanroomCargoScan {
     local_pkgs: BTreeSet<String>,
+    immutable_registry_pkgs: BTreeSet<String>,
+    has_source_or_patch_override: bool,
     config_digest: String,
     /// Maps normalized relative vendor dir -> `(raw_pkg_name, dir_tree_sha256)`.
     vendored_dirs: BTreeMap<String, (String, String)>,
@@ -2156,6 +2263,7 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
     let mut local_pkgs = BTreeSet::new();
     let mut vendored_dirs: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut config_inputs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut has_source_or_patch_override = false;
 
     // Include ancestor `.cargo/config*` above `cleanroom_dir` (which is always absolute and is
     // Cargo's `current_dir`) so external Cargo configuration changes are always detected.
@@ -2163,6 +2271,9 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
         for cand in [".cargo/config.toml", ".cargo/config"] {
             let p = anc.join(cand);
             if fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+                if config_file_has_source_replacement(&p) {
+                    has_source_or_patch_override = true;
+                }
                 config_inputs.insert(format!("anc:{idx}:{cand}"), p);
             }
         }
@@ -2186,6 +2297,9 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
                     return None;
                 }
                 if m.is_file() {
+                    if cfg_rel != "Cargo.lock" && config_file_has_source_replacement(&cfg_p) {
+                        has_source_or_patch_override = true;
+                    }
                     config_inputs.insert(format!("cr:{rel_dir_str}/{cfg_rel}"), cfg_p);
                 }
             }
@@ -2223,6 +2337,9 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
                 return None;
             }
             if mm.is_file() {
+                if manifest_has_patch_or_replace_section(&manifest) {
+                    has_source_or_patch_override = true;
+                }
                 match read_raw_cargo_pkg_name(&manifest) {
                     Ok(Some(raw)) => {
                         local_pkgs.insert(raw.replace('-', "_"));
@@ -2259,6 +2376,19 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
         return None;
     }
 
+    let immutable_registry_pkgs = if !has_source_or_patch_override {
+        let root_lock = cleanroom_dir.join("Cargo.lock");
+        if fs::symlink_metadata(&root_lock)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            collect_immutable_registry_lock_pkgs(&root_lock)
+        } else {
+            BTreeSet::new()
+        }
+    } else {
+        BTreeSet::new()
+    };
+
     let mut cfg_hasher = Sha256Streamer::new();
     for (k, p) in config_inputs {
         let len = fs::metadata(&p).ok()?.len();
@@ -2270,6 +2400,8 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
 
     Some(CleanroomCargoScan {
         local_pkgs,
+        immutable_registry_pkgs,
+        has_source_or_patch_override,
         config_digest: cfg_hasher.finish_hex(),
         vendored_dirs,
     })
@@ -2325,24 +2457,38 @@ fn split_legacy_fingerprint_pkg(unit_dir_name: &str) -> Option<&str> {
     }
 }
 
+/// Wipe every unit fingerprint and package `build` (`OUT_DIR`) directory in `profile_dir` whose
+/// package is NOT in the explicit `keep_verified_pkgs` allowlist. If `force_purge_deps` is true
+/// OR any non-local package was invalidated, `<profile_dir>/deps` is also removed.
 fn invalidate_profile_dir_artifacts(
     profile_dir: &Path,
-    wipe_pkgs: Option<&BTreeSet<String>>,
-    purge_all_deps: bool,
+    keep_verified_pkgs: &BTreeSet<String>,
+    known_local_pkgs: Option<&BTreeSet<String>>,
+    force_purge_deps: bool,
 ) {
+    let mut wiped_non_local = false;
+
     // 1. Cargo 1.80..1.9x unit fingerprints: `<profile_dir>/.fingerprint/<pkg>-<16hex>/`
     let legacy_fp = profile_dir.join(".fingerprint");
     if let Ok(rd) = fs::read_dir(&legacy_fp) {
         for ent in rd.flatten() {
             let p = ent.path();
-            let should_wipe = match (wipe_pkgs, ent.file_name().to_str()) {
-                (Some(pkgs), Some(name)) => match split_legacy_fingerprint_pkg(name) {
-                    Some(pkg) => pkgs.contains(pkg),
-                    None => true,
-                },
-                _ => true,
-            };
-            if should_wipe {
+            let parsed_pkg = ent
+                .file_name()
+                .to_str()
+                .and_then(split_legacy_fingerprint_pkg)
+                .map(str::to_string);
+            let keep = parsed_pkg
+                .as_deref()
+                .is_some_and(|pkg| keep_verified_pkgs.contains(pkg));
+            if !keep {
+                let is_known_local = match (known_local_pkgs, parsed_pkg.as_deref()) {
+                    (Some(locals), Some(pkg)) => locals.contains(pkg),
+                    _ => false,
+                };
+                if !is_known_local {
+                    wiped_non_local = true;
+                }
                 let _ = remove_dir_all_strict(&p);
             }
         }
@@ -2355,23 +2501,30 @@ fn invalidate_profile_dir_artifacts(
     if let Ok(rd) = fs::read_dir(&build_dir) {
         for pkg_ent in rd.flatten() {
             let pkg_path = pkg_ent.path();
-            let matches_wipe = match (wipe_pkgs, pkg_ent.file_name().to_str()) {
-                (Some(pkgs), Some(name)) => {
-                    pkgs.contains(name)
-                        || split_legacy_fingerprint_pkg(name).is_some_and(|p| pkgs.contains(p))
+            let raw_name = pkg_ent.file_name().to_str().map(str::to_string);
+            let keep = raw_name.as_deref().is_some_and(|name| {
+                keep_verified_pkgs.contains(name)
+                    || split_legacy_fingerprint_pkg(name)
+                        .is_some_and(|p| keep_verified_pkgs.contains(p))
+            });
+            if !keep {
+                let is_known_local = match (known_local_pkgs, raw_name.as_deref()) {
+                    (Some(locals), Some(name)) => {
+                        locals.contains(name)
+                            || split_legacy_fingerprint_pkg(name)
+                                .is_some_and(|p| locals.contains(p))
+                    }
+                    _ => false,
+                };
+                if !is_known_local {
+                    wiped_non_local = true;
                 }
-                _ => true,
-            };
-            if matches_wipe {
                 let _ = remove_dir_all_strict(&pkg_path);
             }
         }
     }
 
-    // 3. When any vendored dependency, Cargo.lock, or .cargo/config* changed (or failed closed),
-    //    also clear `deps/` so custom `[lib] name` / proc-macro / transitive dependency artifacts
-    //    cannot survive across divergent branches.
-    if purge_all_deps {
+    if force_purge_deps || wiped_non_local {
         let deps_dir = profile_dir.join("deps");
         if fs::symlink_metadata(&deps_dir).is_ok() {
             let _ = remove_dir_all_strict(&deps_dir);
@@ -2379,22 +2532,25 @@ fn invalidate_profile_dir_artifacts(
     }
 }
 
-/// Prepare `ctarget` for an isolated Cleanroom Cargo invocation:
-/// - Wipes local workspace unit fingerprints AND `build.rs` `OUT_DIR` trees across all profiles.
-/// - Re-verifies all dependencies whenever any vendored dependency tree digest or `.cargo/config*`
-///   / `Cargo.lock` digest differs from the last successful verification (clearing the state file
-///   before Cargo runs so failed or partially rolled-back runs never leave unverified state).
+/// Prepare `ctarget` for an isolated Cleanroom Cargo invocation using an explicit allowlist:
+/// - ONLY immutable SHA-256-locked `registry+` packages (when no `[source]`/`[patch]` override is
+///   active) and in-Cleanroom `.cargo-checksum.json` vendored crates whose recursive directory
+///   tree digest matches the last successful verification are retained in `keep_verified_pkgs`.
+/// - Every other package (all workspace crates, `crates/target`, external `path`/`vendor` dirs
+///   outside `cleanroom_dir`, or altered vendored crates) has its unit fingerprints AND `build.rs`
+///   `OUT_DIR` wiped (clearing `.lunasense_vendor_state.tsv` before Cargo runs so failed or
+///   rolled-back runs always re-verify).
 fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Option<String> {
     let (prev_cfg, prev_vendors) = read_and_clear_vendor_state(ctarget);
     let scan = scan_cleanroom_cargo_state(cleanroom_dir);
 
-    let (wipe_pkgs, purge_all_deps, next_state) = match scan {
-        None => (None, true, None),
+    let (keep_verified_pkgs, known_local_pkgs, force_purge_deps, next_state) = match scan {
+        None => (BTreeSet::new(), None, true, None),
         Some(sc) => {
             let serialized = serialize_vendor_state(&sc);
-            let mut vendor_changed = prev_cfg.as_deref() != Some(sc.config_digest.as_str())
+            let mut vendor_or_cfg_changed = prev_cfg.as_deref() != Some(sc.config_digest.as_str())
                 || prev_vendors.len() != sc.vendored_dirs.len();
-            if !vendor_changed {
+            if !vendor_or_cfg_changed {
                 for (rel_dir, (raw_pkg, cur_dig)) in &sc.vendored_dirs {
                     let snake = raw_pkg.replace('-', "_");
                     if sc.local_pkgs.contains(raw_pkg)
@@ -2403,15 +2559,30 @@ fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Option<S
                             .get(rel_dir)
                             .is_some_and(|(p_pkg, p_dig)| p_pkg == raw_pkg && p_dig == cur_dig)
                     {
-                        vendor_changed = true;
+                        vendor_or_cfg_changed = true;
                         break;
                     }
                 }
             }
-            if vendor_changed {
-                (None, true, Some(serialized))
+            if vendor_or_cfg_changed {
+                (BTreeSet::new(), Some(sc.local_pkgs), true, Some(serialized))
             } else {
-                (Some(sc.local_pkgs), false, Some(serialized))
+                let mut keep = BTreeSet::new();
+                if !sc.has_source_or_patch_override {
+                    for p in &sc.immutable_registry_pkgs {
+                        if !sc.local_pkgs.contains(p) {
+                            keep.insert(p.clone());
+                        }
+                    }
+                }
+                for (raw_pkg, _) in sc.vendored_dirs.values() {
+                    let snake = raw_pkg.replace('-', "_");
+                    if !sc.local_pkgs.contains(raw_pkg) && !sc.local_pkgs.contains(&snake) {
+                        keep.insert(raw_pkg.clone());
+                        keep.insert(snake);
+                    }
+                }
+                (keep, Some(sc.local_pkgs), false, Some(serialized))
             }
         }
     };
@@ -2426,7 +2597,12 @@ fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Option<S
             if !fs::symlink_metadata(&d1).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
-            invalidate_profile_dir_artifacts(&d1, wipe_pkgs.as_ref(), purge_all_deps);
+            invalidate_profile_dir_artifacts(
+                &d1,
+                &keep_verified_pkgs,
+                known_local_pkgs.as_ref(),
+                force_purge_deps,
+            );
             if let Ok(sub_rd) = fs::read_dir(&d1) {
                 for sub_ent in sub_rd.flatten() {
                     let sname = sub_ent.file_name();
@@ -2440,7 +2616,12 @@ fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Option<S
                     }
                     let d2 = sub_ent.path();
                     if fs::symlink_metadata(&d2).is_ok_and(|m| m.is_dir()) {
-                        invalidate_profile_dir_artifacts(&d2, wipe_pkgs.as_ref(), purge_all_deps);
+                        invalidate_profile_dir_artifacts(
+                            &d2,
+                            &keep_verified_pkgs,
+                            known_local_pkgs.as_ref(),
+                            force_purge_deps,
+                        );
                     }
                 }
             }
@@ -2489,6 +2670,19 @@ fn is_shared_cargo_target_compatible_verify_cmd(verify_cmd: Option<&str>) -> boo
     true
 }
 
+fn resolve_caller_env_cargo_target_dir(cleanroom_dir: &Path) -> Option<PathBuf> {
+    let val = std::env::var_os("CARGO_TARGET_DIR")?;
+    if val.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(val);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(cleanroom_dir.join(p))
+    }
+}
+
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom: &CleanroomGuard,
@@ -2500,15 +2694,23 @@ fn verify_cleanroom(
     let pkg_meta = read_cargo_pkg_meta(cleanroom_dir);
     let can_fast_rmeta =
         fast_rmeta && pkg_meta.is_some() && is_safe_for_direct_rustc(cleanroom_dir);
-    let shared_cargo_target = if std::env::var_os("CARGO_TARGET_DIR").is_none()
-        && is_shared_cargo_target_compatible_verify_cmd(verify_cmd)
-    {
+    let env_cargo_target = resolve_caller_env_cargo_target_dir(cleanroom_dir);
+    let verify_cmd_compatible = is_shared_cargo_target_compatible_verify_cmd(verify_cmd);
+    let shared_cargo_target = if env_cargo_target.is_none() && verify_cmd_compatible {
         cleanroom
             .cargo_target_dir
             .as_deref()
             .and_then(|d| fs::create_dir_all(d).ok().map(|()| d))
     } else {
         None
+    };
+    let local_cleanroom_target = cleanroom_dir.join("target");
+    let effective_cargo_target: &Path = if let Some(ct) = shared_cargo_target {
+        ct
+    } else if let Some(ref et) = env_cargo_target {
+        et.as_path()
+    } else {
+        local_cleanroom_target.as_path()
     };
 
     let mode = if let (true, Some((pkg_name, pkg_ver, pkg_edition))) = (can_fast_rmeta, pkg_meta) {
@@ -2597,7 +2799,11 @@ fn verify_cleanroom(
         }
         "fast-rmeta".to_string()
     } else {
-        // Strictly offline per SECURITY.md (never triggers network fetches)
+        // Strictly offline per SECURITY.md (never triggers network fetches).
+        // Always invalidate unverified/local workspace artifacts on `effective_cargo_target`
+        // (whether shared, caller-supplied `CARGO_TARGET_DIR`, or `cleanroom_dir/target`) so
+        // `--partial` Pass-2 rollbacks within the same timestamp tick never reuse rolled-back `.rmeta`s.
+        let pending_state = prepare_shared_cargo_target(effective_cargo_target, cleanroom_dir);
         let mut cargo_cmd = Command::new("cargo");
         cargo_cmd.current_dir(cleanroom_dir).args([
             "check",
@@ -2606,15 +2812,11 @@ fn verify_cleanroom(
             "--message-format=json",
             "--quiet",
         ]);
-        let pending_state = if let Some(ctarget) = shared_cargo_target {
-            let st = prepare_shared_cargo_target(ctarget, cleanroom_dir);
+        if let Some(ctarget) = shared_cargo_target {
             cargo_cmd
                 .env("CARGO_TARGET_DIR", ctarget)
                 .env("CARGO_INCREMENTAL", "1");
-            st
-        } else {
-            None
-        };
+        }
         let out = cargo_cmd
             .output()
             .map_err(|e| format!("failed to run `cargo check --offline`: {e}"))?;
@@ -2627,17 +2829,21 @@ fn verify_cleanroom(
         if !out.status.success() {
             return Ok((false, diag_lines, "cargo-check-offline".to_string()));
         }
-        if let Some(ctarget) = shared_cargo_target {
-            commit_shared_cargo_target_state(ctarget, pending_state.as_deref());
-        }
+        commit_shared_cargo_target_state(effective_cargo_target, pending_state.as_deref());
         "cargo-check-offline".to_string()
     };
 
     if let Some(cmd) = verify_cmd {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
-            let pending_state = shared_cargo_target
-                .map(|ctarget| prepare_shared_cargo_target(ctarget, cleanroom_dir));
+            let pending_state = if verify_cmd_compatible {
+                Some(prepare_shared_cargo_target(
+                    effective_cargo_target,
+                    cleanroom_dir,
+                ))
+            } else {
+                None
+            };
             let mut sh_cmd = if cfg!(windows) {
                 let mut c = Command::new("cmd");
                 c.current_dir(cleanroom_dir).args(["/C", trimmed]);
@@ -2664,8 +2870,8 @@ fn verify_cleanroom(
                 }
                 return Ok((false, diag_lines, format!("{mode}+verify-cmd")));
             }
-            if let (Some(ctarget), Some(st)) = (shared_cargo_target, pending_state) {
-                commit_shared_cargo_target_state(ctarget, st.as_deref());
+            if let Some(st) = pending_state {
+                commit_shared_cargo_target_state(effective_cargo_target, st.as_deref());
             }
         }
     }
@@ -3948,6 +4154,21 @@ pub fn run_blitz(
             } else {
                 let _ = fs::remove_file(&dest);
                 dir_index.prune_empty_parents(cleanroom.path(), rel);
+            }
+        }
+        let local_cr_target = cleanroom.path().join("target");
+        if !tree_paths
+            .iter()
+            .any(|p| p == b"target" || p.starts_with(b"target/"))
+            && fs::symlink_metadata(&local_cr_target).is_ok()
+        {
+            let _ = remove_dir_all_strict(&local_cr_target);
+            if needs_local_target_seed {
+                let host_deps = repo_root.join("target/debug/deps");
+                let clean_deps = cleanroom.path().join("target/debug/deps");
+                if host_deps.is_dir() && !clean_deps.is_dir() {
+                    let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+                }
             }
         }
         dir_index.reset_verification_cache();
