@@ -47,6 +47,7 @@ fn next_unique_nonce() -> String {
 struct CleanroomGuard {
     dir: PathBuf,
     incr_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
     lib_rmeta: PathBuf,
     bin_rmeta: PathBuf,
     lock_path: Option<PathBuf>,
@@ -1484,18 +1485,346 @@ fn find_header_insert_offset(src: &str) -> usize {
     offset
 }
 
-fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.is_dir() {
+fn physical_entry_id(path: &Path, meta: &fs::Metadata) -> Option<PhysicalDirId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some(PhysicalDirId::Unix(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        fs::canonicalize(path).ok().map(PhysicalDirId::Canonical)
+    }
+}
+
+/// Physical filesystem identity table for Git-tracked entries inside `cleanroom_root`.
+///
+/// Protects tracked files and ancestor directories even when the filesystem normalizes or
+/// case-folds names differently from raw Git tree bytes (e.g. HFS+/APFS NFD `cafe\u{0301}.txt` vs
+/// Git NFC `caf\u{00e9}.txt`), and fails closed whenever physical identity cannot be confirmed.
+#[derive(Default)]
+struct TrackedPhysicalProtection {
+    protected_leaves: BTreeSet<PhysicalDirId>,
+    protected_dirs: BTreeSet<PhysicalDirId>,
+    dirs_with_unresolvable_non_ascii: BTreeSet<PhysicalDirId>,
+    dirs_with_unresolvable_any: BTreeSet<PhysicalDirId>,
+    has_global_unresolvable: bool,
+}
+
+impl TrackedPhysicalProtection {
+    fn for_cleanup_targets(
+        cleanroom_root: &Path,
+        tree_paths: &BTreeSet<Vec<u8>>,
+        cleanup_targets: &[String],
+    ) -> Self {
+        let mut prot = Self::default();
+        let Some(root_id) = fs::symlink_metadata(cleanroom_root)
+            .ok()
+            .and_then(|m| physical_entry_id(cleanroom_root, &m))
+        else {
+            prot.has_global_unresolvable = true;
+            return prot;
+        };
+
+        let mut target_top_ids = BTreeSet::new();
+        for rel_tgt in cleanup_targets {
+            let top_seg = rel_tgt.split('/').next().unwrap_or("");
+            if top_seg.is_empty() {
+                continue;
+            }
+            let top_path = cleanroom_root.join(top_seg);
+            if let Ok(m) = fs::symlink_metadata(&top_path) {
+                if let Some(id) = physical_entry_id(&top_path, &m) {
+                    target_top_ids.insert(id);
+                } else {
+                    prot.has_global_unresolvable = true;
+                }
+            }
+        }
+
+        let mut top_dir_cache: BTreeMap<Vec<u8>, Option<PhysicalDirId>> = BTreeMap::new();
+        let mut anc_cache: BTreeMap<Vec<u8>, Option<PhysicalDirId>> = BTreeMap::new();
+
+        for tp in tree_paths {
+            let first_slash = tp.iter().position(|&b| b == b'/');
+            if let Some(s0) = first_slash {
+                let top_bytes = &tp[..s0];
+                let top_id_opt = if let Some(cached) = top_dir_cache.get(top_bytes) {
+                    cached.clone()
+                } else {
+                    let resolved = cleanroom_join_raw(cleanroom_root, top_bytes)
+                        .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+                        .and_then(|(p, m)| physical_entry_id(&p, &m));
+                    top_dir_cache.insert(top_bytes.to_vec(), resolved.clone());
+                    resolved
+                };
+                match top_id_opt {
+                    Some(ref tid) => {
+                        if !target_top_ids.contains(tid) {
+                            continue;
+                        }
+                    }
+                    None => {
+                        prot.protected_dirs.insert(root_id.clone());
+                        prot.dirs_with_unresolvable_any.insert(root_id.clone());
+                        if !top_bytes.is_ascii() {
+                            prot.dirs_with_unresolvable_non_ascii
+                                .insert(root_id.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let mut last_parent_id = root_id.clone();
+            let mut failed_anc = false;
+            let mut prev_start = 0usize;
+            for (idx, &b) in tp.iter().enumerate() {
+                if b == b'/' && idx > 0 {
+                    let anc_slice = &tp[..idx];
+                    let seg_slice = &tp[prev_start..idx];
+                    prev_start = idx + 1;
+                    let anc_id_opt = if let Some(cached) = anc_cache.get(anc_slice) {
+                        cached.clone()
+                    } else {
+                        let resolved = cleanroom_join_raw(cleanroom_root, anc_slice)
+                            .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+                            .and_then(|(p, m)| physical_entry_id(&p, &m));
+                        anc_cache.insert(anc_slice.to_vec(), resolved.clone());
+                        resolved
+                    };
+                    if let Some(aid) = anc_id_opt {
+                        prot.protected_dirs.insert(aid.clone());
+                        last_parent_id = aid;
+                    } else {
+                        prot.protected_dirs.insert(last_parent_id.clone());
+                        prot.dirs_with_unresolvable_any
+                            .insert(last_parent_id.clone());
+                        if !seg_slice.is_ascii() {
+                            prot.dirs_with_unresolvable_non_ascii
+                                .insert(last_parent_id.clone());
+                        }
+                        failed_anc = true;
+                        break;
+                    }
+                }
+            }
+            if failed_anc {
+                continue;
+            }
+            let leaf_seg = &tp[prev_start..];
+            let leaf_id_opt = cleanroom_join_raw(cleanroom_root, tp)
+                .and_then(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+                .and_then(|(p, m)| physical_entry_id(&p, &m));
+            if let Some(lid) = leaf_id_opt {
+                prot.protected_leaves.insert(lid);
+            } else {
+                prot.protected_dirs.insert(last_parent_id.clone());
+                prot.dirs_with_unresolvable_any
+                    .insert(last_parent_id.clone());
+                if !leaf_seg.is_ascii() {
+                    prot.dirs_with_unresolvable_non_ascii.insert(last_parent_id);
+                }
+            }
+        }
+        prot
+    }
+}
+
+fn clean_untracked_target_entry(
+    entry_path: &Path,
+    parent_id: Option<&PhysicalDirId>,
+    rel_path_opt: Option<&str>,
+    tree_paths: &BTreeSet<Vec<u8>>,
+    prot: &TrackedPhysicalProtection,
+    case_insensitive_fs: bool,
+) {
+    let Ok(meta) = fs::symlink_metadata(entry_path) else {
+        return;
+    };
+    let entry_id = physical_entry_id(entry_path, &meta);
+    if let Some(ref id) = entry_id {
+        if prot.protected_leaves.contains(id) {
+            return;
+        }
+    }
+
+    let seg_is_non_ascii = entry_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or(true, |s| !s.is_ascii());
+    if prot.has_global_unresolvable && (entry_id.is_none() || seg_is_non_ascii) {
+        return;
+    }
+    if let Some(pid) = parent_id {
+        if entry_id.is_none() && prot.dirs_with_unresolvable_any.contains(pid) {
+            return;
+        }
+        if seg_is_non_ascii && prot.dirs_with_unresolvable_non_ascii.contains(pid) {
+            return;
+        }
+    }
+
+    let collides_by_id = entry_id
+        .as_ref()
+        .is_some_and(|id| prot.protected_dirs.contains(id));
+    let collides_by_path = rel_path_opt
+        .is_some_and(|rel| collides_with_existing_tree(rel, tree_paths, case_insensitive_fs));
+
+    if !collides_by_id && !collides_by_path {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = remove_dir_all_strict(entry_path);
+        } else {
+            let _ = fs::remove_file(entry_path).or_else(|_| fs::remove_dir(entry_path));
+        }
+        return;
+    }
+
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+
+    let Ok(rd) = fs::read_dir(entry_path) else {
+        return;
+    };
+    for child in rd.flatten() {
+        let child_path = child.path();
+        let child_name = child.file_name();
+        let child_rel = match (rel_path_opt, child_name.to_str()) {
+            (Some(base), Some(name_str)) => Some(format!("{base}/{name_str}")),
+            _ => None,
+        };
+        clean_untracked_target_entry(
+            &child_path,
+            entry_id.as_ref(),
+            child_rel.as_deref(),
+            tree_paths,
+            prot,
+            case_insensitive_fs,
+        );
+    }
+}
+
+/// Remove untracked build artifacts under validated Cleanroom-relative `rel_dir` while preserving
+/// any Git-tracked files or directories (by physical inode/handle identity, case-insensitive path
+/// collision, and fail-closed Unicode normalization safety).
+fn clean_untracked_target_subtree(
+    cleanroom_root: &Path,
+    rel_dir: &str,
+    tree_paths: &BTreeSet<Vec<u8>>,
+    prot: &TrackedPhysicalProtection,
+    case_insensitive_fs: bool,
+) {
+    let Some(root_id) = fs::symlink_metadata(cleanroom_root)
+        .ok()
+        .and_then(|m| physical_entry_id(cleanroom_root, &m))
+    else {
+        return;
+    };
+    let segs: Vec<&str> = rel_dir.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return;
+    }
+    let mut cur_path = cleanroom_root.to_path_buf();
+    let mut cur_parent_id = root_id;
+    for (i, seg) in segs.iter().enumerate() {
+        if *seg == "." || *seg == ".." || seg.contains('\\') || seg.contains(':') {
+            return;
+        }
+        cur_path.push(seg);
+        let Ok(m) = fs::symlink_metadata(&cur_path) else {
+            return;
+        };
+        let cid = physical_entry_id(&cur_path, &m);
+        if i + 1 < segs.len() {
+            if cid
+                .as_ref()
+                .is_some_and(|id| prot.protected_leaves.contains(id))
+            {
+                return;
+            }
+            if prot.has_global_unresolvable && (cid.is_none() || !seg.is_ascii()) {
+                return;
+            }
+            if cid.is_none() && prot.dirs_with_unresolvable_any.contains(&cur_parent_id) {
+                return;
+            }
+            if !seg.is_ascii()
+                && prot
+                    .dirs_with_unresolvable_non_ascii
+                    .contains(&cur_parent_id)
+            {
+                return;
+            }
+            let Some(next_pid) = cid else {
+                return;
+            };
+            cur_parent_id = next_pid;
+        }
+    }
+
+    clean_untracked_target_entry(
+        &cur_path,
+        Some(&cur_parent_id),
+        Some(rel_dir),
+        tree_paths,
+        prot,
+        case_insensitive_fs,
+    );
+
+    let mut parent_rel = rel_dir;
+    while let Some(slash) = parent_rel.rfind('/') {
+        parent_rel = &parent_rel[..slash];
+        if parent_rel.is_empty()
+            || collides_with_existing_tree(parent_rel, tree_paths, case_insensitive_fs)
+        {
+            break;
+        }
+        let mut p_path = cleanroom_root.to_path_buf();
+        for pseg in parent_rel.split('/').filter(|s| !s.is_empty()) {
+            p_path.push(pseg);
+        }
+        let Ok(pmeta) = fs::symlink_metadata(&p_path) else {
+            break;
+        };
+        if let Some(pid) = physical_entry_id(&p_path, &pmeta) {
+            if prot.protected_dirs.contains(&pid) || prot.protected_leaves.contains(&pid) {
+                break;
+            }
+        } else {
+            break;
+        }
+        if fs::remove_dir(&p_path).is_err() {
+            break;
+        }
+    }
+}
+
+/// Copy regular files recursively from `src` to `dst` without sharing inodes (`fs::copy`, never
+/// `fs::hard_link` and never following symlinks) so in-place mutations by custom `--verify`
+/// commands inside Cleanroom can never modify host worktree artifacts.
+fn copy_dir_recursive_isolated(src: &Path, dst: &Path) -> Result<(), String> {
+    if !fs::symlink_metadata(src).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| format!("create_dir_all `{}`: {e}", dst.display()))?;
     let rd = fs::read_dir(src).map_err(|e| format!("read_dir `{}`: {e}", src.display()))?;
     for entry in rd.flatten() {
         let sp = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&sp) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            let _ = hardlink_dir_recursive(&sp, &dp);
-        } else if sp.is_file() && !dp.exists() && fs::hard_link(&sp, &dp).is_err() {
+        if meta.is_dir() {
+            let _ = copy_dir_recursive_isolated(&sp, &dp);
+        } else if meta.is_file() && fs::symlink_metadata(&dp).is_err() {
             let _ = fs::copy(&sp, &dp);
         }
     }
@@ -1909,6 +2238,1489 @@ fn is_safe_for_direct_rustc(cleanroom_dir: &Path) -> bool {
     true
 }
 
+struct Sha256Streamer {
+    state: [u32; 8],
+    total_bytes: u64,
+    tail: [u8; 64],
+    tail_len: usize,
+}
+
+impl Sha256Streamer {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            total_bytes: 0,
+            tail: [0u8; 64],
+            tail_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut slice: &[u8]) {
+        if slice.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(slice.len() as u64);
+        if self.tail_len > 0 {
+            let need = 64 - self.tail_len;
+            if slice.len() >= need {
+                self.tail[self.tail_len..64].copy_from_slice(&slice[..need]);
+                sha256_compress(&mut self.state, &self.tail);
+                self.tail_len = 0;
+                slice = &slice[need..];
+            } else {
+                self.tail[self.tail_len..self.tail_len + slice.len()].copy_from_slice(slice);
+                self.tail_len += slice.len();
+                return;
+            }
+        }
+        let mut chunks = slice.chunks_exact(64);
+        for blk in &mut chunks {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(blk);
+            sha256_compress(&mut self.state, &arr);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    fn update_file(&mut self, path: &Path) -> Result<(), std::io::Error> {
+        use std::io::Read;
+        let mut file = fs::File::open(path)?;
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.update(&buf[..n]);
+        }
+        Ok(())
+    }
+
+    fn finish_hex(mut self) -> String {
+        self.tail[self.tail_len] = 0x80;
+        self.tail_len += 1;
+        if self.tail_len > 56 {
+            for b in &mut self.tail[self.tail_len..64] {
+                *b = 0;
+            }
+            sha256_compress(&mut self.state, &self.tail);
+            self.tail_len = 0;
+        }
+        for b in &mut self.tail[self.tail_len..56] {
+            *b = 0;
+        }
+        self.tail[56..64].copy_from_slice(&(self.total_bytes.wrapping_mul(8)).to_be_bytes());
+        sha256_compress(&mut self.state, &self.tail);
+        format!(
+            "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+            self.state[6],
+            self.state[7]
+        )
+    }
+}
+
+fn strip_toml_unquoted_comment(line: &str) -> &str {
+    let mut in_quote: Option<u8> = None;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                } else if b == b'#' {
+                    return &line[..i];
+                }
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Parse a TOML dotted key (`a.b`, `source . crates-io`, `"source".'crates-io'`) into segments.
+/// Returns `Err(())` on any malformed quote, empty segment, or invalid bare-key character.
+fn split_toml_dotted_keys(raw: &str) -> Result<Vec<String>, ()> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut expect_seg = true;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if !expect_seg {
+            if bytes[i] != b'.' {
+                return Err(());
+            }
+            i += 1;
+            expect_seg = true;
+            continue;
+        }
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            i += 1;
+            let rest = &raw[i..];
+            let mut val = String::new();
+            let mut chars = rest.chars();
+            let mut closed = false;
+            let mut consumed = 0usize;
+            while let Some(c) = chars.next() {
+                consumed += c.len_utf8();
+                if q == b'"' && c == '\\' {
+                    let esc = chars.next().ok_or(())?;
+                    consumed += esc.len_utf8();
+                    val.push(esc);
+                    continue;
+                }
+                if c as u32 == q as u32 {
+                    closed = true;
+                    break;
+                }
+                val.push(c);
+            }
+            if !closed {
+                return Err(());
+            }
+            i += consumed;
+            segs.push(val);
+            expect_seg = false;
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if i == start {
+                return Err(());
+            }
+            segs.push(raw[start..i].to_string());
+            expect_seg = false;
+        }
+    }
+
+    if expect_seg || segs.is_empty() {
+        return Err(());
+    }
+    Ok(segs)
+}
+
+fn read_raw_cargo_pkg_name(manifest_path: &Path) -> Result<Option<String>, ()> {
+    let toml = fs::read_to_string(manifest_path).map_err(|_| ())?;
+    if toml.contains("\"\"\"") || toml.contains("'''") {
+        return Err(());
+    }
+    let mut in_pkg = false;
+    let mut saw_pkg_section = false;
+    let mut saw_workspace_section = false;
+    let mut pkg_name: Option<String> = None;
+    for line in toml.lines() {
+        let t = strip_toml_unquoted_comment(line).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('[') {
+            if t.starts_with("[[") {
+                let inner = t
+                    .strip_prefix("[[")
+                    .and_then(|s| s.strip_suffix("]]"))
+                    .ok_or(())?;
+                let segs = split_toml_dotted_keys(inner)?;
+                if segs[0] == "package" || segs[0] == "workspace" {
+                    return Err(());
+                }
+                in_pkg = false;
+                continue;
+            }
+            let inner = t
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or(())?;
+            let segs = split_toml_dotted_keys(inner)?;
+            in_pkg = segs.len() == 1 && segs[0] == "package";
+            if in_pkg {
+                saw_pkg_section = true;
+            } else if segs[0] == "workspace" {
+                saw_workspace_section = true;
+            }
+            continue;
+        }
+        let Some((k, val)) = t.split_once('=') else {
+            continue;
+        };
+        let key_segs = split_toml_dotted_keys(k)?;
+        if !in_pkg {
+            if key_segs[0] == "package" {
+                return Err(());
+            }
+            continue;
+        }
+        if key_segs[0] == "name" {
+            if key_segs.len() != 1 || pkg_name.is_some() {
+                return Err(());
+            }
+            let parsed = parse_toml_string_value(val).ok_or(())?;
+            if parsed.is_empty() {
+                return Err(());
+            }
+            pkg_name = Some(parsed);
+        }
+    }
+    if saw_pkg_section {
+        pkg_name.map(Some).ok_or(())
+    } else if saw_workspace_section {
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+/// Deterministic recursive content digest over every directory and regular file in `root`.
+/// Fails closed (`Err(())`) on any I/O error, symlink, or special file.
+fn compute_dir_tree_sha256(root: &Path) -> Result<String, ()> {
+    let mut entries: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = fs::read_dir(&dir).map_err(|_| ())?;
+        for ent_res in rd {
+            let ent = ent_res.map_err(|_| ())?;
+            let p = ent.path();
+            let meta = fs::symlink_metadata(&p).map_err(|_| ())?;
+            if meta.file_type().is_symlink() {
+                return Err(());
+            }
+            let rel = p.strip_prefix(root).map_err(|_| ())?;
+            let rel_str = rel.to_str().ok_or(())?.replace('\\', "/");
+            if meta.is_dir() {
+                entries.insert(rel_str, (true, p.clone()));
+                stack.push(p);
+            } else if meta.is_file() {
+                entries.insert(rel_str, (false, p));
+            } else {
+                return Err(());
+            }
+        }
+    }
+    let mut hasher = Sha256Streamer::new();
+    for (rel, (is_dir, full)) in entries {
+        if is_dir {
+            hasher.update(b"D\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+        } else {
+            let len = fs::metadata(&full).map_err(|_| ())?.len();
+            hasher.update(b"F\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&len.to_be_bytes());
+            hasher.update_file(&full).map_err(|_| ())?;
+        }
+    }
+    Ok(hasher.finish_hex())
+}
+
+#[derive(Default)]
+struct MergedCargoSourceDef {
+    replace_with: Option<String>,
+    directory: Option<(String, PathBuf)>,
+    has_other_backing: bool,
+}
+
+/// Find the first top-level `=` outside quotes and outside `[...]` / `{...}` brackets.
+fn split_toml_top_level_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut depth: usize = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                b'=' if depth == 0 => return Some((&line[..i], &line[i + 1..])),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advance multi-line array/inline-table bracket depth across `fragment` (already comment-stripped).
+/// Fails closed (`Err(())`) on unclosed single-line quotes or unmatched closing brackets.
+fn update_toml_value_bracket_depth(fragment: &str, depth: &mut usize) -> Result<(), ()> {
+    let bytes = fragment.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    if i > bytes.len() {
+                        return Err(());
+                    }
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'[' | b'{' => *depth += 1,
+                b']' | b'}' => {
+                    if *depth == 0 {
+                        return Err(());
+                    }
+                    *depth -= 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Resolve the Cleanroom-internal fallback target directory for built-in `cargo check` and custom
+/// `--verify` commands. Honors a safe relative `[build] target-dir = "<subpath>"` inside
+/// `cleanroom_dir/.cargo/config*` (`32652f1d_0002`) while confining any missing or external target
+/// setting to `cleanroom_dir/target`.
+/// Parse `[build] target-dir` inside `cleanroom_dir/.cargo/config*` into a strictly confined,
+/// `/`-separated relative sub-path (treating both `/` and `\` as separators on all platforms and
+/// rejecting `..`, `:`, `.git`, absolute paths, and symlink components so path conversions can
+/// never escape `cleanroom_dir`).
+fn resolve_cleanroom_fallback_target_rel(cleanroom_dir: &Path) -> String {
+    let default_rel = || "target".to_string();
+    let dot_cargo = cleanroom_dir.join(".cargo");
+    let legacy_cfg = dot_cargo.join("config");
+    let toml_cfg = dot_cargo.join("config.toml");
+    let cfg_path = if fs::symlink_metadata(&legacy_cfg)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        legacy_cfg
+    } else if fs::symlink_metadata(&toml_cfg)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        toml_cfg
+    } else {
+        return default_rel();
+    };
+
+    let Ok(txt) = fs::read_to_string(&cfg_path) else {
+        return default_rel();
+    };
+    if txt.contains("\"\"\"") || txt.contains("'''") {
+        return default_rel();
+    }
+
+    let mut in_build = false;
+    let mut in_other = false;
+    let mut val_depth = 0usize;
+    let mut configured_rel: Option<String> = None;
+
+    for line in txt.lines() {
+        let cleaned = strip_toml_unquoted_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if val_depth > 0 {
+            if update_toml_value_bracket_depth(cleaned, &mut val_depth).is_err() {
+                return default_rel();
+            }
+            continue;
+        }
+        if cleaned.starts_with('[') {
+            if cleaned.starts_with("[[") {
+                in_build = false;
+                in_other = true;
+                continue;
+            }
+            let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return default_rel();
+            };
+            let Ok(segs) = split_toml_dotted_keys(inner) else {
+                return default_rel();
+            };
+            in_build = segs.len() == 1 && segs[0].eq_ignore_ascii_case("build");
+            in_other = !in_build;
+            continue;
+        }
+        let Some((k, val)) = split_toml_top_level_assignment(cleaned) else {
+            return default_rel();
+        };
+        let Ok(key_segs) = split_toml_dotted_keys(k) else {
+            return default_rel();
+        };
+        let is_build_target_dir =
+            (in_build && key_segs.len() == 1 && key_segs[0].eq_ignore_ascii_case("target-dir"))
+                || (!in_build
+                    && !in_other
+                    && key_segs.len() == 2
+                    && key_segs[0].eq_ignore_ascii_case("build")
+                    && key_segs[1].eq_ignore_ascii_case("target-dir"));
+        if is_build_target_dir {
+            let Some(parsed) = parse_toml_string_value(val) else {
+                return default_rel();
+            };
+            configured_rel = Some(parsed);
+        } else if update_toml_value_bracket_depth(val, &mut val_depth).is_err() {
+            return default_rel();
+        }
+    }
+
+    let Some(raw_rel) = configured_rel else {
+        return default_rel();
+    };
+    if raw_rel.is_empty()
+        || raw_rel.starts_with('/')
+        || raw_rel.starts_with('\\')
+        || raw_rel.contains(':')
+        || raw_rel.contains('\0')
+        || Path::new(&raw_rel).is_absolute()
+    {
+        return default_rel();
+    }
+    let mut resolved = cleanroom_dir.to_path_buf();
+    let mut clean_segs: Vec<&str> = Vec::new();
+    for seg in raw_rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.eq_ignore_ascii_case(".git") {
+            return default_rel();
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {}
+            _ => return default_rel(),
+        }
+        resolved.push(seg);
+        if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+            return default_rel();
+        }
+        clean_segs.push(seg);
+    }
+    if clean_segs.is_empty() || !resolved.starts_with(cleanroom_dir) {
+        default_rel()
+    } else {
+        clean_segs.join("/")
+    }
+}
+
+fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
+    let mut out = cleanroom_dir.to_path_buf();
+    for seg in resolve_cleanroom_fallback_target_rel(cleanroom_dir).split('/') {
+        out.push(seg);
+    }
+    out
+}
+
+/// Merge a single `.cargo/config*` file into `merged` using Cargo's closest-wins rule (`defining_root`
+/// is the parent of `.cargo`, or `$HOME` for `$CARGO_HOME/config*`). Tracks multi-line array/table
+/// continuations (e.g. multi-line `rustflags = [ "-C", "target-cpu=native" ]`) and dotted keys
+/// (`[source . crates-io]`, `["source".mirror]`), failing closed (`Err(())`) on ambiguous syntax.
+fn merge_cargo_config_sources_closest_wins(
+    config_path: &Path,
+    defining_root: &Path,
+    merged: &mut BTreeMap<String, MergedCargoSourceDef>,
+) -> Result<(), ()> {
+    let txt = fs::read_to_string(config_path).map_err(|_| ())?;
+    if txt.contains("\"\"\"") || txt.contains("'''") {
+        return Err(());
+    }
+    let mut current_source: Option<String> = None;
+    let mut in_other_section = false;
+    let mut val_bracket_depth: usize = 0;
+
+    let apply_source_kv = |merged: &mut BTreeMap<String, MergedCargoSourceDef>,
+                           src_name: &str,
+                           field: &str,
+                           val: &str|
+     -> Result<(), ()> {
+        let entry = merged.entry(src_name.to_string()).or_default();
+        match field {
+            "replace-with" => {
+                let v = parse_toml_string_value(val).ok_or(())?;
+                if entry.replace_with.is_none() {
+                    entry.replace_with = Some(v);
+                }
+            }
+            "directory" => {
+                let v = parse_toml_string_value(val).ok_or(())?;
+                if entry.directory.is_none() {
+                    entry.directory = Some((v, defining_root.to_path_buf()));
+                }
+            }
+            "registry" | "local-registry" | "git" | "branch" | "tag" | "rev" => {
+                let _ = parse_toml_string_value(val).ok_or(())?;
+                entry.has_other_backing = true;
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    };
+
+    for line in txt.lines() {
+        let cleaned = strip_toml_unquoted_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if val_bracket_depth > 0 {
+            update_toml_value_bracket_depth(cleaned, &mut val_bracket_depth)?;
+            continue;
+        }
+        if cleaned.starts_with('[') {
+            if cleaned.starts_with("[[") {
+                let inner = cleaned
+                    .strip_prefix("[[")
+                    .and_then(|s| s.strip_suffix("]]"))
+                    .ok_or(())?;
+                let segs = split_toml_dotted_keys(inner)?;
+                let root_lower = segs[0].to_ascii_lowercase();
+                if root_lower == "source" || root_lower == "patch" || root_lower == "replace" {
+                    return Err(());
+                }
+                current_source = None;
+                in_other_section = true;
+                continue;
+            }
+            let inner = cleaned
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or(())?;
+            let segs = split_toml_dotted_keys(inner)?;
+            let root_lower = segs[0].to_ascii_lowercase();
+            if root_lower == "patch" || root_lower == "replace" {
+                return Err(());
+            }
+            if root_lower == "source" {
+                if segs.len() != 2 || segs[1].is_empty() {
+                    return Err(());
+                }
+                merged.entry(segs[1].clone()).or_default();
+                current_source = Some(segs[1].clone());
+                in_other_section = false;
+            } else {
+                current_source = None;
+                in_other_section = true;
+            }
+            continue;
+        }
+
+        let (k, val) = split_toml_top_level_assignment(cleaned).ok_or(())?;
+        let key_segs = split_toml_dotted_keys(k)?;
+        let first_lower = key_segs[0].to_ascii_lowercase();
+
+        if let Some(ref src_name) = current_source {
+            if key_segs.len() != 1 {
+                return Err(());
+            }
+            apply_source_kv(merged, src_name, &first_lower, val)?;
+        } else {
+            if !in_other_section && first_lower == "paths" {
+                return Err(());
+            }
+            if first_lower == "patch" || first_lower == "replace" {
+                return Err(());
+            }
+            if first_lower == "source" {
+                if !in_other_section && key_segs.len() == 3 && !key_segs[1].is_empty() {
+                    apply_source_kv(merged, &key_segs[1], &key_segs[2].to_ascii_lowercase(), val)?;
+                } else {
+                    return Err(());
+                }
+            } else {
+                update_toml_value_bracket_depth(val, &mut val_bracket_depth)?;
+            }
+        }
+    }
+    if val_bracket_depth != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Evaluate merged Cargo `[source.*]` definitions, returning:
+/// `(has_any_source_override, has_external_or_unverified_source, active_in_cleanroom_vendor_roots)`.
+fn evaluate_merged_cargo_sources(
+    merged: &BTreeMap<String, MergedCargoSourceDef>,
+    cleanroom_dir: &Path,
+) -> (bool, bool, BTreeSet<String>) {
+    if merged.is_empty() {
+        return (false, false, BTreeSet::new());
+    }
+    let mut vendor_roots = BTreeSet::new();
+    for def in merged.values() {
+        if def.has_other_backing {
+            return (true, true, BTreeSet::new());
+        }
+        if let Some(ref target_name) = def.replace_with {
+            let Some(target_def) = merged.get(target_name) else {
+                return (true, true, BTreeSet::new());
+            };
+            if target_def.replace_with.is_some() || target_def.has_other_backing {
+                return (true, true, BTreeSet::new());
+            }
+            let Some((ref raw_dir, ref def_root)) = target_def.directory else {
+                return (true, true, BTreeSet::new());
+            };
+            let rel_p = Path::new(raw_dir);
+            let resolved = if rel_p.is_absolute() {
+                let mut norm = PathBuf::new();
+                for comp in rel_p.components() {
+                    match comp {
+                        std::path::Component::Prefix(p) => norm.push(p.as_os_str()),
+                        std::path::Component::RootDir => norm.push(comp.as_os_str()),
+                        std::path::Component::Normal(seg) => norm.push(seg),
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => return (true, true, BTreeSet::new()),
+                    }
+                }
+                norm
+            } else {
+                let mut norm = def_root.to_path_buf();
+                for comp in rel_p.components() {
+                    match comp {
+                        std::path::Component::Normal(seg) => norm.push(seg),
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            if !norm.pop() {
+                                return (true, true, BTreeSet::new());
+                            }
+                        }
+                        _ => return (true, true, BTreeSet::new()),
+                    }
+                }
+                norm
+            };
+            let Ok(rel_to_cr) = resolved.strip_prefix(cleanroom_dir) else {
+                return (true, true, BTreeSet::new());
+            };
+            let Some(rel_str) = rel_to_cr.to_str() else {
+                return (true, true, BTreeSet::new());
+            };
+            let norm_rel = rel_str.replace('\\', "/").trim_matches('/').to_string();
+            if norm_rel.is_empty() {
+                return (true, true, BTreeSet::new());
+            }
+            vendor_roots.insert(norm_rel);
+        }
+    }
+    (true, false, vendor_roots)
+}
+
+fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return true;
+    };
+    let mut val_depth = 0usize;
+    for line in txt.lines() {
+        let cleaned = strip_toml_unquoted_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if val_depth > 0 {
+            let _ = update_toml_value_bracket_depth(cleaned, &mut val_depth);
+            continue;
+        }
+        if cleaned.starts_with('[') && !cleaned.starts_with("[[") {
+            let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return true;
+            };
+            let Ok(segs) = split_toml_dotted_keys(inner) else {
+                return true;
+            };
+            let root = segs[0].to_ascii_lowercase();
+            if root == "patch" || root == "replace" {
+                return true;
+            }
+        } else if let Some((k, val)) = split_toml_top_level_assignment(cleaned) {
+            if let Ok(segs) = split_toml_dotted_keys(k) {
+                let root = segs[0].to_ascii_lowercase();
+                if root == "patch" || root == "replace" {
+                    return true;
+                }
+            }
+            let _ = update_toml_value_bracket_depth(val, &mut val_depth);
+        }
+    }
+    false
+}
+
+/// Parse `Cargo.lock` returning `(immutable_registry_with_checksum_pkgs, non_registry_pkgs)`.
+fn inspect_cargo_lock_pkgs(lock_path: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut reg_with_cksum = BTreeSet::new();
+    let mut non_registry = BTreeSet::new();
+    let Ok(txt) = fs::read_to_string(lock_path) else {
+        return (reg_with_cksum, non_registry);
+    };
+    let mut in_pkg = false;
+    let mut cur_name: Option<String> = None;
+    let mut cur_is_registry = false;
+    let mut cur_has_checksum = false;
+
+    let flush = |reg_out: &mut BTreeSet<String>,
+                 non_reg_out: &mut BTreeSet<String>,
+                 name: &Option<String>,
+                 is_reg: bool,
+                 has_cksum: bool| {
+        if let Some(n) = name {
+            if is_reg && has_cksum {
+                reg_out.insert(n.replace('-', "_"));
+                reg_out.insert(n.clone());
+            } else if !is_reg {
+                non_reg_out.insert(n.replace('-', "_"));
+                non_reg_out.insert(n.clone());
+            }
+        }
+    };
+
+    for line in txt.lines() {
+        let t = strip_toml_unquoted_comment(line).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('[') {
+            if in_pkg {
+                flush(
+                    &mut reg_with_cksum,
+                    &mut non_registry,
+                    &cur_name,
+                    cur_is_registry,
+                    cur_has_checksum,
+                );
+            }
+            in_pkg = t == "[[package]]";
+            cur_name = None;
+            cur_is_registry = false;
+            cur_has_checksum = false;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some((k, val)) = t.split_once('=') {
+            match k.trim() {
+                "name" => {
+                    cur_name = parse_toml_string_value(val).filter(|s| !s.is_empty());
+                }
+                "source" => {
+                    cur_is_registry =
+                        parse_toml_string_value(val).is_some_and(|s| s.starts_with("registry+"));
+                }
+                "checksum" => {
+                    cur_has_checksum = parse_toml_string_value(val)
+                        .is_some_and(|s| s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_pkg {
+        flush(
+            &mut reg_with_cksum,
+            &mut non_registry,
+            &cur_name,
+            cur_is_registry,
+            cur_has_checksum,
+        );
+    }
+    for p in &non_registry {
+        reg_with_cksum.remove(p);
+    }
+    (reg_with_cksum, non_registry)
+}
+
+struct CleanroomCargoScan {
+    local_pkgs: BTreeSet<String>,
+    immutable_registry_pkgs: BTreeSet<String>,
+    has_source_or_patch_override: bool,
+    has_external_untracked_source: bool,
+    active_vendor_roots: BTreeSet<String>,
+    config_digest: String,
+    /// Maps normalized relative vendor dir -> `(raw_pkg_name, dir_tree_sha256)`.
+    vendored_dirs: BTreeMap<String, (String, String)>,
+}
+
+fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan> {
+    let mut local_pkgs = BTreeSet::new();
+    let mut vendored_dirs: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut config_inputs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut merged_sources: BTreeMap<String, MergedCargoSourceDef> = BTreeMap::new();
+    let mut config_parse_failed = false;
+
+    for (k, _) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("CARGO_SOURCE_")
+            || upper == "CARGO_PATHS"
+            || upper.starts_with("CARGO_REGISTRIES_")
+        {
+            config_parse_failed = true;
+        }
+    }
+
+    // Walk Cargo's hierarchical `.cargo/config` / `.cargo/config.toml` chain from closest
+    // (`cleanroom_dir`, index 0) upward through ancestors, followed by `$CARGO_HOME`.
+    let mut visited_cargo_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (idx, anc) in cleanroom_dir.ancestors().enumerate() {
+        let dot_cargo = anc.join(".cargo");
+        if let Ok(canon) = fs::canonicalize(&dot_cargo) {
+            visited_cargo_dirs.insert(canon);
+        }
+        let legacy_cfg = dot_cargo.join("config");
+        let toml_cfg = dot_cargo.join("config.toml");
+        if idx == 0 {
+            for cand in [&legacy_cfg, &toml_cfg] {
+                if fs::symlink_metadata(cand).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return None;
+                }
+            }
+        }
+        let has_legacy = fs::metadata(&legacy_cfg).is_ok_and(|m| m.is_file());
+        let has_toml = fs::metadata(&toml_cfg).is_ok_and(|m| m.is_file());
+        if has_legacy && has_toml {
+            config_parse_failed = true;
+        }
+        if has_legacy {
+            if merge_cargo_config_sources_closest_wins(&legacy_cfg, anc, &mut merged_sources)
+                .is_err()
+            {
+                config_parse_failed = true;
+            }
+            config_inputs.insert(format!("hier:{idx}:config"), legacy_cfg);
+        } else if has_toml {
+            if merge_cargo_config_sources_closest_wins(&toml_cfg, anc, &mut merged_sources).is_err()
+            {
+                config_parse_failed = true;
+            }
+            config_inputs.insert(format!("hier:{idx}:config.toml"), toml_cfg);
+        }
+    }
+
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(ch) = cargo_home {
+        let already_seen = fs::canonicalize(&ch)
+            .ok()
+            .is_some_and(|c| visited_cargo_dirs.contains(&c));
+        if !already_seen {
+            let def_root = ch.parent().unwrap_or(ch.as_path());
+            let legacy_cfg = ch.join("config");
+            let toml_cfg = ch.join("config.toml");
+            let has_legacy = fs::metadata(&legacy_cfg).is_ok_and(|m| m.is_file());
+            let has_toml = fs::metadata(&toml_cfg).is_ok_and(|m| m.is_file());
+            if has_legacy && has_toml {
+                config_parse_failed = true;
+            }
+            if has_legacy {
+                if merge_cargo_config_sources_closest_wins(
+                    &legacy_cfg,
+                    def_root,
+                    &mut merged_sources,
+                )
+                .is_err()
+                {
+                    config_parse_failed = true;
+                }
+                config_inputs.insert("cargo_home:config".to_string(), legacy_cfg);
+            } else if has_toml {
+                if merge_cargo_config_sources_closest_wins(&toml_cfg, def_root, &mut merged_sources)
+                    .is_err()
+                {
+                    config_parse_failed = true;
+                }
+                config_inputs.insert("cargo_home:config.toml".to_string(), toml_cfg);
+            }
+        }
+    }
+
+    let (mut has_source_or_patch_override, mut has_external_untracked_source, active_vendor_roots) =
+        if config_parse_failed {
+            (true, true, BTreeSet::new())
+        } else {
+            evaluate_merged_cargo_sources(&merged_sources, cleanroom_dir)
+        };
+
+    let mut stack = vec![cleanroom_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rel_dir_str = if dir == cleanroom_dir {
+            String::new()
+        } else {
+            dir.strip_prefix(cleanroom_dir)
+                .ok()?
+                .to_str()?
+                .replace('\\', "/")
+        };
+
+        for cfg_rel in ["Cargo.lock", ".cargo/config.toml", ".cargo/config"] {
+            let cfg_p = dir.join(cfg_rel);
+            if let Ok(m) = fs::symlink_metadata(&cfg_p) {
+                if m.file_type().is_symlink() {
+                    return None;
+                }
+                if m.is_file() {
+                    config_inputs.insert(format!("cr:{rel_dir_str}/{cfg_rel}"), cfg_p);
+                }
+            }
+        }
+
+        if dir != cleanroom_dir {
+            let checksum_p = dir.join(".cargo-checksum.json");
+            if let Ok(cm) = fs::symlink_metadata(&checksum_p) {
+                if cm.file_type().is_symlink() {
+                    return None;
+                }
+                if cm.is_file() {
+                    if rel_dir_str.contains('\t') || rel_dir_str.contains('\n') {
+                        return None;
+                    }
+                    let manifest = dir.join("Cargo.toml");
+                    let mm = fs::symlink_metadata(&manifest).ok()?;
+                    if mm.file_type().is_symlink() || !mm.is_file() {
+                        return None;
+                    }
+                    let raw_pkg = read_raw_cargo_pkg_name(&manifest).ok()??;
+                    if raw_pkg.contains('\t') || raw_pkg.contains('\n') {
+                        return None;
+                    }
+                    let digest = compute_dir_tree_sha256(&dir).ok()?;
+                    vendored_dirs.insert(rel_dir_str, (raw_pkg, digest));
+                    continue;
+                }
+            }
+        }
+
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(mm) = fs::symlink_metadata(&manifest) {
+            if mm.file_type().is_symlink() {
+                return None;
+            }
+            if mm.is_file() {
+                config_inputs.insert(
+                    format!("manifest:{rel_dir_str}/Cargo.toml"),
+                    manifest.clone(),
+                );
+                if manifest_has_patch_or_replace_section(&manifest) {
+                    has_source_or_patch_override = true;
+                    has_external_untracked_source = true;
+                }
+                match read_raw_cargo_pkg_name(&manifest) {
+                    Ok(Some(raw)) => {
+                        local_pkgs.insert(raw.replace('-', "_"));
+                        local_pkgs.insert(raw);
+                    }
+                    Ok(None) => {}
+                    Err(()) => return None,
+                }
+            }
+        }
+
+        let rd = fs::read_dir(&dir).ok()?;
+        for ent_res in rd {
+            let ent = ent_res.ok()?;
+            let fname = ent.file_name();
+            if fname == ".git" {
+                continue;
+            }
+            let p = ent.path();
+            let m = fs::symlink_metadata(&p).ok()?;
+            if m.file_type().is_symlink() {
+                if fs::metadata(&p).is_ok_and(|tm| tm.is_dir()) {
+                    return None;
+                }
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+
+    if local_pkgs.is_empty() {
+        return None;
+    }
+
+    let root_lock = cleanroom_dir.join("Cargo.lock");
+    let (raw_reg_pkgs, non_reg_lock_pkgs) = if fs::symlink_metadata(&root_lock)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        inspect_cargo_lock_pkgs(&root_lock)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    for p in non_reg_lock_pkgs {
+        local_pkgs.insert(p);
+    }
+    let immutable_registry_pkgs = if !has_source_or_patch_override {
+        raw_reg_pkgs
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut cfg_hasher = Sha256Streamer::new();
+    for (k, p) in config_inputs {
+        let len = fs::metadata(&p).ok()?.len();
+        cfg_hasher.update(k.as_bytes());
+        cfg_hasher.update(b"\0");
+        cfg_hasher.update(&len.to_be_bytes());
+        cfg_hasher.update_file(&p).ok()?;
+    }
+
+    Some(CleanroomCargoScan {
+        local_pkgs,
+        immutable_registry_pkgs,
+        has_source_or_patch_override,
+        has_external_untracked_source,
+        active_vendor_roots,
+        config_digest: cfg_hasher.finish_hex(),
+        vendored_dirs,
+    })
+}
+
+const VENDOR_STATE_FILENAME: &str = ".lunasense_vendor_state.tsv";
+const CACHE_OWNER_FILENAME: &str = ".lunasense_cache_owner";
+const CACHE_LOCK_FILENAME: &str = ".lunasense_cache.lock";
+
+struct SharedTargetLockGuard {
+    lock_file_path: PathBuf,
+}
+
+impl SharedTargetLockGuard {
+    fn try_acquire(ctarget: &Path) -> Option<Self> {
+        let lock_file_path = ctarget.join(CACHE_LOCK_FILENAME);
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_file_path)
+            .ok()?;
+        drop(f);
+        Some(Self { lock_file_path })
+    }
+}
+
+impl Drop for SharedTargetLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_file_path);
+    }
+}
+
+fn read_and_clear_vendor_state(
+    ctarget: &Path,
+) -> (Option<String>, BTreeMap<String, (String, String)>) {
+    let state_path = ctarget.join(VENDOR_STATE_FILENAME);
+    let raw = fs::read_to_string(&state_path).ok();
+    let _ = fs::remove_file(&state_path);
+    let mut cfg_digest = None;
+    let mut vendors = BTreeMap::new();
+    if let Some(txt) = raw {
+        for line in txt.lines() {
+            let mut parts = line.split('\t');
+            match parts.next() {
+                Some("CONFIG") => {
+                    if let Some(d) = parts.next() {
+                        cfg_digest = Some(d.to_string());
+                    }
+                }
+                Some("VENDOR") => {
+                    if let (Some(rel), Some(pkg), Some(dig)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        vendors.insert(rel.to_string(), (pkg.to_string(), dig.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (cfg_digest, vendors)
+}
+
+fn serialize_vendor_state(scan: &CleanroomCargoScan) -> String {
+    let mut out = format!("CONFIG\t{}\n", scan.config_digest);
+    for (rel, (pkg, dig)) in &scan.vendored_dirs {
+        out.push_str(&format!("VENDOR\t{rel}\t{pkg}\t{dig}\n"));
+    }
+    out
+}
+
+fn split_legacy_fingerprint_pkg(unit_dir_name: &str) -> Option<&str> {
+    let (prefix, hash) = unit_dir_name.rsplit_once('-')?;
+    if !prefix.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// Wipe every unit fingerprint and package `build` (`OUT_DIR`) directory in `profile_dir` whose
+/// package is NOT in the explicit `keep_verified_pkgs` allowlist. If `force_purge_deps` is true
+/// OR any non-local package was invalidated, `<profile_dir>/deps` is also removed.
+fn invalidate_profile_dir_artifacts(
+    profile_dir: &Path,
+    keep_verified_pkgs: &BTreeSet<String>,
+    known_local_pkgs: Option<&BTreeSet<String>>,
+    force_purge_deps: bool,
+) -> Result<(), ()> {
+    let mut wiped_non_local = false;
+
+    let legacy_fp = profile_dir.join(".fingerprint");
+    if fs::symlink_metadata(&legacy_fp).is_ok() {
+        let rd = fs::read_dir(&legacy_fp).map_err(|_| ())?;
+        for ent_res in rd {
+            let ent = ent_res.map_err(|_| ())?;
+            let p = ent.path();
+            let parsed_pkg = ent
+                .file_name()
+                .to_str()
+                .and_then(split_legacy_fingerprint_pkg)
+                .map(str::to_string);
+            let keep = parsed_pkg
+                .as_deref()
+                .is_some_and(|pkg| keep_verified_pkgs.contains(pkg));
+            if !keep {
+                let is_known_local = match (known_local_pkgs, parsed_pkg.as_deref()) {
+                    (Some(locals), Some(pkg)) => locals.contains(pkg),
+                    _ => false,
+                };
+                if !is_known_local {
+                    wiped_non_local = true;
+                }
+                remove_dir_all_strict(&p).map_err(|_| ())?;
+            }
+        }
+    }
+
+    let build_dir = profile_dir.join("build");
+    if fs::symlink_metadata(&build_dir).is_ok() {
+        let rd = fs::read_dir(&build_dir).map_err(|_| ())?;
+        for ent_res in rd {
+            let pkg_ent = ent_res.map_err(|_| ())?;
+            let pkg_path = pkg_ent.path();
+            let raw_name = pkg_ent.file_name().to_str().map(str::to_string);
+            let keep = raw_name.as_deref().is_some_and(|name| {
+                keep_verified_pkgs.contains(name)
+                    || split_legacy_fingerprint_pkg(name)
+                        .is_some_and(|p| keep_verified_pkgs.contains(p))
+            });
+            if !keep {
+                let is_known_local = match (known_local_pkgs, raw_name.as_deref()) {
+                    (Some(locals), Some(name)) => {
+                        locals.contains(name)
+                            || split_legacy_fingerprint_pkg(name)
+                                .is_some_and(|p| locals.contains(p))
+                    }
+                    _ => false,
+                };
+                if !is_known_local {
+                    wiped_non_local = true;
+                }
+                remove_dir_all_strict(&pkg_path).map_err(|_| ())?;
+            }
+        }
+    }
+
+    if force_purge_deps || wiped_non_local {
+        let deps_dir = profile_dir.join("deps");
+        if fs::symlink_metadata(&deps_dir).is_ok() {
+            remove_dir_all_strict(&deps_dir).map_err(|_| ())?;
+        }
+    }
+    Ok(())
+}
+
+/// Prepare a Blitz-owned shared Cargo target directory (`ctarget`) using an explicit allowlist.
+fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Result<Option<String>, ()> {
+    let ctarget_meta = fs::symlink_metadata(ctarget).map_err(|_| ())?;
+    if ctarget_meta.file_type().is_symlink() || !ctarget_meta.is_dir() {
+        return Err(());
+    }
+    let (prev_cfg, prev_vendors) = read_and_clear_vendor_state(ctarget);
+    let scan = scan_cleanroom_cargo_state(cleanroom_dir);
+
+    let (keep_verified_pkgs, known_local_pkgs, force_purge_deps, next_state) = match scan {
+        None => (BTreeSet::new(), None, true, None),
+        Some(sc) => {
+            let serialized = serialize_vendor_state(&sc);
+            let mut vendor_or_cfg_changed = sc.has_external_untracked_source
+                || prev_cfg.as_deref() != Some(sc.config_digest.as_str())
+                || prev_vendors.len() != sc.vendored_dirs.len();
+            if !vendor_or_cfg_changed {
+                for (rel_dir, (raw_pkg, cur_dig)) in &sc.vendored_dirs {
+                    let snake = raw_pkg.replace('-', "_");
+                    if sc.local_pkgs.contains(raw_pkg)
+                        || sc.local_pkgs.contains(&snake)
+                        || !prev_vendors
+                            .get(rel_dir)
+                            .is_some_and(|(p_pkg, p_dig)| p_pkg == raw_pkg && p_dig == cur_dig)
+                    {
+                        vendor_or_cfg_changed = true;
+                        break;
+                    }
+                }
+            }
+            if vendor_or_cfg_changed {
+                (BTreeSet::new(), Some(sc.local_pkgs), true, Some(serialized))
+            } else {
+                let mut keep = BTreeSet::new();
+                if !sc.has_source_or_patch_override {
+                    for p in &sc.immutable_registry_pkgs {
+                        if !sc.local_pkgs.contains(p) {
+                            keep.insert(p.clone());
+                        }
+                    }
+                }
+                for (rel_dir, (raw_pkg, _)) in &sc.vendored_dirs {
+                    let under_active_root = rel_dir
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| sc.active_vendor_roots.contains(parent));
+                    if !under_active_root {
+                        continue;
+                    }
+                    let snake = raw_pkg.replace('-', "_");
+                    if !sc.local_pkgs.contains(raw_pkg) && !sc.local_pkgs.contains(&snake) {
+                        keep.insert(raw_pkg.clone());
+                        keep.insert(snake);
+                    }
+                }
+                (keep, Some(sc.local_pkgs), false, Some(serialized))
+            }
+        }
+    };
+
+    let rd = fs::read_dir(ctarget).map_err(|_| ())?;
+    for ent_res in rd {
+        let ent = ent_res.map_err(|_| ())?;
+        let name = ent.file_name();
+        if name == "tmp"
+            || name == "doc"
+            || name == VENDOR_STATE_FILENAME
+            || name == CACHE_OWNER_FILENAME
+            || name == CACHE_LOCK_FILENAME
+        {
+            continue;
+        }
+        let d1 = ent.path();
+        let m1 = fs::symlink_metadata(&d1).map_err(|_| ())?;
+        if m1.file_type().is_symlink() {
+            return Err(());
+        }
+        if !m1.is_dir() {
+            continue;
+        }
+        invalidate_profile_dir_artifacts(
+            &d1,
+            &keep_verified_pkgs,
+            known_local_pkgs.as_ref(),
+            force_purge_deps,
+        )?;
+        let sub_rd = fs::read_dir(&d1).map_err(|_| ())?;
+        for sub_res in sub_rd {
+            let sub_ent = sub_res.map_err(|_| ())?;
+            let sname = sub_ent.file_name();
+            if sname == ".fingerprint"
+                || sname == "build"
+                || sname == "deps"
+                || sname == "incremental"
+                || sname == "examples"
+            {
+                continue;
+            }
+            let d2 = sub_ent.path();
+            let m2 = fs::symlink_metadata(&d2).map_err(|_| ())?;
+            if m2.file_type().is_symlink() {
+                return Err(());
+            }
+            if m2.is_dir() {
+                invalidate_profile_dir_artifacts(
+                    &d2,
+                    &keep_verified_pkgs,
+                    known_local_pkgs.as_ref(),
+                    force_purge_deps,
+                )?;
+            }
+        }
+    }
+
+    Ok(next_state)
+}
+
+fn commit_shared_cargo_target_state(ctarget: &Path, state: Option<&str>) {
+    if let Some(txt) = state {
+        let _ = fs::write(ctarget.join(VENDOR_STATE_FILENAME), txt);
+    }
+}
+
+/// Returns `true` iff `verify_cmd` is absent/empty or is a pure Cargo `check`/`test` command that
+/// honors `CARGO_TARGET_DIR` without referencing `./target` or custom scripts/rustc directly.
+fn is_shared_cargo_target_compatible_verify_cmd(verify_cmd: Option<&str>) -> bool {
+    let Some(raw) = verify_cmd else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !crate::verify::is_semantic_short_circuit_safe_cmd(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("--target-dir")
+        || lower.contains("cargo_target_dir")
+        || lower.contains("target/")
+        || lower.contains("target\\")
+    {
+        return false;
+    }
+    for tok in lower.split_whitespace() {
+        if tok == "rustc"
+            || tok == "rustc.exe"
+            || tok.ends_with("/rustc")
+            || tok.ends_with("\\rustc")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Atomically create or verify a Blitz-owned cache directory (`cache_root`), rejecting symlinks
+/// and any pre-existing directory not stamped with a matching `.lunasense_cache_owner` byte token.
+fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_bytes: &[u8]) -> Option<PathBuf> {
+    let owner_file = cache_root.join(CACHE_OWNER_FILENAME);
+    match fs::symlink_metadata(&cache_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = cache_root.parent() {
+                fs::create_dir_all(parent).ok()?;
+            }
+            fs::create_dir(&cache_root).ok()?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&owner_file)
+                .ok()?;
+            if f.write_all(owner_bytes).is_err() {
+                let _ = remove_dir_all_strict(&cache_root);
+                return None;
+            }
+            Some(cache_root)
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let om = fs::symlink_metadata(&owner_file).ok()?;
+            if om.file_type().is_symlink() || !om.is_file() {
+                return None;
+            }
+            let recorded = fs::read(&owner_file).ok()?;
+            if recorded != owner_bytes {
+                return None;
+            }
+            Some(cache_root)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Resolve and lock a Blitz-owned shared Cargo target directory ONLY when this process holds the
+/// repo's `blitz_active.lock` (`cleanroom.cargo_target_dir` is `Some`), `verify_cmd` is compatible,
+/// and the cache-side exclusive lock (`.lunasense_cache.lock`) is acquired.
+fn resolve_and_lock_blitz_shared_target_dir(
+    cleanroom: &CleanroomGuard,
+    verify_cmd: Option<&str>,
+) -> Option<(PathBuf, SharedTargetLockGuard)> {
+    if !is_shared_cargo_target_compatible_verify_cmd(verify_cmd) {
+        return None;
+    }
+    let default_target = cleanroom.cargo_target_dir.as_ref()?;
+    let lunasense_base = default_target.parent()?;
+    if fs::symlink_metadata(lunasense_base)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let owner_canon = fs::canonicalize(lunasense_base).ok()?;
+    let owner_bytes = owner_canon.as_os_str().as_encoded_bytes();
+
+    let candidate = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(val) if !val.is_empty() => {
+            let p = PathBuf::from(val);
+            let abs_parent = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().ok()?.join(p)
+            };
+            if let Ok(pm) = fs::symlink_metadata(&abs_parent) {
+                if pm.file_type().is_symlink() || !pm.is_dir() {
+                    return None;
+                }
+            }
+            let mut hasher = Sha256Streamer::new();
+            hasher.update(owner_bytes);
+            let hex = hasher.finish_hex();
+            abs_parent.join(format!("lunasense_blitz_{}", &hex[..32]))
+        }
+        _ => default_target.clone(),
+    };
+    let verified_dir = ensure_verified_blitz_cache_dir(candidate, owner_bytes)?;
+    let lock_guard = SharedTargetLockGuard::try_acquire(&verified_dir)?;
+    Some((verified_dir, lock_guard))
+}
+
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom: &CleanroomGuard,
@@ -1920,6 +3732,21 @@ fn verify_cleanroom(
     let pkg_meta = read_cargo_pkg_meta(cleanroom_dir);
     let can_fast_rmeta =
         fast_rmeta && pkg_meta.is_some() && is_safe_for_direct_rustc(cleanroom_dir);
+    let verify_cmd_compatible = is_shared_cargo_target_compatible_verify_cmd(verify_cmd);
+    let has_non_empty_verify_cmd = verify_cmd.is_some_and(|c| !c.trim().is_empty());
+    let will_invoke_cargo = !can_fast_rmeta || (has_non_empty_verify_cmd && verify_cmd_compatible);
+    let active_shared_target: Option<(PathBuf, Option<String>, SharedTargetLockGuard)> =
+        if will_invoke_cargo {
+            resolve_and_lock_blitz_shared_target_dir(cleanroom, verify_cmd).and_then(
+                |(ctarget, lock_guard)| {
+                    prepare_shared_cargo_target(&ctarget, cleanroom_dir)
+                        .ok()
+                        .map(|st| (ctarget, st, lock_guard))
+                },
+            )
+        } else {
+            None
+        };
 
     let mode = if let (true, Some((pkg_name, pkg_ver, pkg_edition))) = (can_fast_rmeta, pkg_meta) {
         let incr_ready = cleanroom
@@ -1941,6 +3768,8 @@ fn verify_cleanroom(
                 &pkg_edition,
                 "--crate-type",
                 "lib",
+                "-C",
+                "debuginfo=0",
                 "--emit=metadata",
                 "--error-format=json",
             ]);
@@ -1973,6 +3802,8 @@ fn verify_cleanroom(
                     &pkg_edition,
                     "--crate-type",
                     "bin",
+                    "-C",
+                    "debuginfo=0",
                     "--emit=metadata",
                     "--error-format=json",
                     "--extern",
@@ -2003,16 +3834,26 @@ fn verify_cleanroom(
         }
         "fast-rmeta".to_string()
     } else {
-        // Strictly offline per SECURITY.md (never triggers network fetches)
-        let out = Command::new("cargo")
-            .current_dir(cleanroom_dir)
-            .args([
-                "check",
-                "--workspace",
-                "--offline",
-                "--message-format=json",
-                "--quiet",
-            ])
+        let mut cargo_cmd = Command::new("cargo");
+        cargo_cmd.current_dir(cleanroom_dir).args([
+            "check",
+            "--workspace",
+            "--offline",
+            "--message-format=json",
+            "--quiet",
+        ]);
+        let fallback_target = resolve_cleanroom_fallback_target_dir(cleanroom_dir);
+        if let Some((ref ctarget, _, _)) = active_shared_target {
+            cargo_cmd
+                .env("CARGO_TARGET_DIR", ctarget)
+                .env("CARGO_INCREMENTAL", "1")
+                .env_remove("CARGO_BUILD_TARGET_DIR");
+        } else {
+            cargo_cmd
+                .env("CARGO_TARGET_DIR", &fallback_target)
+                .env_remove("CARGO_BUILD_TARGET_DIR");
+        }
+        let out = cargo_cmd
             .output()
             .map_err(|e| format!("failed to run `cargo check --offline`: {e}"))?;
         for l in String::from_utf8_lossy(&out.stdout).lines() {
@@ -2030,18 +3871,32 @@ fn verify_cleanroom(
     if let Some(cmd) = verify_cmd {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
-            let out = if cfg!(windows) {
-                Command::new("cmd")
-                    .current_dir(cleanroom_dir)
-                    .args(["/C", trimmed])
-                    .output()
+            let mut sh_cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.current_dir(cleanroom_dir).args(["/C", trimmed]);
+                c
             } else {
-                Command::new("sh")
-                    .current_dir(cleanroom_dir)
-                    .args(["-c", trimmed])
-                    .output()
+                let mut c = Command::new("sh");
+                c.current_dir(cleanroom_dir).args(["-c", trimmed]);
+                c
+            };
+            let fallback_target = resolve_cleanroom_fallback_target_dir(cleanroom_dir);
+            if let Some(orig_ct) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                sh_cmd.env("LUNASENSE_CALLER_CARGO_TARGET_DIR", orig_ct);
             }
-            .map_err(|e| format!("failed to execute verify command `{trimmed}`: {e}"))?;
+            if let Some((ref ctarget, _, _)) = active_shared_target {
+                sh_cmd
+                    .env("CARGO_TARGET_DIR", ctarget)
+                    .env("CARGO_INCREMENTAL", "1")
+                    .env_remove("CARGO_BUILD_TARGET_DIR");
+            } else {
+                sh_cmd
+                    .env("CARGO_TARGET_DIR", &fallback_target)
+                    .env_remove("CARGO_BUILD_TARGET_DIR");
+            }
+            let out = sh_cmd
+                .output()
+                .map_err(|e| format!("failed to execute verify command `{trimmed}`: {e}"))?;
             if !out.status.success() {
                 for l in String::from_utf8_lossy(&out.stderr).lines() {
                     diag_lines.push(l.to_string());
@@ -2052,6 +3907,10 @@ fn verify_cleanroom(
                 return Ok((false, diag_lines, format!("{mode}+verify-cmd")));
             }
         }
+    }
+
+    if let Some((ref ctarget, ref st, ref _lock_guard)) = active_shared_target {
+        commit_shared_cargo_target_state(ctarget, st.as_deref());
     }
 
     Ok((true, diag_lines, mode))
@@ -2600,11 +4459,7 @@ fn check_branch_not_checked_out_in_other_worktree(
     if !out.status.success() {
         return Ok(());
     }
-    let current_top = git_stdout(repo_root, &["rev-parse", "--show-toplevel"])
-        .ok()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .or_else(|| fs::canonicalize(repo_root).ok());
-
+    let mut current_top: Option<Option<PathBuf>> = None;
     let mut cur_wt: Option<PathBuf> = None;
     for chunk in out.stdout.split(|&b| b == 0) {
         if chunk.is_empty() {
@@ -2619,8 +4474,14 @@ fn check_branch_not_checked_out_in_other_worktree(
         } else if let Some(br) = line.strip_prefix("branch ") {
             if br == target_ref {
                 if let Some(ref wt) = cur_wt {
+                    let resolved_top = current_top.get_or_insert_with(|| {
+                        git_stdout(repo_root, &["rev-parse", "--show-toplevel"])
+                            .ok()
+                            .and_then(|p| fs::canonicalize(p).ok())
+                            .or_else(|| fs::canonicalize(repo_root).ok())
+                    });
                     let wt_canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.clone());
-                    let is_self = current_top.as_ref().is_some_and(|c| *c == wt_canon);
+                    let is_self = resolved_top.as_ref().is_some_and(|c| *c == wt_canon);
                     if !is_self {
                         return Err(format!(
                             "worktree guard blocked blitz: target `{target_ref}` is checked out in another worktree `{}`",
@@ -2673,13 +4534,22 @@ fn resolve_and_guard_target_ref(
     Ok((target_ref, parent_oid))
 }
 
-/// List all tracked raw byte paths in `commit_oid`'s tree using NUL-delimited `git ls-tree -r -z`
-/// without dropping non-UTF-8 entries.
-fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet<Vec<u8>>, String> {
+struct CommitTreeSnapshot {
+    paths: BTreeSet<Vec<u8>>,
+    /// Maps raw tracked path bytes -> `(blob_oid, file_mode)` for regular/symlink blobs.
+    blobs: BTreeMap<Vec<u8>, (String, String)>,
+    /// `(submodule_rel_path, submodule_commit_oid)` for `160000 commit` gitlinks.
+    submodules: Vec<(String, String)>,
+}
+
+/// Inspect `commit_oid`'s full tree in a single `git ls-tree -r -z` invocation, extracting raw byte
+/// paths (without dropping non-UTF-8 entries), blob OIDs + modes for batched reading, and any
+/// `160000 commit` submodule entries.
+fn inspect_commit_tree(repo_root: &Path, commit_oid: &str) -> Result<CommitTreeSnapshot, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", "--name-only", commit_oid])
+        .args(["ls-tree", "-r", "-z", commit_oid])
         .output()
         .map_err(|e| format!("failed to run `git ls-tree`: {e}"))?;
     if !out.status.success() {
@@ -2689,43 +4559,52 @@ fn list_commit_tree_paths(repo_root: &Path, commit_oid: &str) -> Result<BTreeSet
         ));
     }
     let mut paths = BTreeSet::new();
-    for chunk in out.stdout.split(|&b| b == 0) {
-        if !chunk.is_empty() {
-            paths.insert(chunk.to_vec());
+    let mut blobs = BTreeMap::new();
+    let mut submodules = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta_bytes = &entry[..tab_pos];
+        let raw_path = &entry[tab_pos + 1..];
+        if raw_path.is_empty() {
+            continue;
+        }
+        paths.insert(raw_path.to_vec());
+        let Ok(meta_str) = std::str::from_utf8(meta_bytes) else {
+            continue;
+        };
+        let mut parts = meta_str.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let kind = parts.next().unwrap_or("");
+        let oid = parts.next().unwrap_or("");
+        if kind == "blob" && !oid.is_empty() {
+            blobs.insert(raw_path.to_vec(), (oid.to_string(), mode.to_string()));
+        } else if mode == "160000" && kind == "commit" && !oid.is_empty() {
+            let sub_path = std::str::from_utf8(raw_path).map_err(|_| {
+                "cleanroom blocked: non-UTF-8 submodule path in commit tree".to_string()
+            })?;
+            submodules.push((sub_path.to_string(), oid.to_string()));
         }
     }
-    Ok(paths)
-}
-
-/// Read a single UTF-8 file from `commit_oid`'s Git tree (`git show <commit_oid>:<rel_path>`).
-fn read_commit_blob_utf8(
-    repo_root: &Path,
-    commit_oid: &str,
-    rel_path: &str,
-) -> Result<String, String> {
-    let spec = format!("{commit_oid}:{rel_path}");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["cat-file", "blob", &spec])
-        .output()
-        .map_err(|e| format!("failed to run `git cat-file blob {spec}`: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "target file `{rel_path}` not found in commit `{commit_oid}`"
-        ));
-    }
-    String::from_utf8(out.stdout)
-        .map_err(|_| format!("target file `{rel_path}` in `{commit_oid}` is not valid UTF-8"))
+    Ok(CommitTreeSnapshot {
+        paths,
+        blobs,
+        submodules,
+    })
 }
 
 /// Materialize the **complete** Git tree of `parent_oid` (including `Cargo.toml`, `src/`,
-/// `tests/`, `examples/`, `benches/`, workspace members) into a unique per-batch Cleanroom
-/// directory using an isolated temporary index file.
+/// `tests/`, `examples/`, `benches/`, workspace members) into an isolated Cleanroom directory.
 fn prepare_isolated_cleanroom(
     repo_root: &Path,
     abs_git_dir: &Path,
     parent_oid: &str,
+    submodules: &[(String, String)],
+    has_custom_verify_cmd: bool,
 ) -> Result<CleanroomGuard, String> {
     let nonce = next_unique_nonce();
     let base_dir = abs_git_dir.join("lunasense");
@@ -2733,17 +4612,18 @@ fn prepare_isolated_cleanroom(
         .map_err(|e| format!("failed to create `{}`: {e}", base_dir.display()))?;
     let lock_candidate = base_dir.join("blitz_active.lock");
     let mut active_guard = None;
-    if fs::OpenOptions::new()
+    if let Ok(lock_file) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&lock_candidate)
-        .is_ok()
     {
+        drop(lock_file);
         let dir = base_dir.join("blitz_active_cr");
         if remove_dir_all_strict(&dir).is_ok() && fs::create_dir(&dir).is_ok() {
             active_guard = Some(CleanroomGuard {
                 dir,
                 incr_dir: Some(base_dir.join("blitz_rustc_incr")),
+                cargo_target_dir: Some(base_dir.join("blitz_cargo_target")),
                 lib_rmeta: base_dir.join("libblitz_active.rmeta"),
                 bin_rmeta: base_dir.join("blitz_active_bin.rmeta"),
                 lock_path: Some(lock_candidate),
@@ -2761,6 +4641,7 @@ fn prepare_isolated_cleanroom(
             CleanroomGuard {
                 dir,
                 incr_dir: None,
+                cargo_target_dir: None,
                 lib_rmeta: base_dir.join(format!("libblitz_{nonce}.rmeta")),
                 bin_rmeta: base_dir.join(format!("blitz_bin_{nonce}.rmeta")),
                 lock_path: None,
@@ -2803,147 +4684,207 @@ fn prepare_isolated_cleanroom(
         ));
     }
 
-    // Detect any gitlink (`160000 commit`) submodules in `parent_oid` and populate them from local
-    // submodule Git objects without ever performing network fetches.
-    let ls_out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["ls-tree", "-r", "-z", parent_oid])
-        .output()
-        .map_err(|e| format!("failed to inspect submodules via `git ls-tree`: {e}"))?;
-    if ls_out.status.success() {
-        for entry in ls_out.stdout.split(|&b| b == 0) {
-            if entry.is_empty() {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(entry) else {
-                continue;
-            };
-            let Some((meta, sub_path)) = text.split_once('\t') else {
-                continue;
-            };
-            let mut parts = meta.split_whitespace();
-            let mode = parts.next().unwrap_or("");
-            let kind = parts.next().unwrap_or("");
-            let sub_oid = parts.next().unwrap_or("");
-            if mode != "160000" || kind != "commit" || sub_oid.is_empty() {
-                continue;
-            }
-            let local_sub_wt = repo_root.join(sub_path);
-            let local_sub_mod = abs_git_dir.join("modules").join(sub_path);
-            let sub_git_source = if local_sub_wt.join(".git").exists() {
-                local_sub_wt
-            } else if local_sub_mod.is_dir() {
-                local_sub_mod
-            } else {
-                return Err(format!(
-                    "cleanroom blocked: submodule `{sub_path}` (commit `{sub_oid}`) is not initialized locally"
-                ));
-            };
-            let verify_obj = Command::new("git")
-                .arg("-C")
-                .arg(&sub_git_source)
-                .args(["cat-file", "-e", &format!("{sub_oid}^{{tree}}")])
-                .output()
-                .map_err(|e| format!("failed to inspect submodule `{sub_path}`: {e}"))?;
-            if !verify_obj.status.success() {
-                return Err(format!(
-                    "cleanroom blocked: submodule `{sub_path}` is missing local commit `{sub_oid}`"
-                ));
-            }
-            let sub_dest = guard.path().join(sub_path);
-            fs::create_dir_all(&sub_dest)
-                .map_err(|e| format!("create_dir_all submodule `{sub_path}`: {e}"))?;
-            let sub_idx =
-                abs_git_dir.join(format!("lunasense_blitz_sub_idx_{}", next_unique_nonce()));
-            let sub_rt = Command::new("git")
-                .arg("-C")
-                .arg(&sub_git_source)
-                .env("GIT_INDEX_FILE", &sub_idx)
-                .args(["read-tree", sub_oid])
-                .output()
-                .map_err(|e| format!("submodule `{sub_path}` read-tree failed: {e}"))?;
-            if !sub_rt.status.success() {
-                let _ = fs::remove_file(&sub_idx);
-                return Err(format!(
-                    "submodule `{sub_path}` read-tree failed: {}",
-                    String::from_utf8_lossy(&sub_rt.stderr).trim()
-                ));
-            }
-            let mut sub_prefix = sub_dest.to_string_lossy().replace('\\', "/");
-            if !sub_prefix.ends_with('/') {
-                sub_prefix.push('/');
-            }
-            let sub_co = Command::new("git")
-                .arg("-C")
-                .arg(&sub_git_source)
-                .env("GIT_INDEX_FILE", &sub_idx)
-                .args([
-                    "checkout-index",
-                    "-a",
-                    "-f",
-                    &format!("--prefix={sub_prefix}"),
-                ])
-                .output()
-                .map_err(|e| format!("submodule `{sub_path}` checkout-index failed: {e}"))?;
+    // Populate any gitlink (`160000 commit`) submodules discovered in `inspect_commit_tree` from
+    // local submodule Git objects without ever performing network fetches.
+    for (sub_path, sub_oid) in submodules {
+        let local_sub_wt = repo_root.join(sub_path);
+        let local_sub_mod = abs_git_dir.join("modules").join(sub_path);
+        let sub_git_source = if local_sub_wt.join(".git").exists() {
+            local_sub_wt
+        } else if local_sub_mod.is_dir() {
+            local_sub_mod
+        } else {
+            return Err(format!(
+                "cleanroom blocked: submodule `{sub_path}` (commit `{sub_oid}`) is not initialized locally"
+            ));
+        };
+        let verify_obj = Command::new("git")
+            .arg("-C")
+            .arg(&sub_git_source)
+            .args(["cat-file", "-e", &format!("{sub_oid}^{{tree}}")])
+            .output()
+            .map_err(|e| format!("failed to inspect submodule `{sub_path}`: {e}"))?;
+        if !verify_obj.status.success() {
+            return Err(format!(
+                "cleanroom blocked: submodule `{sub_path}` is missing local commit `{sub_oid}`"
+            ));
+        }
+        let sub_dest = guard.path().join(sub_path);
+        fs::create_dir_all(&sub_dest)
+            .map_err(|e| format!("create_dir_all submodule `{sub_path}`: {e}"))?;
+        let sub_idx = abs_git_dir.join(format!("lunasense_blitz_sub_idx_{}", next_unique_nonce()));
+        let sub_rt = Command::new("git")
+            .arg("-C")
+            .arg(&sub_git_source)
+            .env("GIT_INDEX_FILE", &sub_idx)
+            .args(["read-tree", sub_oid])
+            .output()
+            .map_err(|e| format!("submodule `{sub_path}` read-tree failed: {e}"))?;
+        if !sub_rt.status.success() {
             let _ = fs::remove_file(&sub_idx);
-            if !sub_co.status.success() {
-                return Err(format!(
-                    "submodule `{sub_path}` checkout-index failed: {}",
-                    String::from_utf8_lossy(&sub_co.stderr).trim()
-                ));
-            }
+            return Err(format!(
+                "submodule `{sub_path}` read-tree failed: {}",
+                String::from_utf8_lossy(&sub_rt.stderr).trim()
+            ));
+        }
+        let mut sub_prefix = sub_dest.to_string_lossy().replace('\\', "/");
+        if !sub_prefix.ends_with('/') {
+            sub_prefix.push('/');
+        }
+        let sub_co = Command::new("git")
+            .arg("-C")
+            .arg(&sub_git_source)
+            .env("GIT_INDEX_FILE", &sub_idx)
+            .args([
+                "checkout-index",
+                "-a",
+                "-f",
+                &format!("--prefix={sub_prefix}"),
+            ])
+            .output()
+            .map_err(|e| format!("submodule `{sub_path}` checkout-index failed: {e}"))?;
+        let _ = fs::remove_file(&sub_idx);
+        if !sub_co.status.success() {
+            return Err(format!(
+                "submodule `{sub_path}` checkout-index failed: {}",
+                String::from_utf8_lossy(&sub_co.stderr).trim()
+            ));
         }
     }
 
-    // Same-FS hardlink seed of host `target/debug/deps` when available; patch writes always
-    // unlink before writing and `target/**` patches are blocked by `validate_blitz_patch_path`.
-    let host_deps = repo_root.join("target/debug/deps");
-    let clean_deps = guard.path().join("target/debug/deps");
-    if host_deps.is_dir() && !clean_deps.is_dir() {
-        let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+    // Only walk & hardlink host `target/debug/deps` when a custom `--verify` command or an
+    // unlocked fallback cleanroom might read `./target/debug/deps` directly.
+    if has_custom_verify_cmd || guard.cargo_target_dir.is_none() {
+        let legacy_host_deps = repo_root.join("target/debug/deps");
+        let legacy_clean_deps = guard.path().join("target/debug/deps");
+        if legacy_host_deps.is_dir() && !legacy_clean_deps.is_dir() {
+            let _ = copy_dir_recursive_isolated(&legacy_host_deps, &legacy_clean_deps);
+        }
+        let rel_fb = resolve_cleanroom_fallback_target_rel(guard.path());
+        if rel_fb != "target" {
+            let mut cfg_host_deps = repo_root.to_path_buf();
+            let mut cfg_clean_deps = guard.path().to_path_buf();
+            for seg in rel_fb.split('/') {
+                cfg_host_deps.push(seg);
+                cfg_clean_deps.push(seg);
+            }
+            cfg_host_deps.extend(["debug", "deps"]);
+            cfg_clean_deps.extend(["debug", "deps"]);
+            if cfg_host_deps.is_dir() && fs::symlink_metadata(&cfg_clean_deps).is_err() {
+                let _ = copy_dir_recursive_isolated(&cfg_host_deps, &cfg_clean_deps);
+            }
+        }
     }
 
     Ok(guard)
 }
 
+fn hash_git_blob_stdin(repo_root: &Path, rel: &str, content: &[u8]) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn `git hash-object`: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(content)
+            .map_err(|e| format!("failed to write blob `{rel}`: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("`git hash-object` wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn check_git_user_identity_configured(repo_root: &Path) -> (bool, bool) {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "-z", "--get-regexp", "^user\\.(name|email)$"])
+        .output()
+    else {
+        return (false, false);
+    };
+    let mut has_name = false;
+    let mut has_email = false;
+    for rec in out.stdout.split(|&b| b == 0) {
+        if let Some(nl) = rec.iter().position(|&b| b == b'\n') {
+            let key = &rec[..nl];
+            let val = &rec[nl + 1..];
+            if key.eq_ignore_ascii_case(b"user.name") {
+                has_name = !val.iter().all(u8::is_ascii_whitespace);
+            } else if key.eq_ignore_ascii_case(b"user.email") {
+                has_email = !val.iter().all(u8::is_ascii_whitespace);
+            }
+        }
+    }
+    (has_name, has_email)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn promote_files_to_git(
     repo_root: &Path,
     abs_git_dir: &Path,
     parent_oid: &str,
     target_ref: &str,
     modified_files: &BTreeMap<String, String>,
+    existing_blobs: &BTreeMap<Vec<u8>, (String, String)>,
     commit_msg: &str,
     sync_worktree: bool,
 ) -> Result<String, String> {
-    // Build NUL-delimited `--index-info` stream (immune to newline/tab/quote injection)
-    let mut idx_bytes: Vec<u8> = Vec::new();
-    for (rel, content) in modified_files {
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn `git hash-object`: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(content.as_bytes())
-                .map_err(|e| format!("failed to write blob `{rel}`: {e}"))?;
+    let entries: Vec<(&str, &str)> = modified_files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let hashed_oids: Vec<String> = if entries.len() <= 1 {
+        let mut v = Vec::with_capacity(entries.len());
+        for &(rel, content) in &entries {
+            v.push(hash_git_blob_stdin(repo_root, rel, content.as_bytes())?);
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("`git hash-object` wait failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git hash-object failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        idx_bytes.extend_from_slice(format!("100644 blob {oid}\t{rel}").as_bytes());
+        v
+    } else {
+        let workers = entries.len().min(4);
+        let chunk_sz = entries.len().div_ceil(workers);
+        let mut results: Vec<Result<String, String>> = Vec::with_capacity(entries.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in entries.chunks(chunk_sz) {
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(rel, content) in chunk {
+                        out.push(hash_git_blob_stdin(repo_root, rel, content.as_bytes()));
+                    }
+                    out
+                }));
+            }
+            for h in handles {
+                results.extend(h.join().unwrap_or_else(|_| {
+                    vec![Err("git hash-object worker thread panicked".to_string())]
+                }));
+            }
+        });
+        results.into_iter().collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Build NUL-delimited `--index-info` stream (immune to newline/tab/quote injection),
+    // preserving `100755` executable mode if an existing tracked file was `100755`.
+    let mut idx_bytes: Vec<u8> = Vec::with_capacity(entries.len() * 80);
+    for (&(rel, _), oid) in entries.iter().zip(hashed_oids.iter()) {
+        let mode = match existing_blobs.get(rel.as_bytes()).map(|(_, m)| m.as_str()) {
+            Some("100755") => "100755",
+            _ => "100644",
+        };
+        idx_bytes.extend_from_slice(format!("{mode} blob {oid}\t{rel}").as_bytes());
         idx_bytes.push(0);
     }
 
@@ -3013,12 +4954,13 @@ fn promote_files_to_git(
         "-m",
         commit_msg,
     ]);
-    if git_stdout(repo_root, &["config", "user.name"]).is_err() {
+    let (has_name, has_email) = check_git_user_identity_configured(repo_root);
+    if !has_name {
         commit_cmd
             .env("GIT_AUTHOR_NAME", "Lunasense Blitz")
             .env("GIT_COMMITTER_NAME", "Lunasense Blitz");
     }
-    if git_stdout(repo_root, &["config", "user.email"]).is_err() {
+    if !has_email {
         commit_cmd
             .env("GIT_AUTHOR_EMAIL", "blitz@lunasense.local")
             .env("GIT_COMMITTER_EMAIL", "blitz@lunasense.local");
@@ -3069,7 +5011,8 @@ pub fn run_blitz(
     let abs_git_dir = resolve_absolute_git_dir(repo_root)?;
     let (target_ref, parent_oid) =
         resolve_and_guard_target_ref(repo_root, &cfg.branch, cfg.sync_worktree)?;
-    let tree_paths = list_commit_tree_paths(repo_root, &parent_oid)?;
+    let tree_snap = inspect_commit_tree(repo_root, &parent_oid)?;
+    let tree_paths = tree_snap.paths;
 
     let mut parsed_patches: Vec<AgentPatch> = Vec::new();
     let mut isolated_agents: BTreeSet<String> = BTreeSet::new();
@@ -3110,25 +5053,52 @@ pub fn run_blitz(
         });
     }
 
-    // Load referenced existing files directly from `parent_oid`'s Git tree (never from a different
-    // checked-out worktree!)
-    let mut base_files: BTreeMap<String, String> = BTreeMap::new();
+    // Load all referenced existing files from `parent_oid`'s Git tree in ONE `git cat-file --batch`
+    // pipe (never from a different checked-out worktree, and rejecting `120000` symlinks!).
+    let mut requested_blobs: BTreeMap<String, String> = BTreeMap::new();
     for ap in &parsed_patches {
         match &ap.op {
             BlitzPatchOp::Replace { file_path, .. }
             | BlitzPatchOp::InsertAfter { file_path, .. }
             | BlitzPatchOp::FileHeader { file_path, .. } => {
-                if !base_files.contains_key(file_path) && tree_paths.contains(file_path.as_bytes())
-                {
-                    let txt = read_commit_blob_utf8(repo_root, &parent_oid, file_path)?;
-                    base_files.insert(file_path.clone(), txt);
+                if !requested_blobs.contains_key(file_path) {
+                    if let Some((oid, mode)) = tree_snap.blobs.get(file_path.as_bytes()) {
+                        if mode == "120000" {
+                            return Err(format!(
+                                "target file `{file_path}` in `{parent_oid}` is a symlink and cannot be patched in place"
+                            ));
+                        }
+                        requested_blobs.insert(file_path.clone(), oid.clone());
+                    }
                 }
             }
             BlitzPatchOp::NewFile { .. } => {}
         }
     }
+    let mut base_files: BTreeMap<String, String> = BTreeMap::new();
+    if !requested_blobs.is_empty() {
+        let oids_vec: Vec<String> = requested_blobs.values().cloned().collect();
+        let fetched = crate::verify::read_git_blobs_batch(repo_root, &oids_vec)?;
+        for (fpath, oid) in requested_blobs {
+            let raw = fetched.get(&oid).ok_or_else(|| {
+                format!("target file `{fpath}` not found in commit `{parent_oid}`")
+            })?;
+            let txt = std::str::from_utf8(raw)
+                .map_err(|_| format!("target file `{fpath}` in `{parent_oid}` is not valid UTF-8"))?
+                .to_string();
+            base_files.insert(fpath, txt);
+        }
+    }
 
-    let cleanroom = prepare_isolated_cleanroom(repo_root, &abs_git_dir, &parent_oid)?;
+    let needs_local_target_seed = std::env::var_os("CARGO_TARGET_DIR").is_some()
+        || !is_shared_cargo_target_compatible_verify_cmd(cfg.verify_cmd.as_deref());
+    let cleanroom = prepare_isolated_cleanroom(
+        repo_root,
+        &abs_git_dir,
+        &parent_oid,
+        &tree_snap.submodules,
+        needs_local_target_seed,
+    )?;
     let case_insensitive_fs = is_case_insensitive_dir(cleanroom.path());
     let mut dir_index = CleanroomDirIndex::from_tree_paths(&tree_paths);
     let all_refs: Vec<&AgentPatch> = parsed_patches.iter().collect();
@@ -3228,14 +5198,53 @@ pub fn run_blitz(
             });
         }
 
+        let rel_pass1_target = resolve_cleanroom_fallback_target_rel(cleanroom.path());
+        let rollback_bump_time = SystemTime::now()
+            .checked_add(std::time::Duration::from_secs(2))
+            .unwrap_or_else(SystemTime::now);
         for rel in pass1_files.keys() {
             let dest = cleanroom.path().join(rel);
             if let Some(orig) = base_files.get(rel) {
                 write_cleanroom_file_unlinked(cleanroom.path(), &dest, orig)?;
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                    let _ = f.set_modified(rollback_bump_time);
+                }
             } else {
                 let _ = fs::remove_file(&dest);
                 dir_index.prune_empty_parents(cleanroom.path(), rel);
             }
+        }
+
+        // Phase 1: Remove all untracked Pass-1 target artifacts BEFORE writing Pass-2 files or
+        // re-seeding `debug/deps`, protecting tracked paths by physical inode/handle identity,
+        // case-insensitive path checks, and fail-closed Unicode normalization safety.
+        let rel_base_target = resolve_cleanroom_fallback_target_rel(cleanroom.path());
+        let mut cleanup_targets = Vec::with_capacity(3);
+        for cand in [rel_pass1_target, rel_base_target, "target".to_string()] {
+            let is_dup = cleanup_targets.iter().any(|existing: &String| {
+                if case_insensitive_fs {
+                    existing.eq_ignore_ascii_case(&cand)
+                } else {
+                    existing == &cand
+                }
+            });
+            if !is_dup {
+                cleanup_targets.push(cand);
+            }
+        }
+        let tracked_prot = TrackedPhysicalProtection::for_cleanup_targets(
+            cleanroom.path(),
+            &tree_paths,
+            &cleanup_targets,
+        );
+        for rel_tgt in &cleanup_targets {
+            clean_untracked_target_subtree(
+                cleanroom.path(),
+                rel_tgt,
+                &tree_paths,
+                &tracked_prot,
+                case_insensitive_fs,
+            );
         }
         dir_index.reset_verification_cache();
 
@@ -3245,6 +5254,9 @@ pub fn run_blitz(
             let dest = cleanroom.path().join(rel);
             if base_files.contains_key(rel) {
                 write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                    let _ = f.set_modified(rollback_bump_time);
+                }
             } else {
                 write_cleanroom_new_file_exclusive(
                     cleanroom.path(),
@@ -3253,6 +5265,37 @@ pub fn run_blitz(
                     &mut dir_index,
                     case_insensitive_fs,
                 )?;
+            }
+        }
+
+        // Phase 2: Re-seed isolated host `debug/deps` copies AFTER all removals and Pass-2 file
+        // writes have completed.
+        if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
+            let mut effective_pass2_paths = tree_paths.clone();
+            for rel in pass2_files.keys() {
+                effective_pass2_paths.insert(rel.as_bytes().to_vec());
+            }
+            let rel_pass2_target = resolve_cleanroom_fallback_target_rel(cleanroom.path());
+            for rel_seed_tgt in ["target", rel_pass2_target.as_str()] {
+                let rel_deps = format!("{rel_seed_tgt}/debug/deps");
+                if collides_with_existing_tree(
+                    &rel_deps,
+                    &effective_pass2_paths,
+                    case_insensitive_fs,
+                ) {
+                    continue;
+                }
+                let mut host_deps = repo_root.to_path_buf();
+                let mut clean_deps = cleanroom.path().to_path_buf();
+                for seg in rel_seed_tgt.split('/').filter(|s| !s.is_empty()) {
+                    host_deps.push(seg);
+                    clean_deps.push(seg);
+                }
+                host_deps.extend(["debug", "deps"]);
+                clean_deps.extend(["debug", "deps"]);
+                if host_deps.is_dir() && fs::symlink_metadata(&clean_deps).is_err() {
+                    let _ = copy_dir_recursive_isolated(&host_deps, &clean_deps);
+                }
             }
         }
 
@@ -3290,6 +5333,7 @@ pub fn run_blitz(
         &parent_oid,
         &target_ref,
         &final_files,
+        &tree_snap.blobs,
         &commit_msg,
         cfg.sync_worktree,
     )?;
@@ -3454,4 +5498,114 @@ pub fn format_blitz_report_json_string(rep: &BlitzReport) -> String {
 /// Helper for escaping diagnostics when needed externally.
 pub fn format_blitz_error_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(msg))
+}
+
+#[cfg(test)]
+mod pass2_target_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn clean_untracked_target_subtree_preserves_case_insensitive_and_mixed_nfc_nfd_tracked_files() {
+        let tmp =
+            std::env::temp_dir().join(format!("lunasense_ut_clean_target_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("target/debug/deps")).unwrap();
+        fs::create_dir_all(tmp.join("target/ci/debug")).unwrap();
+        // On-disk decomposed NFD filenames (`cafe\u{0301}.txt` and `nai\u{0308}ve/donne\u{0301}es.txt`)
+        // while `tree_paths` stores composed NFC bytes (`caf\u{00e9}.txt` and `na\u{00ef}ve/donn\u{00e9}es.txt`).
+        let nfd_file = "target/cafe\u{0301}.txt";
+        let nfd_subdir = "target/nai\u{0308}ve";
+        let nfd_subfile = "target/nai\u{0308}ve/donne\u{0301}es.txt";
+        fs::create_dir_all(tmp.join(nfd_subdir)).unwrap();
+        fs::write(tmp.join("target/fixture.txt"), b"tracked_fixture").unwrap();
+        fs::write(tmp.join(nfd_file), b"tracked_cafe_nfd").unwrap();
+        fs::write(tmp.join(nfd_subfile), b"tracked_donnees_nfd").unwrap();
+        fs::write(tmp.join("target/CACHEDIR.TAG"), b"untracked_tag").unwrap();
+        fs::write(tmp.join("target/debug/deps/stale.rmeta"), b"stale").unwrap();
+        fs::write(tmp.join("target/ci/debug/stale_ci.rmeta"), b"stale_ci").unwrap();
+
+        let mut tree_paths = BTreeSet::new();
+        tree_paths.insert(b"Target/fixture.txt".to_vec());
+        tree_paths.insert("target/caf\u{00e9}.txt".as_bytes().to_vec());
+        tree_paths.insert("target/na\u{00ef}ve/donn\u{00e9}es.txt".as_bytes().to_vec());
+
+        let cleanup_targets = vec!["target/ci".to_string(), "target".to_string()];
+        let prot =
+            TrackedPhysicalProtection::for_cleanup_targets(&tmp, &tree_paths, &cleanup_targets);
+
+        clean_untracked_target_subtree(&tmp, "target/ci", &tree_paths, &prot, true);
+        clean_untracked_target_subtree(&tmp, "target", &tree_paths, &prot, true);
+
+        assert_eq!(
+            fs::read(tmp.join("target/fixture.txt")).unwrap(),
+            b"tracked_fixture"
+        );
+        assert_eq!(
+            fs::read(tmp.join(nfd_file)).unwrap(),
+            b"tracked_cafe_nfd",
+            "mixed NFC-in-Git vs NFD-on-disk tracked file must never be deleted"
+        );
+        assert_eq!(
+            fs::read(tmp.join(nfd_subfile)).unwrap(),
+            b"tracked_donnees_nfd",
+            "mixed NFC-in-Git vs NFD-on-disk tracked subdirectory file must never be deleted"
+        );
+        assert!(!tmp.join("target/CACHEDIR.TAG").exists());
+        assert!(!tmp.join("target/debug").exists());
+        assert!(!tmp.join("target/ci").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_cleanroom_fallback_target_rel_blocks_backslash_traversal_and_normalizes_separators()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "lunasense_ut_target_rel_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cr = tmp.join("cleanroom");
+        let outside_victim = tmp.join("victim");
+        fs::create_dir_all(cr.join(".cargo")).unwrap();
+        fs::create_dir_all(&outside_victim).unwrap();
+        fs::write(outside_victim.join("keep.txt"), b"must_survive").unwrap();
+
+        for bad in [
+            "..\\victim",
+            "..\\..\\victim",
+            "../victim",
+            "target\\..\\..\\victim",
+            "\\server\\share",
+            "C:\\outside",
+            "/tmp/outside",
+            ".git/hooks",
+            ".GIT\\hooks",
+        ] {
+            fs::write(
+                cr.join(".cargo/config.toml"),
+                format!("[build]\ntarget-dir = '{bad}'\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_cleanroom_fallback_target_rel(&cr),
+                "target",
+                "unsafe target-dir `{bad}` must fall back to `target`"
+            );
+            assert!(
+                resolve_cleanroom_fallback_target_dir(&cr).starts_with(&cr),
+                "resolved fallback dir for `{bad}` escaped cleanroom"
+            );
+        }
+
+        fs::write(
+            cr.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = 'target\\ci'\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_cleanroom_fallback_target_rel(&cr), "target/ci");
+        assert!(outside_victim.join("keep.txt").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
