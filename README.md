@@ -1,6 +1,6 @@
 # Lunasense
 
-Lunasense `v0.6.0` — 外部依存ゼロの Pure Rust (`#![forbid(unsafe_code)]`, MSRV `1.80`) マルチエージェント並列実装・検証・コンテキスト最適化 CLI / MCP サーバー。
+Lunasense `v0.7.0` — 外部依存ゼロの Pure Rust (`#![forbid(unsafe_code)]`, MSRV `1.80`) マルチエージェント並列実装・検証・コンテキスト最適化 CLI / MCP サーバー。
 
 ## 実測結果
 
@@ -65,7 +65,7 @@ install -Dm755 target/release/lunasense ~/.local/bin/lunasense
 
 ```bash
 lunasense --version
-cargo tree --prefix none   # lunasense v0.6.0 の 1 行のみ出力
+cargo tree --prefix none   # lunasense v0.7.0 の 1 行のみ出力
 cargo test --all-targets
 ```
 
@@ -145,7 +145,7 @@ lunasense space what-if --repo . --change "sig:run_a=pub fn run_a(id: u64) -> Re
 
 # 外部確定値の遅延バインド
 lunasense space register-oracle --repo . --slot ver --module cfg --path src/cfg.rs --placeholder VER_SLOT
-lunasense space bind-oracle --repo . --slot ver --value v0.6.0
+lunasense space bind-oracle --repo . --slot ver --value v0.7.0
 ```
 
 ### 3. 並列コンパイル検証・インデックス・MCP サーバー・ベンチマーク
@@ -154,10 +154,10 @@ lunasense space bind-oracle --repo . --slot ver --value v0.6.0
 # 複数の Rust 候補ファイルを 1 回の rustc 起動で一括チェック
 lunasense verify-mux --candidate a=/tmp/a.rs --candidate b=/tmp/b.rs --metadata-only
 
-# インデックス作成・ドラフト・グラフト・契約 DFA マスク
+# インデックス作成・動的 Thinking-MTP 制御 (--adaptive) & パターンハッシュ隔離・契約 DFA マスク
 lunasense index src/ -o /tmp/repo.lsidx --tier verified
-lunasense draft --index /tmp/repo.lsidx --prefix "pub fn " --json
-lunasense graft --index /tmp/repo.lsidx --prefix "pub fn " --mtp "run,(:0.9" --json
+lunasense draft --index /tmp/repo.lsidx --prefix "pub fn " --adaptive --logit-margin 2.4 --quarantine-pattern "broken_call(x);" --json
+lunasense graft --index /tmp/repo.lsidx --prefix "pub fn " --mtp "run,(:0.9" --adaptive --logit-margin 2.4 --blast-file src/core.rs --json
 lunasense dfa-mask --agent w1 --repo . --index /tmp/repo.lsidx
 
 # MCP サーバー起動（stdio / 19 ツール: space_pack, space_blitz 含む）
