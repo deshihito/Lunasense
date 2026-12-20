@@ -1632,8 +1632,9 @@ enum StreamLiteralKind {
 
 /// Check whether `slice` (`raw_stream[last_agent..sec_end]`, scanned fresh from top-level `Code`
 /// state at `last_agent`) closes every comment, raw string, and quoted string cleanly before
-/// `sec_end` with zero unmatched `*/` AND proves that `rel_end = end - last_agent` was a delimiter
-/// borrowed/stolen from inside `slice` (never an outer closing `"#;` or `";` from a prior agent).
+/// `sec_end` with zero unmatched `*/` AND proves that `rel_end = end - last_agent` fell inside one
+/// of `slice`'s own comments, strings, raw strings, or char literals (evidence that an unclosed
+/// delimiter in an earlier broken section borrowed/stole `end` from `slice`).
 fn section_evidences_stolen_delimiter(
     slice: &str,
     rel_end: usize,
@@ -1641,7 +1642,7 @@ fn section_evidences_stolen_delimiter(
 ) -> bool {
     let b = slice.as_bytes();
     let n = b.len();
-    if rel_end > n {
+    if rel_end == 0 || rel_end > n {
         return false;
     }
     let mut p = 0usize;
@@ -1653,7 +1654,11 @@ fn section_evidences_stolen_delimiter(
             while p < n && b[p] != b'\n' {
                 p += 1;
             }
-            if kind == StreamLiteralKind::BlockComment && line_cmt_start < rel_end && rel_end <= p {
+            // Note: inside an outer Rust `/* ... */` block comment, `// ... */` closes the outer
+            // block comment (handled inside `{ ... }` by the brace-containment check), whereas for
+            // `QuotedString` / `RawString` an unclosed quote can land on `"` inside a subsequent
+            // agent's `// The "ready" state` comment!
+            if kind != StreamLiteralKind::BlockComment && line_cmt_start < rel_end && rel_end <= p {
                 matched_stolen_role = true;
             }
             continue;
@@ -1662,6 +1667,9 @@ fn section_evidences_stolen_delimiter(
             let Some(end) = try_skip_closed_block_comment(b, p) else {
                 return false;
             };
+            if kind != StreamLiteralKind::BlockComment && p < rel_end && rel_end <= end {
+                matched_stolen_role = true;
+            }
             p = end;
             continue;
         }
@@ -1669,6 +1677,9 @@ fn section_evidences_stolen_delimiter(
             return false;
         }
         if let Some(end) = try_skip_char_literal_only(b, p) {
+            if p < rel_end && rel_end <= end {
+                matched_stolen_role = true;
+            }
             p = end;
             continue;
         }
@@ -1686,10 +1697,9 @@ fn section_evidences_stolen_delimiter(
                 let Some(end) = try_skip_closed_raw_string(b, p) else {
                     return false;
                 };
-                if kind == StreamLiteralKind::RawString && end == rel_end {
-                    matched_stolen_role = true;
-                }
-                if kind == StreamLiteralKind::BlockComment && p < rel_end && rel_end <= end {
+                if (kind == StreamLiteralKind::RawString && end == rel_end)
+                    || (kind != StreamLiteralKind::RawString && p < rel_end && rel_end <= end)
+                {
                     matched_stolen_role = true;
                 }
                 p = end;
@@ -1701,21 +1711,22 @@ fn section_evidences_stolen_delimiter(
             let Some(end) = try_skip_closed_quoted_string(b, p) else {
                 return false;
             };
-            if kind == StreamLiteralKind::QuotedString
-                && q_open + 1 == rel_end
-                && !b[rel_end..end - 1].contains(&b'\n')
-                && b.get(rel_end).copied() != Some(b';')
-            {
-                matched_stolen_role = true;
+            if kind == StreamLiteralKind::QuotedString && q_open + 1 == rel_end {
+                let inner_q = &b[rel_end..end - 1];
+                // Exclude `\n"; let b = "` bridging from a line-start outer `";` statement end into
+                // a second unclosed quote on the same line, while allowing `";"` (e.g. `Use ";" as separator.`)!
+                let is_outer_stmt_close_bridge = is_horizontal_line_start(b, q_open)
+                    && inner_q.starts_with(b";")
+                    && inner_q.len() > 1;
+                if !inner_q.contains(&b'\n') && !is_outer_stmt_close_bridge {
+                    matched_stolen_role = true;
+                }
             }
-            if kind == StreamLiteralKind::RawString
+            if kind != StreamLiteralKind::QuotedString
                 && q_open < rel_end
                 && rel_end < end
                 && !b[q_open + 1..end - 1].contains(&b'\n')
             {
-                matched_stolen_role = true;
-            }
-            if kind == StreamLiteralKind::BlockComment && p < rel_end && rel_end <= end {
                 matched_stolen_role = true;
             }
             p = end;
@@ -1784,10 +1795,10 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
     parse_luna_patches("probe", slice).is_ok()
 }
 
-/// Check if `slice` (ending at `end` of a `/* ... */` block comment) reaches the trailing `*/` in
-/// top-level `Code` state (neither inside a string literal like `"*/"` nor on an unterminated `//`
-/// line comment like `// note */`), proving `p..end` is an outer block comment.
-fn ends_with_unmatched_code_block_comment_close(slice: &str) -> bool {
+/// Check if `slice` (ending at `end` of a `/* ... */` block comment) reaches the trailing `*/`
+/// outside any inner `/* ... */`, raw string, quoted string, or char literal (note: in Rust, `//`
+/// inside an outer `/* ... */` does NOT comment out `*/` on the same line, e.g. `// end of example */`).
+fn ends_with_outer_block_comment_close(slice: &str) -> bool {
     let b = slice.as_bytes();
     let n = b.len();
     if n < 2 || b[n - 2] != b'*' || b[n - 1] != b'/' {
@@ -1802,10 +1813,6 @@ fn ends_with_unmatched_code_block_comment_close(slice: &str) -> bool {
             while p < m && body[p] != b'\n' {
                 p += 1;
             }
-            if p >= m {
-                return false;
-            }
-            p += 1;
             continue;
         }
         if body[p] == b'/' && p + 1 < m && body[p + 1] == b'*' {
@@ -1851,11 +1858,10 @@ fn ends_with_unmatched_code_block_comment_close(slice: &str) -> bool {
     true
 }
 
-/// Decide locally (without depending on unrelated broken agents after the immediate candidate
-/// `@agent` section) whether a candidate closed comment (`/*..*/`), raw string (`r#".."#`), or
-/// quoted string (`".."`) span `p..end` genuinely belongs to the current agent (`true` -> skip
-/// `p..end`), or whether an unterminated delimiter at `p` stole a delimiter from inside a
-/// subsequent `@agent` section's patch body or surrounding prose (`false` -> stop at `\n` so the
+/// Decide locally (used during unclosed-brace recovery!) whether a candidate closed comment
+/// (`/*..*/`), raw string (`r#".."#`), or quoted string (`".."`) span `p..end` genuinely belongs to
+/// the current broken agent (`true` -> skip `p..end`), or whether an unterminated delimiter at `p`
+/// stole a delimiter from inside a subsequent `@agent` section (`false` -> stop at `\n` so the
 /// subsequent `@agent` header is rescued).
 fn is_genuinely_closed_literal_span(
     raw_stream: &str,
@@ -1884,12 +1890,6 @@ fn is_genuinely_closed_literal_span(
         sec_end = advance_one_utf8_char(raw_stream, sec_end);
     }
 
-    if kind == StreamLiteralKind::BlockComment
-        && ends_with_unmatched_code_block_comment_close(&raw_stream[last_agent..end])
-    {
-        return true;
-    }
-
     let last_slice = &raw_stream[last_agent..sec_end];
     let has_stolen_evidence =
         section_evidences_stolen_delimiter(last_slice, end - last_agent, kind);
@@ -1904,6 +1904,9 @@ fn is_genuinely_closed_literal_span(
         }
     }
 
+    // Check containment of any patch directives inside `p..end`: if `end` landed strictly inside an
+    // unclosed `{ ... }` patch body of a subsequent `@agent` (including `/*` stolen by `// note */`
+    // inside `good`'s `{ ... }` body!), `find_matching_brace(&inner_raw, d_open)` is `None` -> `false`!
     let inner_raw = if kind == StreamLiteralKind::QuotedString {
         let open_len = if bytes[p] == b'"' { 1 } else { 2 };
         if p + open_len > end.saturating_sub(1) {
@@ -1934,10 +1937,24 @@ fn is_genuinely_closed_literal_span(
             if let Some((_kind, kw_len)) = is_stream_patch_directive_at(&inner_raw, cur) {
                 let hdr = cur + kw_len;
                 let Some(rel_open) = inner_raw[hdr..].find('{') else {
+                    if kind == StreamLiteralKind::BlockComment
+                        && ends_with_outer_block_comment_close(&raw_stream[last_agent..end])
+                    {
+                        break;
+                    }
                     return false;
                 };
                 let d_open = hdr + rel_open;
                 let Some(d_close) = find_matching_brace(&inner_raw, d_open) else {
+                    // Distinguish an illustrative incomplete `@replace f::s {` inside a closed
+                    // `/* ... */` block comment from an unclosed `/*` in `broken` that matched
+                    // `// note */` inside a real subsequent `@agent good`'s `{ ... }` body!
+                    if kind == StreamLiteralKind::BlockComment
+                        && ends_with_outer_block_comment_close(&raw_stream[last_agent..end])
+                        && !is_clean_bridged_agent_section(last_slice)
+                    {
+                        break;
+                    }
                     return false;
                 };
                 cur = d_close + 1;
@@ -1950,31 +1967,71 @@ fn is_genuinely_closed_literal_span(
     true
 }
 
-/// Brace matcher for top-level stream directives in `parse_luna_response_stream`.
-/// Identical to `find_matching_brace` on normal patches, except that if a comment, raw string, or
-/// quoted string inside `{ ... }` crosses a horizontal-line-start `@agent <valid_id>` header and
-/// fails `is_genuinely_closed_literal_span` (meaning an unterminated delimiter in a broken agent
-/// stole a closing delimiter from a subsequent `@agent` section whose trailing `}`s happened to
-/// match the outer brace depth), it returns `None` so recovery splits cleanly at the real `@agent`.
-fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    let n = b.len();
-    if open_brace_idx >= n || b[open_brace_idx] != b'{' {
-        return None;
+/// Check whether a literal/comment `lit_start..lit_end` inside an outer balanced `open_brace_idx..=close_idx`
+/// actually bridged across a subsequent `@agent` header whose own directive `{ ... }` swallowed
+/// `lit_end` and used `close_idx` as its closing `}` (the only case where an unclosed literal in a
+/// broken agent can accidentally balance braces with a subsequent valid agent). Never splits a
+/// valid patch whose own `}` closes after `lit_end` (such as `@agent docs` templates or comments
+/// ending with `// end of example */`).
+fn literal_stole_outer_closing_brace(
+    s: &str,
+    lit_start: usize,
+    lit_end: usize,
+    outer_close_idx: usize,
+) -> bool {
+    let bytes = s.as_bytes();
+    let mut scan = lit_start + 1;
+    let mut first_agent: Option<usize> = None;
+    while scan < lit_end {
+        if bytes[scan] == b'@' && match_valid_agent_header_at(s, scan).is_some() {
+            first_agent = Some(scan);
+            break;
+        }
+        scan += 1;
     }
-    let mut depth = 1usize;
+    let Some(mut cur) = first_agent else {
+        return false;
+    };
+    while cur < lit_end {
+        if bytes[cur] == b'@' {
+            if let Some((_kind, kw_len)) = is_stream_patch_directive_at(s, cur) {
+                let hdr = cur + kw_len;
+                if let Some(rel_open) = s[hdr..lit_end].find('{') {
+                    let g_open = hdr + rel_open;
+                    if let Some(g_close) = find_matching_brace(s, g_open) {
+                        if g_close >= lit_end && g_close == outer_close_idx {
+                            return true;
+                        }
+                        cur = g_close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        cur = advance_one_utf8_char(s, cur);
+    }
+    false
+}
+
+/// Brace matcher for top-level stream directives in `parse_luna_response_stream`.
+/// Uses standard Rust lexical brace matching `find_matching_brace`, rejecting `Some(close_idx)`
+/// ONLY when a comment/string literal inside `open_brace_idx..close_idx` bridged into a subsequent
+/// `@agent` directive whose own `{ ... }` closed AT `close_idx` (`literal_stole_outer_closing_brace`).
+fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usize> {
+    let close_idx = find_matching_brace(s, open_brace_idx)?;
+    let b = s.as_bytes();
     let mut i = open_brace_idx + 1;
-    while i < n {
-        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+    while i < close_idx {
+        if b[i] == b'/' && i + 1 < close_idx && b[i + 1] == b'/' {
             i += 2;
-            while i < n && b[i] != b'\n' {
+            while i < close_idx && b[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+        if b[i] == b'/' && i + 1 < close_idx && b[i + 1] == b'*' {
             let end = try_skip_closed_block_comment(b, i)?;
-            if !is_genuinely_closed_literal_span(s, i, end, StreamLiteralKind::BlockComment) {
+            if literal_stole_outer_closing_brace(s, i, end, close_idx) {
                 return None;
             }
             i = end;
@@ -1984,52 +2041,45 @@ fn find_matching_brace_for_stream(s: &str, open_brace_idx: usize) -> Option<usiz
             i = end;
             continue;
         }
-        if (b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#'))
+        if (b[i] == b'r' && i + 1 < close_idx && (b[i + 1] == b'"' || b[i + 1] == b'#'))
             || ((b[i] == b'b' || b[i] == b'c')
-                && i + 2 < n
+                && i + 2 < close_idx
                 && b[i + 1] == b'r'
                 && (b[i + 2] == b'"' || b[i + 2] == b'#'))
         {
             let mut k = if b[i] == b'r' { i + 1 } else { i + 2 };
-            while k < n && b[k] == b'#' {
+            while k < close_idx && b[k] == b'#' {
                 k += 1;
             }
-            if k < n && b[k] == b'"' {
+            if k < close_idx && b[k] == b'"' {
                 let end = try_skip_closed_raw_string(b, i)?;
-                if !is_genuinely_closed_literal_span(s, i, end, StreamLiteralKind::RawString) {
+                if literal_stole_outer_closing_brace(s, i, end, close_idx) {
                     return None;
                 }
                 i = end;
                 continue;
             }
         }
-        if b[i] == b'"' || ((b[i] == b'b' || b[i] == b'c') && i + 1 < n && b[i + 1] == b'"') {
+        if b[i] == b'"' || ((b[i] == b'b' || b[i] == b'c') && i + 1 < close_idx && b[i + 1] == b'"')
+        {
             let end = try_skip_closed_quoted_string(b, i)?;
-            if !is_genuinely_closed_literal_span(s, i, end, StreamLiteralKind::QuotedString) {
+            if literal_stole_outer_closing_brace(s, i, end, close_idx) {
                 return None;
             }
             i = end;
             continue;
         }
-        if b[i] == b'{' {
-            depth += 1;
-        } else if b[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
         i += 1;
     }
-    None
+    Some(close_idx)
 }
 
-/// Recovery scan used ONLY when `find_matching_brace` returned `None` (an agent left an unclosed
-/// `{` block). Skips locally verified closed `/* ... */` block comments, raw strings, and `"..."`
-/// strings in full (so `@agent` / `@replace` examples inside comments or strings are never split
-/// out and committed, even when later agents in the stream are also broken), while stopping
-/// unterminated literals at `\n` without allowing a trailing `\` before `\n`/`\r` or a delimiter in
-/// a subsequent `@agent` section to swallow the next `@agent` header.
+/// Recovery scan used ONLY when `find_matching_brace_for_stream` returned `None` (an agent left an
+/// unclosed `{` block). Skips locally verified closed `/* ... */` block comments, raw strings, and
+/// `"..."` strings in full (so `@agent` / `@replace` examples inside comments or strings are never
+/// split out and committed), while stopping unterminated literals at `\n` without allowing a
+/// trailing `\` before `\n`/`\r` or a delimiter in a subsequent `@agent` section to swallow the
+/// next `@agent` header.
 fn find_next_agent_header_for_unclosed_recovery(raw_stream: &str, start: usize) -> usize {
     let bytes = raw_stream.as_bytes();
     let n = bytes.len();
@@ -7777,6 +7827,32 @@ mod tests {
         let parsed_r5_df = parse_luna_response_stream(r5_same_line_df, "self").unwrap();
         let ids_r5_df: Vec<&str> = parsed_r5_df.iter().map(|r| r.agent_id.as_str()).collect();
         assert_eq!(ids_r5_df, vec!["broken_df", "good_df"]);
+
+        // Round-6 (`6debf6a6_0002`): Block comment inside `@agent docs` (and inside unclosed `@agent broken`)
+        // closed on a line containing `// end of example */`:
+        let r6_docs_blk = "@agent docs\n@new_file src/doc_ex.rs {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n// end of example */\npub fn doc_ex() -> i32 { 1 }\n}\n";
+        let parsed_r6_docs = parse_luna_response_stream(r6_docs_blk, "self").unwrap();
+        let ids_r6_docs: Vec<&str> = parsed_r6_docs.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_docs, vec!["docs"]);
+
+        let r6_broken_blk = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99 } }\n// end of example */\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let parsed_r6_bblk = parse_luna_response_stream(r6_broken_blk, "self").unwrap();
+        let ids_r6_bblk: Vec<&str> = parsed_r6_bblk.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_bblk, vec!["broken", "good"]);
+
+        // Round-6 (`6debf6a6_0003`): `broken` truncated at `let s = "`, `good` quote-free `@replace`,
+        // followed by `tail` starting with `// The "ready" state is now the default` + valid `@replace`:
+        let r6_cmt_quote = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent tail\n// The \"ready\" state is now the default\n@replace src/lib.rs::ok {\npub fn ok() -> i32 { 2 }\n}\n";
+        let parsed_r6_cq = parse_luna_response_stream(r6_cmt_quote, "self").unwrap();
+        let ids_r6_cq: Vec<&str> = parsed_r6_cq.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_cq, vec!["broken", "good", "tail"]);
+
+        // Round-6 (`6debf6a6_0004`): `broken` truncated at `let s = "`, `good` quote-free `@replace`
+        // followed by prose `Use ";" as the separator.`:
+        let r6_semi_prose = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\nUse \";\" as the separator.\n";
+        let parsed_r6_sp = parse_luna_response_stream(r6_semi_prose, "self").unwrap();
+        let ids_r6_sp: Vec<&str> = parsed_r6_sp.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids_r6_sp, vec!["broken", "good"]);
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted
         assert!(!uses_only_pkg_meta_env_macros(

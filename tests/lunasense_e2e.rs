@@ -7532,6 +7532,45 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         .unwrap()
         .contains("x * 91"));
 
+    // 2f. Round-6 (`6debf6a6_0002`, `_0003`, `_0004`):
+    //     - `@agent docs_blk` adding `@new_file src/doc_blk.rs` with `/* @agent sample ... // end of example */`
+    //     - `@agent broken_q2` (`let s = "`) + `@agent good_q2` (`Use ";" as the separator.`) + `@agent tail_q2` (`// The "ready" state`)
+    let r6_stream = "@agent docs_blk\n@new_file src/doc_blk.rs {\n/*\n@agent sample\n@replace src/lib.rs::side { pub fn side(x: i32) -> i32 { 99999 } }\n// end of example */\npub fn doc_blk() -> i32 { 7 }\n}\n\n@agent broken_q2\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _s = \"\n@agent good_q2\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 93\n}\n}\nUse \";\" as the separator.\n@agent tail_q2\n// The \"ready\" state is now the default\n@insert_after src/lib.rs::side {\npub fn tail_added() -> i32 {\n    11\n}\n}\n";
+    let mut c2f = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2f.stdin
+        .take()
+        .unwrap()
+        .write_all(r6_stream.as_bytes())
+        .unwrap();
+    let res2f = c2f.wait_with_output().unwrap();
+    assert!(res2f.status.success());
+    let out2f = String::from_utf8_lossy(&res2f.stdout);
+    assert!(
+        out2f.contains("\"promoted_agents\":[\"docs_blk\",\"good_q2\",\"tail_q2\"]")
+            && out2f.contains("\"isolated_agents\":[\"broken_q2\"]"),
+        "out2f={out2f}"
+    );
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("x * 93"));
+    assert!(repo.join("src/doc_blk.rs").is_file());
+    assert!(std::fs::read_to_string(repo.join("src/lib.rs"))
+        .unwrap()
+        .contains("fn tail_added()"));
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
