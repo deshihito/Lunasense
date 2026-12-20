@@ -347,10 +347,103 @@ fn match_ascii_tag_at(bytes: &[u8], pos: usize, tag_lower: &[u8]) -> Option<usiz
 /// Once an open `<think>` block is closed by `</think>` / `</thinking>`, `active_segment_start_byte`
 /// advances strictly past that closing tag so words inside finished thinking blocks never leak into
 /// post-thinking code emission pivot checks.
+/// Scan a single-line Rust character literal at `pos` (`'x'`, `'\n'`, `'\''`, `'\x7f'`, `'\u{...}'`),
+/// returning the byte index immediately past the closing `'`. Returns `None` for lifetimes (`'a`) or tags (`'</think>'`).
+fn scan_inline_char_literal_bytes(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'\'') {
+        return None;
+    }
+    let next = *bytes.get(pos + 1)?;
+    if next == b'\n' || next == b'\r' || next == b'\'' {
+        return None;
+    }
+    if next == b'\\' {
+        let esc_b = *bytes.get(pos + 2)?;
+        if esc_b == b'\n' || esc_b == b'\r' {
+            return None;
+        }
+        if esc_b == b'u' && bytes.get(pos + 3) == Some(&b'{') {
+            let mut j = pos + 4;
+            while j < bytes.len() && j <= pos + 10 && bytes[j] != b'}' {
+                if !bytes[j].is_ascii_hexdigit() && bytes[j] != b'_' {
+                    return None;
+                }
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'}') && bytes.get(j + 1) == Some(&b'\'') {
+                return Some(j + 2);
+            }
+            return None;
+        }
+        if esc_b == b'x' {
+            if bytes.get(pos + 3).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(pos + 4).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(pos + 5) == Some(&b'\'')
+            {
+                return Some(pos + 6);
+            }
+            return None;
+        }
+        if bytes.get(pos + 3) == Some(&b'\'') {
+            return Some(pos + 4);
+        }
+        None
+    } else {
+        let clen = if next < 0x80 {
+            1
+        } else if (next & 0xE0) == 0xC0 {
+            2
+        } else if (next & 0xF0) == 0xE0 {
+            3
+        } else {
+            4
+        };
+        let close_pos = pos + 1 + clen;
+        if bytes.get(close_pos) == Some(&b'\'') {
+            Some(close_pos + 1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Scan a Rust lifetime token (`'a`, `'static`, `'a.`, `<'a>`, `&'a str`, `'_`) at `pos` so lifetimes
+/// inside `<think>` prose or post-`</think>` Rust signatures are never mistaken for inline quotes.
+fn scan_inline_rust_lifetime_bytes(bytes: &[u8], line_start: usize, pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'\'') {
+        return None;
+    }
+    let first = *bytes.get(pos + 1)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = pos + 2;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'\'') {
+        return None;
+    }
+    let ident = &bytes[pos + 1..end];
+    let prev = if pos > line_start { bytes[pos - 1] } else { 0 };
+    let next = bytes.get(end).copied().unwrap_or(0);
+    let lifetime_prefix = matches!(prev, b'<' | b'&' | b'+' | b':');
+    let lifetime_suffix = matches!(next, b'.' | b',' | b')' | b':' | b';' | b'>' | b']' | b'}');
+    if lifetime_prefix
+        || lifetime_suffix
+        || ident == b"_"
+        || ident == b"static"
+        || (ident.len() <= 2 && ident.iter().all(u8::is_ascii_lowercase))
+    {
+        return Some(end);
+    }
+    None
+}
+
 /// Returns `true` when the tag `bytes[tag_start..tag_end]` lies inside a closed inline quote pair
-/// (`"..."`, `'...'`, or `` `...` ``) on the same line (e.g. `"</think>"` or `"ignore </think> tag"`),
-/// while returning `false` when preceding quotes closed before `tag_start` (e.g. `<think>Use "ready"</think>`),
-/// enclosed another quote character (`'"'`), or were English apostrophes (`Don't`, `users'`).
+/// (`"..."`, `'...'`, or `` `...` ``) on the same line (e.g. `"</think>"` or `'</think>'`),
+/// while returning `false` for closed quotes (`<think>Use "ready"</think>`), nested quotes (`'"'`),
+/// English apostrophes (`Don't`, `users'`), and Rust lifetimes (`'a`, `<'a>`, `&'a str`).
 fn is_tag_enclosed_in_inline_quotes(
     bytes: &[u8],
     line_start: usize,
@@ -368,15 +461,44 @@ fn is_tag_enclosed_in_inline_quotes(
             } else if b == b'\\' && q != b'`' {
                 esc = true;
             } else if b == q {
+                if q == b'\'' {
+                    let mid_word = k > line_start
+                        && bytes[k - 1].is_ascii_alphanumeric()
+                        && bytes.get(k + 1).is_some_and(u8::is_ascii_alphanumeric);
+                    if mid_word {
+                        k += 1;
+                        continue;
+                    }
+                }
                 active_quote = None;
             }
-        } else if b == b'"' || b == b'`' {
+            k += 1;
+            continue;
+        }
+        if b == b'"' || b == b'`' {
             active_quote = Some(b);
-        } else if b == b'\'' {
+            k += 1;
+            continue;
+        }
+        if b == b'\'' {
             let prev_is_alnum = k > line_start && bytes[k - 1].is_ascii_alphanumeric();
-            if !prev_is_alnum {
-                active_quote = Some(b'\'');
+            if prev_is_alnum {
+                k += 1;
+                continue;
             }
+            if let Some(lit_end) = scan_inline_char_literal_bytes(bytes, k) {
+                if lit_end <= tag_start {
+                    k = lit_end;
+                    continue;
+                }
+            }
+            if let Some(lt_end) = scan_inline_rust_lifetime_bytes(bytes, line_start, k) {
+                if lt_end <= tag_start {
+                    k = lt_end;
+                    continue;
+                }
+            }
+            active_quote = Some(b'\'');
         }
         k += 1;
     }
@@ -390,18 +512,35 @@ fn is_tag_enclosed_in_inline_quotes(
         let b = bytes[m];
         if esc_after {
             esc_after = false;
-        } else if b == b'\\' && q != b'`' {
+            m += 1;
+            continue;
+        }
+        if b == b'\\' && q != b'`' {
             esc_after = true;
-        } else if b == q {
-            if q == b'\'' {
-                let mid_word = m > tag_end
-                    && bytes[m - 1].is_ascii_alphanumeric()
-                    && bytes.get(m + 1).is_some_and(u8::is_ascii_alphanumeric);
-                if mid_word {
-                    m += 1;
+            m += 1;
+            continue;
+        }
+        if q == b'\'' && b == b'\'' {
+            if m > tag_end && !bytes[m - 1].is_ascii_alphanumeric() {
+                if let Some(lit_end) = scan_inline_char_literal_bytes(bytes, m) {
+                    m = lit_end;
+                    continue;
+                }
+                if let Some(lt_end) = scan_inline_rust_lifetime_bytes(bytes, tag_end, m) {
+                    m = lt_end;
                     continue;
                 }
             }
+            let followed_by_ident = bytes
+                .get(m + 1)
+                .is_some_and(|nb| nb.is_ascii_alphanumeric() || *nb == b'_');
+            let preceded_by_lt_or_amp = m > tag_end && matches!(bytes[m - 1], b'<' | b'&');
+            if followed_by_ident || preceded_by_lt_or_amp {
+                m += 1;
+                continue;
+            }
+            return true;
+        } else if b == q {
             return true;
         }
         m += 1;

@@ -8588,3 +8588,134 @@ fn devin_pr13_round2_multiline_expr_rhs_call_quoted_think_tail_and_brace_block_d
         "substantive >=18-byte call moved outside conditional block must NOT collide with quarantined block"
     );
 }
+
+#[test]
+fn devin_pr13_round3_newline_else_rhs_if_block_unclosed_raw_string_and_rust_lifetimes() {
+    use lunasense::{
+        is_unclosed_thinking_prefix, EpochFilter, GateConfig, GateDecision, LunasenseEngine,
+        SpanMeta, StigmergicBlackboard, DEFAULT_BAN_ANTI_ETA,
+    };
+
+    // --- Round-3 _0001: Newline & comments before `else` across cursor split ---
+    let mut bb_else = StigmergicBlackboard::new();
+    bb_else.quarantine_pattern(
+        "if ready_state(ctx) { send_packet(ctx); } else { close_stream(ctx); }",
+        2.5,
+    );
+    assert!(
+        bb_else.is_pattern_quarantined(
+            "if ready_state(ctx) {",
+            " send_packet(ctx); }\nelse { close_stream(ctx); }",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "newline before else must preserve full if..else compound block across cursor split"
+    );
+    assert!(
+        bb_else.is_pattern_quarantined(
+            "if ready_state(ctx) {\n    send_packet(ctx);\n}",
+            "\n// branch comment\n/* block\ncomment */\nelse\n{\n    close_stream(ctx);\n}",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "line/block comments and newlines around else must preserve full if..else block"
+    );
+    assert!(!bb_else.is_pattern_quarantined(
+        "if ready_state(ctx) {",
+        " send_packet(ctx); }\nclose_stream(ctx);",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+
+    // --- Round-3 _0002: Quarantined `if ... { ... } else { ... }` on assignment RHS, `return`, and call arg ---
+    let mut bb_rhs_if = StigmergicBlackboard::new();
+    bb_rhs_if.quarantine_pattern(
+        "if ready_state(ctx) { load_cached_packet(ctx) } else { load_fresh_packet(ctx) }",
+        2.5,
+    );
+    assert!(
+        bb_rhs_if.is_pattern_quarantined(
+            "let packet = if ready_state(ctx) {",
+            " load_cached_packet(ctx) } else { load_fresh_packet(ctx) };",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed if..else block on assignment RHS must match across cursor split"
+    );
+    assert!(
+        bb_rhs_if.is_pattern_quarantined(
+            "return if ready_state(ctx) {",
+            " load_cached_packet(ctx) }\nelse { load_fresh_packet(ctx) };",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed if..else block after return must match across cursor split"
+    );
+    assert!(
+        bb_rhs_if.is_pattern_quarantined(
+            "dispatch_frame(if ready_state(ctx) {",
+            " load_cached_packet(ctx) } else { load_fresh_packet(ctx) });",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "closed if..else block inside call argument parens must match across cursor split"
+    );
+    assert!(
+        bb_rhs_if.is_pattern_quarantined(
+            "",
+            "let packet = if ready_state(ctx) { load_cached_packet(ctx) } else { load_fresh_packet(ctx) };",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "standalone candidate with assignment RHS if..else block must also match"
+    );
+
+    // --- Round-3 _0003: Unclosed raw strings `r#"#` and `r"` must NOT execute candidate as code ---
+    let mut bb_raw = StigmergicBlackboard::new();
+    bb_raw.quarantine_pattern("broken_lookup(key);", 2.5);
+    assert!(
+        !bb_raw.is_pattern_quarantined("let docs = r#"#", " broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
+        "unclosed raw-hash string must treat continuation as string content, not executable code"
+    );
+    assert!(
+        !bb_raw.is_pattern_quarantined("let docs = r"", " broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
+        "unclosed plain raw string must treat continuation as string content, not executable code"
+    );
+    assert!(
+        !bb_raw.is_pattern_quarantined("let docs = br##"##", " broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
+        "unclosed raw byte string must treat continuation as string content"
+    );
+    assert!(
+        bb_raw.is_pattern_quarantined("let docs = r#"ok"#; ", "broken_lookup(key);", DEFAULT_BAN_ANTI_ETA),
+        "closed raw string must still quarantine subsequent executable code"
+    );
+
+    // --- Round-3 _0004: Rust lifetimes `'a`, `<'a>`, `&'a str` before and after `</think>` ---
+    let lifetime_after_think =
+        "<think>Use lifetime 'a.</think> fn borrow<'a>(value: &'a str) -> &'a str {";
+    assert!(
+        !is_unclosed_thinking_prefix(lifetime_after_think),
+        "Rust lifetimes 'a and <'a> / &'a str must not swallow real </think> tag"
+    );
+    let docs = [
+        (
+            "fn borrow<'a>(value: &'a str) -> &'a str { value }
+",
+            SpanMeta::active_verified(1),
+        ),
+        (
+            "fn borrow<'a>(value: &'a str) -> &'a str { value }
+",
+            SpanMeta::active_verified(2),
+        ),
+    ];
+    let engine = LunasenseEngine::from_texts(&docs, GateConfig::default());
+    let dec_lt = engine.draft_for_prefix(
+        "Implement borrow helper",
+        lifetime_after_think,
+        &EpochFilter::new(0),
+    );
+    assert!(
+        matches!(dec_lt, GateDecision::Fire { .. }),
+        "expected Fire after <think>Use lifetime 'a.</think> fn borrow<'a>..., got {dec_lt:?}"
+    );
+    assert!(!is_unclosed_thinking_prefix(
+        "<think>Check lifetime 'custom_lt in fn</think> let ch = 'x';"
+    ));
+    assert!(is_unclosed_thinking_prefix(
+        "<think>Ensure parser ignores '</think>' and '</think>'+'x' inside single quotes"
+    ));
+}

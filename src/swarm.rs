@@ -89,7 +89,7 @@ fn scan_rust_char_literal_end(raw: &str, pos: usize) -> Option<usize> {
     }
 }
 
-fn scan_rust_raw_string_end(raw: &str, pos: usize) -> Option<usize> {
+fn scan_rust_raw_string(raw: &str, pos: usize) -> Option<(usize, bool)> {
     let bytes = raw.as_bytes();
     if bytes.get(pos) != Some(&b'r') {
         return None;
@@ -122,12 +122,17 @@ fn scan_rust_raw_string_end(raw: &str, pos: usize) -> Option<usize> {
         if bytes[k] == b'"' {
             let close_end = k + 1 + n_hashes;
             if close_end <= bytes.len() && bytes[k + 1..close_end].iter().all(|&b| b == b'#') {
-                return Some(close_end);
+                return Some((close_end, true));
             }
         }
         k += 1;
     }
-    Some(bytes.len())
+    Some((bytes.len(), false))
+}
+
+#[inline]
+fn scan_rust_raw_string_end(raw: &str, pos: usize) -> Option<usize> {
+    scan_rust_raw_string(raw, pos).map(|(end, _)| end)
 }
 
 /// Peek past horizontal whitespace, newlines, and comments starting at `pos` to return the byte
@@ -259,21 +264,9 @@ fn ends_inside_comment_or_literal(src: &str) -> bool {
             continue;
         }
         if b == b'r' {
-            if let Some(raw_end) = scan_rust_raw_string_end(src, i) {
-                if raw_end >= bytes.len() {
-                    let mut j = i + 1;
-                    while j < bytes.len() && bytes[j] == b'#' {
-                        j += 1;
-                    }
-                    let n_hashes = j - (i + 1);
-                    let closed = raw_end >= i + 2 + 2 * n_hashes
-                        && bytes.get(raw_end - 1 - n_hashes) == Some(&b'"')
-                        && bytes[raw_end - n_hashes..raw_end]
-                            .iter()
-                            .all(|&x| x == b'#');
-                    if !closed {
-                        return true;
-                    }
+            if let Some((raw_end, closed)) = scan_rust_raw_string(src, i) {
+                if !closed {
+                    return true;
                 }
                 i = raw_end;
                 continue;
@@ -617,29 +610,58 @@ fn strip_line_comment_and_trailing_delim(raw: &str) -> String {
     trimmed
 }
 
-fn peek_is_else_keyword(src: &str, pos: usize) -> bool {
-    let Some(next_pos) = peek_next_executable_pos(src, pos) else {
-        return false;
-    };
+fn peek_else_keyword_pos(src: &str, pos: usize) -> Option<usize> {
+    let next_pos = peek_next_executable_pos(src, pos)?;
     let rest = &src[next_pos..];
     if !rest.starts_with("else") {
-        return false;
+        return None;
     }
-    rest.as_bytes()
+    let boundary_ok = rest
+        .as_bytes()
         .get(4)
-        .map_or(true, |&b| !is_ident_or_utf8_byte(b))
+        .map_or(true, |&b| !is_ident_or_utf8_byte(b));
+    if boundary_ok {
+        Some(next_pos)
+    } else {
+        None
+    }
 }
 
-/// Extract balanced `{ ... }` compound statements/blocks (at any nesting depth, joining `else` chains)
-/// whose closing `}` lands strictly past `min_end` (`end > min_end`).
+fn buf_ends_with_else_keyword(buf: &str) -> bool {
+    let trimmed = buf.trim_end();
+    if !trimmed.ends_with("else") {
+        return false;
+    }
+    let prefix_len = trimmed.len() - 4;
+    prefix_len == 0 || !is_ident_or_utf8_byte(trimmed.as_bytes()[prefix_len - 1])
+}
+
+/// Extract balanced `{ ... }` compound statements AND expression-position control-flow blocks
+/// (`if ... { ... } else { ... }`, `match ... { ... }`, `while`, `for`, `loop`, including on the RHS
+/// of `let x = if ...`, after `return`, or inside `(...)` / `[...]`) whose closing `}` (or trailing `;`)
+/// lands strictly past `min_end` (`end > min_end`).
 fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<String> {
     let bytes = src.as_bytes();
     let mut out: Vec<String> = Vec::new();
     let mut stmt_starts: Vec<Option<usize>> = vec![None];
+    let mut stmt_saw_brace: Vec<bool> = vec![false];
+    let mut cf_starts: Vec<Vec<(i32, i32, usize)>> = vec![Vec::new()];
+    let mut saved_delims: Vec<(i32, i32)> = Vec::new();
     let mut depth_bufs: Vec<String> = vec![String::new()];
     let mut paren_depth: i32 = 0;
     let mut bracket_depth: i32 = 0;
     let mut i = 0usize;
+
+    let should_keep_across_newline =
+        |buf: &str, src: &str, after_nl: usize, p_depth: i32, b_depth: i32| -> bool {
+            if p_depth != 0 || b_depth != 0 || buf_ends_with_else_keyword(buf) {
+                return true;
+            }
+            let next_is_brace_or_else = peek_next_executable_pos(src, after_nl).is_some_and(|p| {
+                src.as_bytes()[p] == b'{' || peek_else_keyword_pos(src, p).is_some()
+            });
+            next_is_brace_or_else || newline_continues_expression(buf, src, after_nl)
+        };
 
     while i < bytes.len() {
         let d = stmt_starts.len() - 1;
@@ -652,15 +674,13 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
             }
             if i < bytes.len() && bytes[i] == b'\n' {
                 i += 1;
-                let next_is_brace =
-                    peek_next_executable_pos(src, i).is_some_and(|p| bytes[p] == b'{');
-                if paren_depth == 0
-                    && bracket_depth == 0
-                    && !next_is_brace
-                    && !newline_continues_expression(&depth_bufs[d], src, i)
-                {
+                if !should_keep_across_newline(&depth_bufs[d], src, i, paren_depth, bracket_depth) {
                     stmt_starts[d] = None;
+                    stmt_saw_brace[d] = false;
+                    cf_starts[d].clear();
                     depth_bufs[d].clear();
+                } else if !depth_bufs[d].is_empty() && !depth_bufs[d].ends_with(' ') {
+                    depth_bufs[d].push(' ');
                 }
             }
             continue;
@@ -684,16 +704,22 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
                     i += 1;
                 }
             }
-            if cdepth == 0 && saw_nl {
-                let next_is_brace =
-                    peek_next_executable_pos(src, i).is_some_and(|p| bytes[p] == b'{');
-                if paren_depth == 0
-                    && bracket_depth == 0
-                    && !next_is_brace
-                    && !newline_continues_expression(&depth_bufs[d], src, i)
+            if cdepth == 0 {
+                if saw_nl
+                    && !should_keep_across_newline(
+                        &depth_bufs[d],
+                        src,
+                        i,
+                        paren_depth,
+                        bracket_depth,
+                    )
                 {
                     stmt_starts[d] = None;
+                    stmt_saw_brace[d] = false;
+                    cf_starts[d].clear();
                     depth_bufs[d].clear();
+                } else if !depth_bufs[d].is_empty() && !depth_bufs[d].ends_with(' ') {
+                    depth_bufs[d].push(' ');
                 }
             }
             continue;
@@ -753,6 +779,7 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
                 i += 1;
             }
             b')' => {
+                cf_starts[d].retain(|&(p, _, _)| p < paren_depth);
                 paren_depth = (paren_depth - 1).max(0);
                 depth_bufs[d].push(')');
                 i += 1;
@@ -766,12 +793,22 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
                 i += 1;
             }
             b']' => {
+                cf_starts[d].retain(|&(_, br, _)| br < bracket_depth);
                 bracket_depth = (bracket_depth - 1).max(0);
                 depth_bufs[d].push(']');
                 i += 1;
             }
             b';' if paren_depth == 0 && bracket_depth == 0 => {
+                if stmt_saw_brace[d] {
+                    if let Some(st) = stmt_starts[d] {
+                        if i > min_end {
+                            out.push(src[st..i].to_string());
+                        }
+                    }
+                }
                 stmt_starts[d] = None;
+                stmt_saw_brace[d] = false;
+                cf_starts[d].clear();
                 depth_bufs[d].clear();
                 i += 1;
             }
@@ -779,43 +816,76 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
                 if stmt_starts[d].is_none() {
                     stmt_starts[d] = Some(i);
                 }
+                stmt_saw_brace[d] = true;
                 depth_bufs[d].push('{');
+                saved_delims.push((paren_depth, bracket_depth));
                 stmt_starts.push(None);
+                stmt_saw_brace.push(false);
+                cf_starts.push(Vec::new());
                 depth_bufs.push(String::new());
                 paren_depth = 0;
                 bracket_depth = 0;
                 i += 1;
             }
             b'}' => {
-                paren_depth = 0;
-                bracket_depth = 0;
                 if stmt_starts.len() > 1 {
                     stmt_starts.pop();
+                    stmt_saw_brace.pop();
+                    cf_starts.pop();
                     depth_bufs.pop();
+                    let (restored_p, restored_b) = saved_delims.pop().unwrap_or((0, 0));
+                    paren_depth = restored_p;
+                    bracket_depth = restored_b;
                     let outer_d = stmt_starts.len() - 1;
                     depth_bufs[outer_d].push('}');
                     let end_pos = i + 1;
-                    if !peek_is_else_keyword(src, end_pos) {
-                        if let Some(st) = stmt_starts[outer_d].take() {
+                    if let Some(else_pos) = peek_else_keyword_pos(src, end_pos) {
+                        depth_bufs[outer_d].push_str(" else");
+                        i = else_pos + 4;
+                        continue;
+                    }
+                    let mut emitted_cf_start: Option<usize> = None;
+                    if cf_starts[outer_d]
+                        .last()
+                        .is_some_and(|&(p, br, _)| (p, br) == (paren_depth, bracket_depth))
+                    {
+                        if let Some((_, _, cf_st)) = cf_starts[outer_d].pop() {
+                            emitted_cf_start = Some(cf_st);
                             if end_pos > min_end {
+                                out.push(src[cf_st..end_pos].to_string());
+                            }
+                        }
+                    }
+                    if paren_depth == 0 && bracket_depth == 0 {
+                        let continues_postfix = peek_next_executable_pos(src, end_pos)
+                            .is_some_and(|np| has_leading_continuation_operator(&src[np..]));
+                        if let Some(st) = stmt_starts[outer_d] {
+                            if Some(st) != emitted_cf_start && end_pos > min_end {
                                 out.push(src[st..end_pos].to_string());
                             }
                         }
-                        depth_bufs[outer_d].clear();
+                        if !continues_postfix {
+                            let next_is_semi = peek_next_executable_pos(src, end_pos)
+                                .is_some_and(|np| bytes[np] == b';');
+                            if !next_is_semi {
+                                stmt_starts[outer_d] = None;
+                                stmt_saw_brace[outer_d] = false;
+                                depth_bufs[outer_d].clear();
+                            }
+                        }
                     }
+                } else {
+                    paren_depth = 0;
+                    bracket_depth = 0;
                 }
                 i += 1;
             }
             b'\n' | b'\r' => {
                 i += 1;
-                let next_is_brace =
-                    peek_next_executable_pos(src, i).is_some_and(|p| bytes[p] == b'{');
-                if paren_depth == 0
-                    && bracket_depth == 0
-                    && !next_is_brace
-                    && !newline_continues_expression(&depth_bufs[d], src, i)
-                {
+                if !should_keep_across_newline(&depth_bufs[d], src, i, paren_depth, bracket_depth) {
                     stmt_starts[d] = None;
+                    stmt_saw_brace[d] = false;
+                    cf_starts[d].clear();
                     depth_bufs[d].clear();
                 } else if !depth_bufs[d].is_empty() && !depth_bufs[d].ends_with(' ') {
                     depth_bufs[d].push(' ');
@@ -828,6 +898,29 @@ fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<Strin
                 i += 1;
             }
             _ => {
+                if is_ident_or_utf8_byte(b) {
+                    let tok_start = i;
+                    i += 1;
+                    while i < bytes.len() && is_ident_or_utf8_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let tok = &src[tok_start..i];
+                    if stmt_starts[d].is_none() {
+                        stmt_starts[d] = Some(tok_start);
+                    }
+                    let prev_non_ws = depth_bufs[d].trim_end().as_bytes().last().copied();
+                    let is_member_or_path = matches!(prev_non_ws, Some(b'.' | b':'));
+                    if !is_member_or_path
+                        && matches!(tok, "if" | "match" | "while" | "for" | "loop")
+                        && cf_starts[d]
+                            .last()
+                            .map_or(true, |&(p, br, _)| (p, br) != (paren_depth, bracket_depth))
+                    {
+                        cf_starts[d].push((paren_depth, bracket_depth, tok_start));
+                    }
+                    depth_bufs[d].push_str(tok);
+                    continue;
+                }
                 let ch = src[i..].chars().next().unwrap_or(' ');
                 let clen = ch.len_utf8();
                 if stmt_starts[d].is_none() {
@@ -863,11 +956,12 @@ fn is_single_closed_control_flow_block(snippet: &str) -> bool {
 }
 
 /// Extract top-level single-`=` assignment RHS (`lhs = rhs`, excluding `==`, `!=`, `<=`, `>=`, `=>`)
-/// outside strings/chars/parens/brackets so quarantined calls on an assignment RHS are detected too.
+/// outside strings/chars/parens/brackets/braces so quarantined calls or blocks on an assignment RHS are detected too.
 fn extract_top_level_assignment_rhs(clause: &str) -> Option<&str> {
     let bytes = clause.as_bytes();
     let mut paren = 0i32;
     let mut bracket = 0i32;
+    let mut brace = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -904,7 +998,9 @@ fn extract_top_level_assignment_rhs(clause: &str) -> Option<&str> {
             b')' => paren = (paren - 1).max(0),
             b'[' => bracket += 1,
             b']' => bracket = (bracket - 1).max(0),
-            b'=' if paren == 0 && bracket == 0 => {
+            b'{' => brace += 1,
+            b'}' => brace = (brace - 1).max(0),
+            b'=' if paren == 0 && bracket == 0 && brace == 0 => {
                 let prev = if i > 0 { bytes[i - 1] } else { 0 };
                 let next = bytes.get(i + 1).copied().unwrap_or(0);
                 let is_comp_or_arrow =
@@ -1386,7 +1482,8 @@ impl StigmergicBlackboard {
         }
         let mut max_eta = 0.0_f64;
 
-        let pfx_window = if prefix_text.len() > 8_192 {
+        let in_open_comment_or_lit = ends_inside_comment_or_literal(prefix_text);
+        let pfx_window = if prefix_text.len() > 8_192 && !in_open_comment_or_lit {
             let mut cut = prefix_text.len() - 8_192;
             while cut < prefix_text.len() && !prefix_text.is_char_boundary(cut) {
                 cut += 1;
@@ -1400,10 +1497,10 @@ impl StigmergicBlackboard {
             prefix_text
         };
 
-        // When cursor is NOT inside an open comment or string literal opened in `pfx_window`,
+        // When cursor is NOT inside an open comment or string/raw-string literal opened in `prefix_text`,
         // evaluate both the whole candidate fingerprint (preserving `{...}` block boundaries)
         // and each standalone executable clause starting in `candidate_text` (e.g. RHS call `broken_lookup(key);`).
-        if !ends_inside_comment_or_literal(pfx_window) {
+        if !in_open_comment_or_lit {
             if let Some(h) = normalize_code_pattern_hash(candidate_text) {
                 if let Some(&eta) = self.quarantined_patterns.get(&h) {
                     max_eta = max_eta.max(eta);
@@ -1450,6 +1547,13 @@ impl StigmergicBlackboard {
             if let Some(bh) = normalize_code_pattern_hash(&block) {
                 if let Some(&eta) = self.quarantined_patterns.get(&bh) {
                     max_eta = max_eta.max(eta);
+                }
+            }
+            if let Some(rhs) = extract_top_level_assignment_rhs(&block) {
+                if let Some(rh) = normalize_code_pattern_hash(rhs) {
+                    if let Some(&eta) = self.quarantined_patterns.get(&rh) {
+                        max_eta = max_eta.max(eta);
+                    }
                 }
             }
         }
