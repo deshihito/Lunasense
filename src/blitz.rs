@@ -1971,15 +1971,41 @@ fn check_closed_literal_span_for_recovery(
                     },
                 };
                 if unclosed_in_span {
+                    // Before rescuing an earlier `outer_agents[k]` (which could be a complete
+                    // illustrative `@replace` example preceding an abbreviated `@replace` example
+                    // inside the SAME closed comment/raw-string/quoted-string!), check whether
+                    // `last_agent..end` clearly terminates an outer literal rather than opening an
+                    // unterminated delimiter inside a real subsequent `last_agent`:
+                    let last_is_clean = is_clean_bridged_agent_section(last_slice);
+                    if !last_is_clean {
+                        let closes_outer_literal = match kind {
+                            StreamLiteralKind::BlockComment => {
+                                ends_with_outer_block_comment_close(&raw_stream[last_agent..end])
+                            }
+                            StreamLiteralKind::RawString => {
+                                let raw_prefix_has_hash = (bytes[p] == b'r'
+                                    && bytes.get(p + 1) == Some(&b'#'))
+                                    || ((bytes[p] == b'b' || bytes[p] == b'c')
+                                        && bytes.get(p + 2) == Some(&b'#'));
+                                raw_prefix_has_hash
+                                    || bytes.get(end.wrapping_sub(2)).copied() != Some(b'r')
+                            }
+                            StreamLiteralKind::QuotedString => {
+                                is_horizontal_line_start(bytes, end - 1)
+                                    || matches!(
+                                        bytes.get(end).copied(),
+                                        None | Some(
+                                            b';' | b',' | b')' | b']' | b'.' | b'\n' | b'\r'
+                                        )
+                                    )
+                            }
+                        };
+                        if closes_outer_literal {
+                            return Ok(());
+                        }
+                    }
                     if let Some(rescued) = find_first_clean_outer_agent(&outer_agents) {
                         return Err(rescued);
-                    }
-                    let after_end_trimmed = raw_stream[end..sec_end].trim_start();
-                    if after_end_trimmed.starts_with(';')
-                        || (kind == StreamLiteralKind::BlockComment
-                            && ends_with_outer_block_comment_close(&raw_stream[last_agent..end]))
-                    {
-                        return Ok(());
                     }
                     return Err(outer_agents[0]);
                 }
@@ -7974,6 +8000,50 @@ mod tests {
                 .map(|r| r.agent_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["broken", "good", "tail"]
+        );
+
+        // Round-8 (`a572c897_0002`): Closed comment / raw string / quoted string inside `broken`
+        // containing a complete `@replace` example followed by an example omitting `{`, plus a real `@agent good`:
+        let r8_blk = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    /*\n@agent ex_complete\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent ex_omitted_brace\n@replace src/lib.rs::other ...\n    */\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r8_blk = parse_luna_response_stream(r8_blk, "self").unwrap();
+        assert_eq!(
+            p_r8_blk
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r8_raw = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let doc = r#\"\n@agent ex_complete\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent ex_omitted_brace\n@replace src/lib.rs::other ...\n\"#\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r8_raw = parse_luna_response_stream(r8_raw, "self").unwrap();
+        assert_eq!(
+            p_r8_raw
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r8_str = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let doc = \"\n@agent ex_complete\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent ex_omitted_brace\n@replace src/lib.rs::other ...\n\"\n\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r8_str = parse_luna_response_stream(r8_str, "self").unwrap();
+        assert_eq!(
+            p_r8_str
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Conversely, `broken` (`"`) + `good1` (quote-free valid) + `broken_tail` (`let x = "unclosed_eof`)
+        // MUST still rescue `good1`!
+        let r8_bridge_broken_tail = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok {\npub fn ok() {\n    let x = \"unclosed_eof\n";
+        let p_r8_bbt = parse_luna_response_stream(r8_bridge_broken_tail, "self").unwrap();
+        assert_eq!(
+            p_r8_bbt
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
         );
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted
