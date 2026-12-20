@@ -1950,6 +1950,7 @@ struct PrefixCodeState {
     saw_any_code: bool,
     saw_directive: bool,
     unclosed_directive_brace: bool,
+    saw_tokens_after_directive_close: bool,
     code_brace_depth: usize,
     prev_non_ws: Option<u8>,
     last_non_ws: Option<u8>,
@@ -1998,6 +1999,8 @@ fn lex_prefix_before_closing_delim(
     let mut p = 0usize;
     let mut saw_any_code = false;
     let mut saw_directive = false;
+    let mut saw_closed_directive = false;
+    let mut saw_tokens_after_directive_close = false;
     let mut code_brace_depth = 0usize;
     let mut pending_directive_open = false;
     let mut directive_brace_depths: Vec<usize> = Vec::new();
@@ -2123,6 +2126,7 @@ fn lex_prefix_before_closing_delim(
         if b[p] == b'@' && is_stream_patch_directive_at(sub, p).is_some() {
             saw_directive = true;
             pending_directive_open = true;
+            saw_tokens_after_directive_close = false;
         }
         if b[p] == b'{' {
             code_brace_depth += 1;
@@ -2138,16 +2142,32 @@ fn lex_prefix_before_closing_delim(
             continue;
         }
         if b[p] == b'}' {
-            if directive_brace_depths.last() == Some(&code_brace_depth) {
+            let closed_outermost_dir = if directive_brace_depths.last() == Some(&code_brace_depth) {
                 directive_brace_depths.pop();
-            }
+                directive_brace_depths.is_empty()
+            } else {
+                false
+            };
             code_brace_depth = code_brace_depth.saturating_sub(1);
+            if closed_outermost_dir {
+                saw_closed_directive = true;
+                saw_tokens_after_directive_close = false;
+                saw_any_code = true;
+                prev_non_ws = last_non_ws;
+                last_non_ws = Some(b'}');
+                last_word_is_expr_kw = false;
+                p += 1;
+                continue;
+            }
             saw_any_code = true;
             prev_non_ws = last_non_ws;
             last_non_ws = Some(b'}');
             last_word_is_expr_kw = false;
             p += 1;
             continue;
+        }
+        if saw_closed_directive && directive_brace_depths.is_empty() && !pending_directive_open {
+            saw_tokens_after_directive_close = true;
         }
         if let Some((id_end, word, is_raw_ident)) = scan_rust_ident_token(sub, p) {
             let after_double_colon = last_non_ws == Some(b':') && prev_non_ws == Some(b':');
@@ -2180,6 +2200,7 @@ fn lex_prefix_before_closing_delim(
         saw_any_code,
         saw_directive,
         unclosed_directive_brace: !directive_brace_depths.is_empty(),
+        saw_tokens_after_directive_close,
         code_brace_depth,
         prev_non_ws,
         last_non_ws,
@@ -2238,7 +2259,7 @@ fn evaluate_string_close_in_code_state(
     raw_stream: &str,
     delim_pos: usize,
     end: usize,
-    _sec_end: usize,
+    outer_is_balanced: bool,
     is_hashed_raw: bool,
     st: &PrefixCodeState,
 ) -> bool {
@@ -2249,18 +2270,29 @@ fn evaluate_string_close_in_code_state(
     }
     let is_line_start = is_horizontal_line_start(bytes, delim_pos);
     let in_open_dir = st.unclosed_directive_brace;
+    let has_same_line_cont = has_rust_continuation_on_same_line(bytes, end);
     let is_single_colon = st.last_non_ws == Some(b':') && st.prev_non_ws != Some(b':');
-    let is_non_brace_expr_open = in_open_dir
-        && (st.last_word_is_expr_kw
-            || is_single_colon
-            || matches!(
-                st.last_non_ws,
-                Some(b'=' | b'(' | b'[' | b',' | b'>' | b'<' | b'+' | b'-' | b'*' | b'|' | b'&')
-            ));
+    let raw_expr_open = st.last_word_is_expr_kw
+        || is_single_colon
+        || matches!(
+            st.last_non_ws,
+            Some(b'=' | b'(' | b'[' | b',' | b'>' | b'<' | b'+' | b'-' | b'*' | b'|' | b'&')
+        );
+    let is_non_brace_expr_open =
+        (in_open_dir || (!outer_is_balanced && !has_same_line_cont)) && raw_expr_open;
 
     if matches!(post_byte, Some(b' ' | b'\t'))
         && !is_rest_of_line_blank(bytes, end)
-        && !has_rust_continuation_on_same_line(bytes, end)
+        && !has_same_line_cont
+    {
+        return false;
+    }
+
+    if is_line_start
+        && !outer_is_balanced
+        && !in_open_dir
+        && st.saw_tokens_after_directive_close
+        && !has_same_line_cont
     {
         return false;
     }
@@ -2287,10 +2319,9 @@ fn evaluate_string_close_in_code_state(
     }
 
     if is_line_start {
-        st.saw_directive
-            && (has_rust_continuation_on_same_line(bytes, end) || is_rest_of_line_blank(bytes, end))
+        st.saw_directive && (has_same_line_cont || is_rest_of_line_blank(bytes, end))
     } else if delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t') {
-        has_rust_continuation_on_same_line(bytes, end)
+        has_same_line_cont
     } else {
         !(in_open_dir && delim_pos > 0 && bytes[delim_pos - 1] == b'{' && st.code_brace_depth >= 1)
     }
@@ -2304,7 +2335,7 @@ fn span_closes_outer_literal(
     p: usize,
     end: usize,
     last_agent: usize,
-    sec_end: usize,
+    outer_is_balanced: bool,
     kind: StreamLiteralKind,
 ) -> bool {
     let bytes = raw_stream.as_bytes();
@@ -2351,7 +2382,7 @@ fn span_closes_outer_literal(
                     raw_stream,
                     delim_pos,
                     end,
-                    sec_end,
+                    outer_is_balanced,
                     hashes >= 1,
                     st,
                 ),
@@ -2373,7 +2404,12 @@ fn span_closes_outer_literal(
                 | PrefixLexOutcome::InLineComment { .. }
                 | PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
                 PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
-                    raw_stream, delim_pos, end, sec_end, false, st,
+                    raw_stream,
+                    delim_pos,
+                    end,
+                    outer_is_balanced,
+                    false,
+                    st,
                 ),
             }
         }
@@ -2491,7 +2527,14 @@ fn detect_bridged_agent_in_literal_span(
         }
     }
 
-    if !span_closes_outer_literal(raw_stream, p, end, last_agent, sec_end, kind) {
+    if !span_closes_outer_literal(
+        raw_stream,
+        p,
+        end,
+        last_agent,
+        outer_close_idx.is_some(),
+        kind,
+    ) {
         return Some(rescued_target);
     }
 
@@ -8779,6 +8822,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["broken", "good"]
         );
+
+        // Round-13 (`a770d202_0002`): Broken outer quote followed by valid `@agent good` with a
+        // supplementary heading (`Note:\n"`, `Note:"\n`, `補足:\n"`, `Notes\n"`) + lone quote MUST rescue `good`:
+        for note_tail in [
+            "Note:\n\"\n",
+            "Note:\n\"",
+            "Note:\"\n",
+            "補足:\n\"\n",
+            "Notes\n\"\n",
+            "Note:\n\"\nunclosed explanation\n",
+        ] {
+            let s_r13 = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{note_tail}"
+            );
+            let p_r13 = parse_luna_response_stream(&s_r13, "self").unwrap();
+            assert_eq!(
+                p_r13
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"],
+                "failed on note_tail={note_tail:?}"
+            );
+        }
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted
         assert!(!uses_only_pkg_meta_env_macros(
