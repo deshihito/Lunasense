@@ -8406,3 +8406,185 @@ fn devin_pr13_all_8_findings_augment_reload_sameline_dedup_suspect_closed_think_
     let _ = handle.join();
     let _ = std::fs::remove_file(&tmp_idx);
 }
+
+#[test]
+fn devin_pr13_round2_multiline_expr_rhs_call_quoted_think_tail_and_brace_block_distinction() {
+    use lunasense::{
+        is_unclosed_thinking_prefix, EpochFilter, GateConfig, GateDecision, LunasenseEngine,
+        SpanMeta, StigmergicBlackboard, DEFAULT_BAN_ANTI_ETA,
+    };
+
+    // --- Round-2 _0001: Multi-line assignment & method-chain quarantine vs single-line draft ---
+    let docs = [
+        (
+            "pub const CACHE_LIMIT: usize = 4096;\n",
+            SpanMeta::active_verified(1),
+        ),
+        (
+            "pub const CACHE_LIMIT: usize = 4096;\n",
+            SpanMeta::active_verified(2),
+        ),
+        (
+            "pub const ENTRY: usize = broken_lookup(key);\n",
+            SpanMeta::active_verified(3),
+        ),
+        (
+            "pub const ENTRY: usize = broken_lookup(key);\n",
+            SpanMeta::active_verified(4),
+        ),
+        (
+            "pub fn process(req: &str) -> bool { !req.is_empty() }\n",
+            SpanMeta::active_verified(5),
+        ),
+        (
+            "pub fn process(req: &str) -> bool { !req.is_empty() }\n",
+            SpanMeta::active_verified(6),
+        ),
+    ];
+    let engine = LunasenseEngine::from_texts(&docs, GateConfig::default());
+    let filter = EpochFilter::new(0);
+
+    let mut bb = StigmergicBlackboard::new();
+    // Register multi-line wrapped const declaration & method chain
+    bb.quarantine_pattern("pub const CACHE_LIMIT: usize =\n    4096;", 2.5);
+    bb.quarantine_pattern(
+        "client\n    .with_retry(3)\n    .dispatch_frame(payload);",
+        2.5,
+    );
+
+    // Must block single-line `pub const CACHE_LIMIT:` -> ` usize = 4096;`
+    let dec_const = engine.draft_for_prefix_with_blackboard(
+        "Define cache constant",
+        "pub const CACHE_LIMIT:",
+        &filter,
+        Some(&bb),
+    );
+    assert_eq!(
+        dec_const,
+        GateDecision::Passthrough {
+            reason: "suspect_pattern_quarantined"
+        }
+    );
+    assert!(bb.is_pattern_quarantined(
+        "let out = ",
+        "client.with_retry(3).dispatch_frame(payload);",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+    // And single-line registration must block multi-line candidate symmetrically
+    let mut bb_rev = StigmergicBlackboard::new();
+    bb_rev.quarantine_pattern("pub const CACHE_LIMIT: usize = 4096;", 2.5);
+    assert!(bb_rev.is_pattern_quarantined(
+        "pub const CACHE_LIMIT:",
+        " usize =\n    4096;",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+
+    // --- Round-2 _0002: Quarantined call `broken_lookup(key);` proposed on RHS of `pub const ENTRY: usize = ` ---
+    let mut bb_rhs = StigmergicBlackboard::new();
+    bb_rhs.quarantine_pattern("broken_lookup(key);", 2.5);
+    let dec_rhs = engine.draft_for_prefix_with_blackboard(
+        "Define entry constant",
+        "pub const ENTRY: usize = ",
+        &filter,
+        Some(&bb_rhs),
+    );
+    assert_eq!(
+        dec_rhs,
+        GateDecision::Passthrough {
+            reason: "suspect_pattern_quarantined"
+        }
+    );
+    // Must ALSO block when prefix stops earlier (`pub const ENTRY:`) and RHS contains `broken_lookup(key)`
+    let dec_rhs_early = engine.draft_for_prefix_with_blackboard(
+        "Define entry constant",
+        "pub const ENTRY:",
+        &filter,
+        Some(&bb_rhs),
+    );
+    assert_eq!(
+        dec_rhs_early,
+        GateDecision::Passthrough {
+            reason: "suspect_pattern_quarantined"
+        }
+    );
+    // Must NOT block when `prefix` opened a `//` comment or `"..."` string before `broken_lookup(key);`
+    assert!(!bb_rhs.is_pattern_quarantined(
+        "let safe = 1; // legacy ",
+        "broken_lookup(key);",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+    assert!(!bb_rhs.is_pattern_quarantined(
+        "let msg = \"legacy ",
+        "broken_lookup(key);\";",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+
+    // --- Round-2 _0003: Thinking body ending in `"ready"` before real `</think>` vs quoted `"</think>"` ---
+    let think_end_quote = "<think>Use \"ready\"</think>\npub fn process(";
+    assert!(
+        !is_unclosed_thinking_prefix(think_end_quote),
+        "closed quote at end of thinking body must not swallow real </think> tag"
+    );
+    let dec_after_quote_think =
+        engine.draft_for_prefix("Implement process", think_end_quote, &filter);
+    assert!(
+        matches!(dec_after_quote_think, GateDecision::Fire { .. }),
+        "expected Fire after <think>Use \"ready\"</think>, got {dec_after_quote_think:?}"
+    );
+    // Quoted `"</think>"` inside an open `<think>` block MUST remain open!
+    assert!(is_unclosed_thinking_prefix(
+        "<think>Ensure parser ignores \"</think>\" inside literals before finishing"
+    ));
+
+    // Contractions (`Don't`), possessives (`users'`), and nested `'"'` before `</think>` must ALSO close cleanly
+    assert!(!is_unclosed_thinking_prefix(
+        r#"<think>Don't panic over users' tokens or '"' chars</think> // it's fine, let q = "ok";"#
+    ));
+    assert!(is_unclosed_thinking_prefix(
+        "<think>Ignore '</think>' and `</think>` inside inline quotes"
+    ));
+
+    // Leading `&&` rustfmt multi-line condition continuation
+    let mut bb_and = StigmergicBlackboard::new();
+    bb_and.quarantine_pattern("if check_alpha(ctx)\n    && check_beta(ctx) {", 2.5);
+    assert!(bb_and.is_pattern_quarantined(
+        "",
+        "if check_alpha(ctx) && check_beta(ctx) {",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+
+    // --- Round-2 _0004: Preserving `{` and `}` block boundaries distinguishes `if ready { send(); close(); }`
+    //                    from fixed `if ready { send(); } close();` (including substantive >=18-byte calls & cursor splits)! ---
+    let mut bb_brace = StigmergicBlackboard::new();
+    bb_brace.quarantine_pattern("if ready { send(); close(); }", 2.5);
+    bb_brace.quarantine_pattern(
+        "if ready_state(ctx) { send_packet(ctx); close_stream(ctx); }",
+        2.5,
+    );
+    assert!(bb_brace.is_pattern_quarantined(
+        "",
+        "if ready { send(); close(); }",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+    assert!(bb_brace.is_pattern_quarantined(
+        "pub fn run(ctx: &Ctx) {\n    if ready_state(ctx) ",
+        "{ send_packet(ctx); close_stream(ctx); }\n}",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+    assert!(
+        !bb_brace.is_pattern_quarantined(
+            "",
+            "if ready { send(); } close();",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "moving close() outside conditional block changes brace semantics and must NOT match quarantined block"
+    );
+    assert!(
+        !bb_brace.is_pattern_quarantined(
+            "pub fn run(ctx: &Ctx) {\n    if ready_state(ctx) ",
+            "{ send_packet(ctx); } close_stream(ctx);\n}",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "substantive >=18-byte call moved outside conditional block must NOT collide with quarantined block"
+    );
+}

@@ -130,6 +130,187 @@ fn scan_rust_raw_string_end(raw: &str, pos: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
+/// Peek past horizontal whitespace, newlines, and comments starting at `pos` to return the byte
+/// index of the next executable token (`None` at EOF or unclosed comment).
+fn peek_next_executable_pos(src: &str, mut pos: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            pos += 2;
+            while pos < bytes.len() && depth > 0 {
+                if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                    depth += 1;
+                    pos += 2;
+                } else if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'/') {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            continue;
+        }
+        return Some(pos);
+    }
+    None
+}
+
+#[inline]
+fn is_trailing_continuation_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'=' | b'.'
+            | b','
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b':'
+            | b'<'
+            | b'?'
+    )
+}
+
+#[inline]
+fn has_leading_continuation_operator(rest: &str) -> bool {
+    let Some(&b0) = rest.as_bytes().first() else {
+        return false;
+    };
+    matches!(b0, b'.' | b'?' | b'=' | b'+' | b'/' | b'%' | b'|' | b'^')
+        || rest.starts_with("&&")
+        || rest.starts_with("!=")
+        || rest.starts_with("<=")
+        || rest.starts_with(">=")
+        || rest.starts_with("->")
+        || rest.starts_with("<<")
+        || rest.starts_with(">>")
+        || rest.starts_with("- ")
+        || rest.starts_with("* ")
+}
+
+fn newline_continues_expression(cur: &str, src: &str, after_nl_pos: usize) -> bool {
+    let trimmed = cur.trim_end();
+    let Some(&last_b) = trimmed.as_bytes().last() else {
+        return false;
+    };
+    if is_trailing_continuation_byte(last_b) || trimmed.ends_with("->") || trimmed.ends_with("=>") {
+        return true;
+    }
+    if let Some(next_pos) = peek_next_executable_pos(src, after_nl_pos) {
+        if has_leading_continuation_operator(&src[next_pos..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `src` ends inside an unclosed comment (`//` without newline, `/*` without `*/`)
+/// or unclosed string/raw-string/char literal.
+fn ends_inside_comment_or_literal(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i == bytes.len() {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return true;
+            }
+            continue;
+        }
+        if b == b'r' {
+            if let Some(raw_end) = scan_rust_raw_string_end(src, i) {
+                if raw_end >= bytes.len() {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    let n_hashes = j - (i + 1);
+                    let closed = raw_end >= i + 2 + 2 * n_hashes
+                        && bytes.get(raw_end - 1 - n_hashes) == Some(&b'"')
+                        && bytes[raw_end - n_hashes..raw_end]
+                            .iter()
+                            .all(|&x| x == b'#');
+                    if !closed {
+                        return true;
+                    }
+                }
+                i = raw_end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            i += 1;
+            let mut esc = false;
+            let mut closed = false;
+            while i < bytes.len() {
+                let qb = bytes[i];
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if qb == b'\\' {
+                    esc = true;
+                } else if qb == b'"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return true;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(lit_end) = scan_rust_char_literal_end(src, i) {
+                i = lit_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)> {
     let bytes = src.as_bytes();
     let mut out: Vec<(usize, usize, String)> = Vec::new();
@@ -165,9 +346,12 @@ fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)>
             }
             if i < bytes.len() && bytes[i] == b'\n' {
                 i += 1;
-                if paren_depth == 0 && bracket_depth == 0 {
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && !newline_continues_expression(&cur, src, i)
+                {
                     flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
-                } else if !cur.ends_with(' ') {
+                } else if !cur.is_empty() && !cur.ends_with(' ') {
                     cur.push(' ');
                 }
             }
@@ -193,7 +377,11 @@ fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)>
                 }
             }
             if depth == 0 {
-                if saw_nl && paren_depth == 0 && bracket_depth == 0 {
+                if saw_nl
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && !newline_continues_expression(&cur, src, i)
+                {
                     flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
                 } else if !cur.is_empty() && !cur.ends_with(' ') {
                     cur.push(' ');
@@ -293,12 +481,15 @@ fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)>
                 i += 1;
             }
             b'\n' | b'\r' => {
-                if paren_depth == 0 && bracket_depth == 0 {
+                i += 1;
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && !newline_continues_expression(&cur, src, i)
+                {
                     flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
                 } else if !cur.is_empty() && !cur.ends_with(' ') {
                     cur.push(' ');
                 }
-                i += 1;
             }
             ws if ws.is_ascii_whitespace() => {
                 if !cur.is_empty() && !cur.ends_with(' ') {
@@ -322,18 +513,422 @@ fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)>
     out
 }
 
+/// Strip `//` and nested `/* ... */` comments while preserving `{` and `}` block structure,
+/// removing only trailing `;` or an unmatched trailing `{` header opener (e.g. `if cond {`).
 fn strip_line_comment_and_trailing_delim(raw: &str) -> String {
-    let clauses = split_executable_clauses_with_spans(raw);
-    let mut joined = String::new();
-    for (idx, (_, _, c)) in clauses.iter().enumerate() {
-        if idx > 0 {
-            joined.push(';');
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut unclosed_open_braces: usize = 0;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
-        joined.push_str(c);
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if b == b'r' {
+            if let Some(raw_end) = scan_rust_raw_string_end(raw, i) {
+                out.push_str(&raw[i..raw_end]);
+                i = raw_end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            let start_q = i;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let qb = bytes[i];
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if qb == b'\\' {
+                    esc = true;
+                } else if qb == b'"' {
+                    break;
+                }
+            }
+            out.push_str(&raw[start_q..i]);
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(lit_end) = scan_rust_char_literal_end(raw, i) {
+                out.push_str(&raw[i..lit_end]);
+                i = lit_end;
+                continue;
+            }
+        }
+        if b == b'{' {
+            unclosed_open_braces += 1;
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            unclosed_open_braces = unclosed_open_braces.saturating_sub(1);
+            out.push('}');
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    joined
+
+    let mut trimmed = out.trim().to_string();
+    loop {
+        let s = trimmed.trim_end();
+        if let Some(rest) = s.strip_suffix(';') {
+            trimmed = rest.trim_end().to_string();
+            continue;
+        }
+        if unclosed_open_braces > 0 {
+            if let Some(rest) = s.strip_suffix('{') {
+                unclosed_open_braces -= 1;
+                trimmed = rest.trim_end().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    trimmed
 }
 
+fn peek_is_else_keyword(src: &str, pos: usize) -> bool {
+    let Some(next_pos) = peek_next_executable_pos(src, pos) else {
+        return false;
+    };
+    let rest = &src[next_pos..];
+    if !rest.starts_with("else") {
+        return false;
+    }
+    rest.as_bytes()
+        .get(4)
+        .map_or(true, |&b| !is_ident_or_utf8_byte(b))
+}
+
+/// Extract balanced `{ ... }` compound statements/blocks (at any nesting depth, joining `else` chains)
+/// whose closing `}` lands strictly past `min_end` (`end > min_end`).
+fn extract_balanced_blocks_touching_tail(src: &str, min_end: usize) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut stmt_starts: Vec<Option<usize>> = vec![None];
+    let mut depth_bufs: Vec<String> = vec![String::new()];
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let d = stmt_starts.len() - 1;
+        let b = bytes[i];
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+                let next_is_brace =
+                    peek_next_executable_pos(src, i).is_some_and(|p| bytes[p] == b'{');
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && !next_is_brace
+                    && !newline_continues_expression(&depth_bufs[d], src, i)
+                {
+                    stmt_starts[d] = None;
+                    depth_bufs[d].clear();
+                }
+            }
+            continue;
+        }
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut cdepth = 1usize;
+            let mut saw_nl = false;
+            i += 2;
+            while i < bytes.len() && cdepth > 0 {
+                if bytes[i] == b'\n' {
+                    saw_nl = true;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    cdepth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if cdepth == 0 && saw_nl {
+                let next_is_brace =
+                    peek_next_executable_pos(src, i).is_some_and(|p| bytes[p] == b'{');
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && !next_is_brace
+                    && !newline_continues_expression(&depth_bufs[d], src, i)
+                {
+                    stmt_starts[d] = None;
+                    depth_bufs[d].clear();
+                }
+            }
+            continue;
+        }
+
+        if b == b'r' {
+            if let Some(raw_end) = scan_rust_raw_string_end(src, i) {
+                if stmt_starts[d].is_none() {
+                    stmt_starts[d] = Some(i);
+                }
+                depth_bufs[d].push_str(&src[i..raw_end]);
+                i = raw_end;
+                continue;
+            }
+        }
+
+        if b == b'"' {
+            let start_q = i;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let qb = bytes[i];
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if qb == b'\\' {
+                    esc = true;
+                } else if qb == b'"' {
+                    break;
+                }
+            }
+            if stmt_starts[d].is_none() {
+                stmt_starts[d] = Some(start_q);
+            }
+            depth_bufs[d].push_str(&src[start_q..i]);
+            continue;
+        }
+
+        if b == b'\'' {
+            if let Some(lit_end) = scan_rust_char_literal_end(src, i) {
+                if stmt_starts[d].is_none() {
+                    stmt_starts[d] = Some(i);
+                }
+                depth_bufs[d].push_str(&src[i..lit_end]);
+                i = lit_end;
+                continue;
+            }
+        }
+
+        match b {
+            b'(' => {
+                if stmt_starts[d].is_none() {
+                    stmt_starts[d] = Some(i);
+                }
+                paren_depth += 1;
+                depth_bufs[d].push('(');
+                i += 1;
+            }
+            b')' => {
+                paren_depth = (paren_depth - 1).max(0);
+                depth_bufs[d].push(')');
+                i += 1;
+            }
+            b'[' => {
+                if stmt_starts[d].is_none() {
+                    stmt_starts[d] = Some(i);
+                }
+                bracket_depth += 1;
+                depth_bufs[d].push('[');
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = (bracket_depth - 1).max(0);
+                depth_bufs[d].push(']');
+                i += 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 => {
+                stmt_starts[d] = None;
+                depth_bufs[d].clear();
+                i += 1;
+            }
+            b'{' => {
+                if stmt_starts[d].is_none() {
+                    stmt_starts[d] = Some(i);
+                }
+                depth_bufs[d].push('{');
+                stmt_starts.push(None);
+                depth_bufs.push(String::new());
+                paren_depth = 0;
+                bracket_depth = 0;
+                i += 1;
+            }
+            b'}' => {
+                paren_depth = 0;
+                bracket_depth = 0;
+                if stmt_starts.len() > 1 {
+                    stmt_starts.pop();
+                    depth_bufs.pop();
+                    let outer_d = stmt_starts.len() - 1;
+                    depth_bufs[outer_d].push('}');
+                    let end_pos = i + 1;
+                    if !peek_is_else_keyword(src, end_pos) {
+                        if let Some(st) = stmt_starts[outer_d].take() {
+                            if end_pos > min_end {
+                                out.push(src[st..end_pos].to_string());
+                            }
+                        }
+                        depth_bufs[outer_d].clear();
+                    }
+                }
+                i += 1;
+            }
+            b'\n' | b'\r' => {
+                i += 1;
+                let next_is_brace =
+                    peek_next_executable_pos(src, i).is_some_and(|p| bytes[p] == b'{');
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && !next_is_brace
+                    && !newline_continues_expression(&depth_bufs[d], src, i)
+                {
+                    stmt_starts[d] = None;
+                    depth_bufs[d].clear();
+                } else if !depth_bufs[d].is_empty() && !depth_bufs[d].ends_with(' ') {
+                    depth_bufs[d].push(' ');
+                }
+            }
+            ws if ws.is_ascii_whitespace() => {
+                if !depth_bufs[d].is_empty() && !depth_bufs[d].ends_with(' ') {
+                    depth_bufs[d].push(' ');
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or(' ');
+                let clen = ch.len_utf8();
+                if stmt_starts[d].is_none() {
+                    stmt_starts[d] = Some(i);
+                }
+                depth_bufs[d].push(ch);
+                i += clen;
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `snippet` is a single closed control-flow block (`if`, `while`, `for`,
+/// `match`, `loop`) whose scoping braces define the pattern's semantics (so inner statements must
+/// not be quarantined independently of their enclosing block).
+fn is_single_closed_control_flow_block(snippet: &str) -> bool {
+    let cleaned = strip_line_comment_and_trailing_delim(snippet);
+    let s = cleaned.trim();
+    if !s.ends_with('}') {
+        return false;
+    }
+    let starts_cf = [
+        "if ", "if(", "while ", "while(", "for ", "match ", "loop ", "loop{",
+    ]
+    .iter()
+    .any(|kw| s.starts_with(kw));
+    if !starts_cf {
+        return false;
+    }
+    let blocks = extract_balanced_blocks_touching_tail(s, 0);
+    blocks.last().is_some_and(|b| b.trim() == s)
+}
+
+/// Extract top-level single-`=` assignment RHS (`lhs = rhs`, excluding `==`, `!=`, `<=`, `>=`, `=>`)
+/// outside strings/chars/parens/brackets so quarantined calls on an assignment RHS are detected too.
+fn extract_top_level_assignment_rhs(clause: &str) -> Option<&str> {
+    let bytes = clause.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'r' {
+            if let Some(raw_end) = scan_rust_raw_string_end(clause, i) {
+                i = raw_end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let qb = bytes[i];
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if qb == b'\\' {
+                    esc = true;
+                } else if qb == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(lit_end) = scan_rust_char_literal_end(clause, i) {
+                i = lit_end;
+                continue;
+            }
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'=' if paren == 0 && bracket == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = bytes.get(i + 1).copied().unwrap_or(0);
+                let is_comp_or_arrow =
+                    matches!(prev, b'=' | b'!' | b'<' | b'>') || matches!(next, b'=' | b'>');
+                if !is_comp_or_arrow {
+                    let rhs = clause[i + 1..].trim();
+                    if !rhs.is_empty() {
+                        return Some(rhs);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Compute a whitespace- and trailing-delimiter-invariant `64`-bit FNV-1a fingerprint for a
+/// non-trivial code clause.
+///
+/// Returns `None` for comments, import/attribute headers, or trivial snippets (`< 12` canonical
+/// non-whitespace bytes or fewer than `2` identifier/literal runs) so short boilerplate tokens
+/// such as `else {` or `Ok(())` can never over-quarantine unrelated code.
 fn is_import_or_attr_header(trimmed: &str) -> bool {
     trimmed.starts_with("use ")
         || trimmed.starts_with("pub use ")
@@ -343,12 +938,6 @@ fn is_import_or_attr_header(trimmed: &str) -> bool {
         || trimmed.starts_with("#![")
 }
 
-/// Compute a whitespace- and trailing-delimiter-invariant `64`-bit FNV-1a fingerprint for a
-/// non-trivial code clause (`0` heap allocations for single-line clauses).
-///
-/// Returns `None` for comments, import/attribute headers, or trivial snippets (`< 12` canonical
-/// non-whitespace bytes or fewer than `2` identifier/literal runs) so short boilerplate tokens
-/// such as `else {` or `Ok(())` can never over-quarantine unrelated code.
 pub fn normalize_code_pattern_hash(snippet: &str) -> Option<u64> {
     let cleaned_owned = strip_line_comment_and_trailing_delim(snippet);
     let cleaned = cleaned_owned.as_str();
@@ -723,8 +1312,14 @@ impl StigmergicBlackboard {
             }
         };
 
-        if clauses.len() == 1 {
-            if let Some(h) = normalize_code_pattern_hash(&clauses[0].2) {
+        if is_single_closed_control_flow_block(pattern_snippet) {
+            if let Some(whole_h) = normalize_code_pattern_hash(pattern_snippet) {
+                push_unique(whole_h);
+            }
+        } else if clauses.len() == 1 {
+            if let Some(whole_h) = normalize_code_pattern_hash(pattern_snippet) {
+                push_unique(whole_h);
+            } else if let Some(h) = normalize_code_pattern_hash(&clauses[0].2) {
                 push_unique(h);
             }
         } else {
@@ -791,15 +1386,6 @@ impl StigmergicBlackboard {
         }
         let mut max_eta = 0.0_f64;
 
-        let cand_clauses = split_executable_clauses_with_spans(candidate_text);
-        if cand_clauses.len() > 1 {
-            if let Some(h) = normalize_code_pattern_hash(candidate_text) {
-                if let Some(&eta) = self.quarantined_patterns.get(&h) {
-                    max_eta = max_eta.max(eta);
-                }
-            }
-        }
-
         let pfx_window = if prefix_text.len() > 8_192 {
             let mut cut = prefix_text.len() - 8_192;
             while cut < prefix_text.len() && !prefix_text.is_char_boundary(cut) {
@@ -814,6 +1400,31 @@ impl StigmergicBlackboard {
             prefix_text
         };
 
+        // When cursor is NOT inside an open comment or string literal opened in `pfx_window`,
+        // evaluate both the whole candidate fingerprint (preserving `{...}` block boundaries)
+        // and each standalone executable clause starting in `candidate_text` (e.g. RHS call `broken_lookup(key);`).
+        if !ends_inside_comment_or_literal(pfx_window) {
+            if let Some(h) = normalize_code_pattern_hash(candidate_text) {
+                if let Some(&eta) = self.quarantined_patterns.get(&h) {
+                    max_eta = max_eta.max(eta);
+                }
+            }
+            for (_, _, cand_clause) in split_executable_clauses_with_spans(candidate_text) {
+                if let Some(ch) = normalize_code_pattern_hash(&cand_clause) {
+                    if let Some(&eta) = self.quarantined_patterns.get(&ch) {
+                        max_eta = max_eta.max(eta);
+                    }
+                }
+                if let Some(rhs) = extract_top_level_assignment_rhs(&cand_clause) {
+                    if let Some(rh) = normalize_code_pattern_hash(rhs) {
+                        if let Some(&eta) = self.quarantined_patterns.get(&rh) {
+                            max_eta = max_eta.max(eta);
+                        }
+                    }
+                }
+            }
+        }
+
         let pfx_len = pfx_window.len();
         let mut combined = String::with_capacity(pfx_len + candidate_text.len());
         combined.push_str(pfx_window);
@@ -825,6 +1436,20 @@ impl StigmergicBlackboard {
                     if let Some(&eta) = self.quarantined_patterns.get(&ch) {
                         max_eta = max_eta.max(eta);
                     }
+                }
+                if let Some(rhs) = extract_top_level_assignment_rhs(&clause) {
+                    if let Some(rh) = normalize_code_pattern_hash(rhs) {
+                        if let Some(&eta) = self.quarantined_patterns.get(&rh) {
+                            max_eta = max_eta.max(eta);
+                        }
+                    }
+                }
+            }
+        }
+        for block in extract_balanced_blocks_touching_tail(&combined, pfx_len) {
+            if let Some(bh) = normalize_code_pattern_hash(&block) {
+                if let Some(&eta) = self.quarantined_patterns.get(&bh) {
+                    max_eta = max_eta.max(eta);
                 }
             }
         }

@@ -347,18 +347,85 @@ fn match_ascii_tag_at(bytes: &[u8], pos: usize, tag_lower: &[u8]) -> Option<usiz
 /// Once an open `<think>` block is closed by `</think>` / `</thinking>`, `active_segment_start_byte`
 /// advances strictly past that closing tag so words inside finished thinking blocks never leak into
 /// post-thinking code emission pivot checks.
+/// Returns `true` when the tag `bytes[tag_start..tag_end]` lies inside a closed inline quote pair
+/// (`"..."`, `'...'`, or `` `...` ``) on the same line (e.g. `"</think>"` or `"ignore </think> tag"`),
+/// while returning `false` when preceding quotes closed before `tag_start` (e.g. `<think>Use "ready"</think>`),
+/// enclosed another quote character (`'"'`), or were English apostrophes (`Don't`, `users'`).
+fn is_tag_enclosed_in_inline_quotes(
+    bytes: &[u8],
+    line_start: usize,
+    tag_start: usize,
+    tag_end: usize,
+) -> bool {
+    let mut active_quote: Option<u8> = None;
+    let mut esc = false;
+    let mut k = line_start;
+    while k < tag_start {
+        let b = bytes[k];
+        if let Some(q) = active_quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' && q != b'`' {
+                esc = true;
+            } else if b == q {
+                active_quote = None;
+            }
+        } else if b == b'"' || b == b'`' {
+            active_quote = Some(b);
+        } else if b == b'\'' {
+            let prev_is_alnum = k > line_start && bytes[k - 1].is_ascii_alphanumeric();
+            if !prev_is_alnum {
+                active_quote = Some(b'\'');
+            }
+        }
+        k += 1;
+    }
+
+    let Some(q) = active_quote else {
+        return false;
+    };
+    let mut m = tag_end;
+    let mut esc_after = false;
+    while m < bytes.len() && bytes[m] != b'\n' && bytes[m] != b'\r' {
+        let b = bytes[m];
+        if esc_after {
+            esc_after = false;
+        } else if b == b'\\' && q != b'`' {
+            esc_after = true;
+        } else if b == q {
+            if q == b'\'' {
+                let mid_word = m > tag_end
+                    && bytes[m - 1].is_ascii_alphanumeric()
+                    && bytes.get(m + 1).is_some_and(u8::is_ascii_alphanumeric);
+                if mid_word {
+                    m += 1;
+                    continue;
+                }
+            }
+            return true;
+        }
+        m += 1;
+    }
+    false
+}
+
 fn thinking_tag_state(prefix_text: &str) -> (bool, usize) {
     let bytes = prefix_text.as_bytes();
     let mut in_think = false;
     let mut active_start = 0usize;
+    let mut line_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            line_start = i + 1;
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'<' {
-            let quoted_literal = i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'');
-            if !quoted_literal {
-                if let Some(end) = match_ascii_tag_at(bytes, i, b"</thinking>")
-                    .or_else(|| match_ascii_tag_at(bytes, i, b"</think>"))
-                {
+            if let Some(end) = match_ascii_tag_at(bytes, i, b"</thinking>")
+                .or_else(|| match_ascii_tag_at(bytes, i, b"</think>"))
+            {
+                if !is_tag_enclosed_in_inline_quotes(bytes, line_start, i, end) {
                     in_think = false;
                     active_start = end;
                     i = end;
@@ -371,6 +438,7 @@ fn thinking_tag_state(prefix_text: &str) -> (bool, usize) {
                 {
                     in_think = true;
                     active_start = end;
+                    line_start = end;
                     i = end;
                     continue;
                 }
