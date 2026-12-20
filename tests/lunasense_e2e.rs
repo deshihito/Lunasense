@@ -5238,27 +5238,41 @@ fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git
         "shared blitz_cargo_target/debug must be populated"
     );
 
-    // Verify vendored `ext_math` fingerprint remains intact during subsequent runs!
-    let has_ext_fp = |root: &std::path::Path| -> bool {
-        let legacy = root.join("debug/.fingerprint");
-        if let Ok(rd) = std::fs::read_dir(&legacy) {
-            if rd
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("ext_math-"))
-            {
-                return true;
+    // Verify vendored `ext_math` fingerprint exists AND capture all `invoked.timestamp` mtimes
+    // to prove `ext_math` is NOT recompiled across consecutive healthy warm runs!
+    let ext_fp_all_mtimes =
+        |root: &std::path::Path| -> std::collections::BTreeMap<String, std::time::SystemTime> {
+            let mut out = std::collections::BTreeMap::new();
+            let legacy = root.join("debug/.fingerprint");
+            if let Ok(rd) = std::fs::read_dir(&legacy) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("ext_math-") {
+                        if let Ok(mt) = std::fs::metadata(e.path().join("invoked.timestamp"))
+                            .and_then(|m| m.modified())
+                        {
+                            out.insert(format!("legacy:{name}"), mt);
+                        }
+                    }
+                }
             }
-        }
-        let modern = root.join("debug/build/ext_math");
-        if let Ok(rd) = std::fs::read_dir(&modern) {
-            if rd.flatten().any(|e| e.path().join("fingerprint").is_dir()) {
-                return true;
+            let modern = root.join("debug/build/ext_math");
+            if let Ok(rd) = std::fs::read_dir(&modern) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if let Ok(mt) =
+                        std::fs::metadata(e.path().join("fingerprint/invoked.timestamp"))
+                            .and_then(|m| m.modified())
+                    {
+                        out.insert(format!("modern:{name}"), mt);
+                    }
+                }
             }
-        }
-        false
-    };
+            out
+        };
+    let run1_ext_mtimes = ext_fp_all_mtimes(&ctarget);
     assert!(
-        has_ext_fp(&ctarget),
+        !run1_ext_mtimes.is_empty(),
         "vendored dependency ext_math fingerprint must exist after run 1"
     );
 
@@ -5282,8 +5296,34 @@ fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git
         "expected 100644 on new file src/extra.txt, got: {ls_modes}"
     );
 
-    // 2. Immediate broken edit of identical length (`"x"` vs `11` padded) MUST be rejected by
-    //    `cargo-check-offline` even when executed within the same filesystem timestamp tick!
+    // 1b. Consecutive healthy warm run MUST NOT recompile `ext_math` even when `.cargo/config.toml` is committed!
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let r1_warm = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1_warm".to_string(),
+            raw_text: "@replace src/m1.rs::v1 {\npub fn v1() -> i32 {\n    12\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("batch 1b warm".to_string()),
+        },
+    )
+    .expect("consecutive healthy warm run should succeed");
+    assert!(r1_warm.ok);
+    assert_eq!(
+        ext_fp_all_mtimes(&ctarget),
+        run1_ext_mtimes,
+        "vendored dependency ext_math must NOT be recompiled across consecutive healthy warm runs"
+    );
+
+    // 2. Immediate broken edit of identical length MUST be rejected by `cargo-check-offline`
+    //    even when executed within the same filesystem timestamp tick!
     let bad_res = lunasense::run_blitz(
         &dir,
         &[lunasense::BlitzResponseInput {
@@ -5304,12 +5344,14 @@ fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git
         bad_res.is_err(),
         "stale mtime collision must NEVER allow broken code to pass cargo-check-offline"
     );
-    assert!(
-        has_ext_fp(&ctarget),
-        "vendored dependency ext_math fingerprint must remain cached across local fingerprint invalidation"
+    assert_eq!(
+        ext_fp_all_mtimes(&ctarget),
+        run1_ext_mtimes,
+        "vendored dependency ext_math must NOT be recompiled during failed local run"
     );
 
-    // 3. Second valid warm run reuses cached `ext_math` + incremental cache cleanly.
+    // 3. Subsequent `cargo test --offline` run re-verifies cleanly after failed run, and the next
+    //    consecutive `cargo test --offline` run keeps `ext_math` 100% cached without recompiling!
     let r2 = lunasense::run_blitz(
         &dir,
         &[lunasense::BlitzResponseInput {
@@ -5326,9 +5368,35 @@ fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git
             commit_message: Some("batch 2 warm".to_string()),
         },
     )
-    .expect("warm run 2 with cargo test --offline should succeed");
+    .expect("run 2 with cargo test --offline should succeed");
     assert!(r2.ok);
-    assert!(has_ext_fp(&ctarget));
+    let r2_ext_mtimes = ext_fp_all_mtimes(&ctarget);
+    assert!(!r2_ext_mtimes.is_empty());
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let r3 = lunasense::run_blitz(
+        &dir,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_ok3".to_string(),
+            raw_text: "@replace src/m1.rs::v1 {\npub fn v1() -> i32 {\n    100\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: Some("cargo test --offline --quiet".to_string()),
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("batch 3 warm test".to_string()),
+        },
+    )
+    .expect("warm run 3 with cargo test --offline should succeed");
+    assert!(r3.ok);
+    assert_eq!(
+        ext_fp_all_mtimes(&ctarget),
+        r2_ext_mtimes,
+        "vendored dependency ext_math must NOT be recompiled on consecutive warm cargo test run"
+    );
 
     // 4. Patching a `120000` symlink must be rejected cleanly instead of replacing the symlink with a file.
     #[cfg(unix)]
@@ -5873,10 +5941,117 @@ fn blitz_preserves_caller_cargo_target_dir_and_seeded_host_deps_for_custom_verif
         foreign_bin.is_file(),
         "caller's pre-existing CARGO_TARGET_DIR/debug/deps artifacts must NEVER be deleted by blitz"
     );
-    assert!(
-        caller_tgt.join("lunasense_blitz_target").is_dir(),
-        "blitz must isolate its managed cache inside <CARGO_TARGET_DIR>/lunasense_blitz_target"
+    let find_blitz_subdirs = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with("lunasense_blitz_"))
+            })
+            .collect()
+    };
+    let subdirs_1 = find_blitz_subdirs(&caller_tgt);
+    assert_eq!(
+        subdirs_1.len(),
+        1,
+        "blitz must create one per-repo lunasense_blitz_<hash> directory inside CARGO_TARGET_DIR"
     );
+
+    // Second distinct repository sharing the SAME `CARGO_TARGET_DIR` must get a distinct per-repo cache dir!
+    let repo_b = base.join("repo_b");
+    std::fs::create_dir_all(repo_b.join("src")).unwrap();
+    std::fs::write(
+        repo_b.join("Cargo.toml"),
+        "[package]\nname = \"repo_b_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_b.join("src/lib.rs"),
+        "pub fn val() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@lunasense.local"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init b"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_b)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let cli_out_b = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_tgt)
+        .args([
+            "blitz",
+            "--repo",
+            repo_b.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--no-partial",
+            "--response",
+            &format!("w_cli={}", resp_file.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_out_b.status.success());
+    let subdirs_2 = find_blitz_subdirs(&caller_tgt);
+    assert_eq!(
+        subdirs_2.len(),
+        2,
+        "distinct repositories sharing CARGO_TARGET_DIR must get separate per-git-dir caches"
+    );
+    assert!(
+        subdirs_1[0].join("debug").is_dir(),
+        "repo A's cache must remain intact after repo B runs with the same CARGO_TARGET_DIR"
+    );
+
+    // If a cache directory path is replaced with a symlink to an external build directory, Blitz
+    // must reject the symlink without deleting external artifacts and fall back cleanly!
+    #[cfg(unix)]
+    {
+        let victim_build = base.join("external_victim_build");
+        std::fs::create_dir_all(victim_build.join("debug/deps")).unwrap();
+        let victim_file = victim_build.join("debug/deps/must_survive.rlib");
+        std::fs::write(&victim_file, b"precious").unwrap();
+
+        std::fs::remove_dir_all(&subdirs_1[0]).unwrap();
+        std::os::unix::fs::symlink(&victim_build, &subdirs_1[0]).unwrap();
+        let resp_file2 = base.join("patch2.luna");
+        std::fs::write(
+            &resp_file2,
+            "@replace src/lib.rs::val {\npub fn val() -> i32 {\n    4\n}\n}\n",
+        )
+        .unwrap();
+        let cli_sym_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
+            .env("CARGO_TARGET_DIR", &caller_tgt)
+            .args([
+                "blitz",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--no-fast-rmeta",
+                "--no-partial",
+                "--response",
+                &format!("w_cli={}", resp_file2.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli_sym_out.status.success(),
+            "blitz should fall back to local cleanroom target when cache dir is a symlink"
+        );
+        assert!(
+            victim_file.is_file(),
+            "symlinked cache target must NEVER have its files deleted by blitz"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

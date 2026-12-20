@@ -2145,82 +2145,202 @@ fn compute_dir_tree_sha256(root: &Path) -> Result<String, ()> {
     Ok(hasher.finish_hex())
 }
 
-fn config_file_has_source_replacement(path: &Path) -> bool {
-    let Ok(txt) = fs::read_to_string(path) else {
-        return true;
-    };
-    for line in txt.lines() {
-        let cleaned = strip_toml_unquoted_comment(line)
-            .trim()
-            .to_ascii_lowercase();
-        if cleaned.is_empty() {
-            continue;
-        }
-        if cleaned.starts_with("[source")
-            || cleaned.starts_with("source.")
-            || cleaned.starts_with("replace-with")
-            || cleaned.starts_with("local-registry")
-            || cleaned.starts_with("directory")
-        {
-            return true;
-        }
-    }
-    false
+#[derive(Default)]
+struct MergedCargoSourceDef {
+    replace_with: Option<String>,
+    directory: Option<(String, PathBuf)>,
+    has_other_backing: bool,
 }
 
-/// Returns `true` if a `.cargo/config*` inside `cleanroom_dir` configures any `directory` or
-/// `local-registry` path that escapes `cleanroom_dir` (or cannot be parsed as a clean relative
-/// sub-path inside `cleanroom_dir`).
-fn in_cleanroom_config_has_external_source_dir(config_path: &Path, cleanroom_dir: &Path) -> bool {
-    let Ok(txt) = fs::read_to_string(config_path) else {
-        return true;
+fn parse_source_section_name(inner: &str) -> Result<Option<String>, ()> {
+    let Some(rest) = inner.strip_prefix("source.") else {
+        return Ok(None);
     };
-    let base_dir = config_path
-        .parent()
-        .and_then(|p| {
-            if p.file_name().is_some_and(|n| n == ".cargo") {
-                p.parent()
-            } else {
-                Some(p)
-            }
-        })
-        .unwrap_or(cleanroom_dir);
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err(());
+    }
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let parsed = parse_toml_string_value(rest).ok_or(())?;
+        if parsed.is_empty() {
+            return Err(());
+        }
+        return Ok(Some(parsed));
+    }
+    if rest.contains('.') || rest.contains(char::is_whitespace) {
+        return Err(());
+    }
+    Ok(Some(rest.to_string()))
+}
+
+/// Merge a single `.cargo/config*` file into `merged` using Cargo's closest-wins rule (`defining_root`
+/// is the parent of `.cargo`, or `$HOME` for `$CARGO_HOME/config*`). Returns `Err(())` on any
+/// ambiguous, multi-line, `paths = [...]`, or `[patch]` config construct so callers fail closed.
+fn merge_cargo_config_sources_closest_wins(
+    config_path: &Path,
+    defining_root: &Path,
+    merged: &mut BTreeMap<String, MergedCargoSourceDef>,
+) -> Result<(), ()> {
+    let txt = fs::read_to_string(config_path).map_err(|_| ())?;
+    if txt.contains("\"\"\"") || txt.contains("'''") {
+        return Err(());
+    }
+    let mut current_source: Option<String> = None;
+    let mut in_other_section = false;
 
     for line in txt.lines() {
         let cleaned = strip_toml_unquoted_comment(line).trim();
-        if cleaned.is_empty() || cleaned.starts_with('[') {
+        if cleaned.is_empty() {
             continue;
         }
+        if cleaned.starts_with('[') {
+            if cleaned.starts_with("[[") {
+                let lower = cleaned.to_ascii_lowercase();
+                if lower.contains("source") || lower.contains("patch") || lower.contains("replace")
+                {
+                    return Err(());
+                }
+                current_source = None;
+                in_other_section = true;
+                continue;
+            }
+            let inner = cleaned
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or(())?
+                .trim();
+            let lower_inner = inner.to_ascii_lowercase();
+            if lower_inner == "patch"
+                || lower_inner.starts_with("patch.")
+                || lower_inner == "replace"
+                || lower_inner.starts_with("replace.")
+            {
+                return Err(());
+            }
+            if let Some(src_name) = parse_source_section_name(inner)? {
+                merged.entry(src_name.clone()).or_default();
+                current_source = Some(src_name);
+                in_other_section = false;
+            } else if lower_inner == "source" {
+                return Err(());
+            } else {
+                current_source = None;
+                in_other_section = true;
+            }
+            continue;
+        }
+
         let Some((k, val)) = cleaned.split_once('=') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
-        if key == "directory"
-            || key.ends_with(".directory")
-            || key == "local-registry"
-            || key.ends_with(".local-registry")
-        {
-            let Some(raw_dir) = parse_toml_string_value(val) else {
-                return true;
-            };
-            let rel_p = Path::new(&raw_dir);
-            if rel_p.is_absolute() {
-                return true;
-            }
-            let mut resolved = base_dir.to_path_buf();
-            for comp in rel_p.components() {
-                match comp {
-                    std::path::Component::Normal(seg) => resolved.push(seg),
-                    std::path::Component::CurDir => {}
-                    _ => return true,
+        let key = k.trim();
+        let key_lower = key.to_ascii_lowercase();
+
+        if let Some(ref src_name) = current_source {
+            let entry = merged.entry(src_name.clone()).or_default();
+            match key_lower.as_str() {
+                "replace-with" => {
+                    let v = parse_toml_string_value(val).ok_or(())?;
+                    if entry.replace_with.is_none() {
+                        entry.replace_with = Some(v);
+                    }
                 }
+                "directory" => {
+                    let v = parse_toml_string_value(val).ok_or(())?;
+                    if entry.directory.is_none() {
+                        entry.directory = Some((v, defining_root.to_path_buf()));
+                    }
+                }
+                "registry" | "local-registry" | "git" | "branch" | "tag" | "rev" => {
+                    let _ = parse_toml_string_value(val).ok_or(())?;
+                    entry.has_other_backing = true;
+                }
+                _ => return Err(()),
             }
-            if !resolved.starts_with(cleanroom_dir) {
-                return true;
+        } else {
+            if !in_other_section && key_lower == "paths" {
+                return Err(());
+            }
+            if key_lower.starts_with("source.")
+                || key_lower == "source"
+                || key_lower.starts_with("patch.")
+                || key_lower == "patch"
+                || key_lower.starts_with("replace.")
+            {
+                return Err(());
             }
         }
     }
-    false
+    Ok(())
+}
+
+/// Evaluate merged Cargo `[source.*]` definitions, returning:
+/// `(has_any_source_override, has_external_or_unverified_source, active_in_cleanroom_vendor_roots)`.
+fn evaluate_merged_cargo_sources(
+    merged: &BTreeMap<String, MergedCargoSourceDef>,
+    cleanroom_dir: &Path,
+) -> (bool, bool, BTreeSet<String>) {
+    if merged.is_empty() {
+        return (false, false, BTreeSet::new());
+    }
+    let mut vendor_roots = BTreeSet::new();
+    for def in merged.values() {
+        if def.has_other_backing {
+            return (true, true, BTreeSet::new());
+        }
+        if let Some(ref target_name) = def.replace_with {
+            let Some(target_def) = merged.get(target_name) else {
+                return (true, true, BTreeSet::new());
+            };
+            if target_def.replace_with.is_some() || target_def.has_other_backing {
+                return (true, true, BTreeSet::new());
+            }
+            let Some((ref raw_dir, ref def_root)) = target_def.directory else {
+                return (true, true, BTreeSet::new());
+            };
+            let rel_p = Path::new(raw_dir);
+            let resolved = if rel_p.is_absolute() {
+                let mut norm = PathBuf::new();
+                for comp in rel_p.components() {
+                    match comp {
+                        std::path::Component::Prefix(p) => norm.push(p.as_os_str()),
+                        std::path::Component::RootDir => norm.push(comp.as_os_str()),
+                        std::path::Component::Normal(seg) => norm.push(seg),
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => return (true, true, BTreeSet::new()),
+                    }
+                }
+                norm
+            } else {
+                let mut norm = def_root.to_path_buf();
+                for comp in rel_p.components() {
+                    match comp {
+                        std::path::Component::Normal(seg) => norm.push(seg),
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            if !norm.pop() {
+                                return (true, true, BTreeSet::new());
+                            }
+                        }
+                        _ => return (true, true, BTreeSet::new()),
+                    }
+                }
+                norm
+            };
+            let Ok(rel_to_cr) = resolved.strip_prefix(cleanroom_dir) else {
+                return (true, true, BTreeSet::new());
+            };
+            let Some(rel_str) = rel_to_cr.to_str() else {
+                return (true, true, BTreeSet::new());
+            };
+            let norm_rel = rel_str.replace('\\', "/").trim_matches('/').to_string();
+            if norm_rel.is_empty() {
+                return (true, true, BTreeSet::new());
+            }
+            vendor_roots.insert(norm_rel);
+        }
+    }
+    (true, false, vendor_roots)
 }
 
 fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
@@ -2243,9 +2363,6 @@ fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
 }
 
 /// Parse `Cargo.lock` returning `(immutable_registry_with_checksum_pkgs, non_registry_pkgs)`.
-/// Any package name appearing even once without a `registry+...` source (workspace member,
-/// `path = "..."`, `[patch]` path override, or `git+...`) is recorded in `non_registry_pkgs` so it
-/// is unconditionally excluded from `keep_verified_pkgs`.
 fn inspect_cargo_lock_pkgs(lock_path: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut reg_with_cksum = BTreeSet::new();
     let mut non_registry = BTreeSet::new();
@@ -2334,6 +2451,7 @@ struct CleanroomCargoScan {
     immutable_registry_pkgs: BTreeSet<String>,
     has_source_or_patch_override: bool,
     has_external_untracked_source: bool,
+    active_vendor_roots: BTreeSet<String>,
     config_digest: String,
     /// Maps normalized relative vendor dir -> `(raw_pkg_name, dir_tree_sha256)`.
     vendored_dirs: BTreeMap<String, (String, String)>,
@@ -2343,26 +2461,107 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
     let mut local_pkgs = BTreeSet::new();
     let mut vendored_dirs: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut config_inputs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut has_source_or_patch_override = false;
-    let mut has_external_untracked_source = false;
+    let mut merged_sources: BTreeMap<String, MergedCargoSourceDef> = BTreeMap::new();
+    let mut config_parse_failed = false;
 
-    // Inspect ancestor `.cargo/config*` above `cleanroom_dir`. Because `cleanroom_dir` lives under
-    // `<repo_root>/.git/lunasense/...`, any ancestor config with `[source]` / `directory` /
-    // `replace-with` could resolve relative paths against `<repo_root>` (outside `cleanroom_dir`),
-    // so we mark `has_external_untracked_source = true` to avoid trusting cached vendored crates
-    // unless their source lives strictly inside `cleanroom_dir`.
-    for (idx, anc) in cleanroom_dir.ancestors().skip(1).enumerate() {
-        for cand in [".cargo/config.toml", ".cargo/config"] {
-            let p = anc.join(cand);
-            if fs::metadata(&p).is_ok_and(|m| m.is_file()) {
-                if config_file_has_source_replacement(&p) {
-                    has_source_or_patch_override = true;
-                    has_external_untracked_source = true;
+    for (k, _) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("CARGO_SOURCE_")
+            || upper == "CARGO_PATHS"
+            || upper.starts_with("CARGO_REGISTRIES_")
+        {
+            config_parse_failed = true;
+        }
+    }
+
+    // Walk Cargo's hierarchical `.cargo/config` / `.cargo/config.toml` chain from closest
+    // (`cleanroom_dir`, index 0) upward through ancestors, followed by `$CARGO_HOME`.
+    let mut visited_cargo_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (idx, anc) in cleanroom_dir.ancestors().enumerate() {
+        let dot_cargo = anc.join(".cargo");
+        if let Ok(canon) = fs::canonicalize(&dot_cargo) {
+            visited_cargo_dirs.insert(canon);
+        }
+        let legacy_cfg = dot_cargo.join("config");
+        let toml_cfg = dot_cargo.join("config.toml");
+        if idx == 0 {
+            for cand in [&legacy_cfg, &toml_cfg] {
+                if fs::symlink_metadata(cand).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return None;
                 }
-                config_inputs.insert(format!("anc:{idx}:{cand}"), p);
+            }
+        }
+        let has_legacy = fs::metadata(&legacy_cfg).is_ok_and(|m| m.is_file());
+        let has_toml = fs::metadata(&toml_cfg).is_ok_and(|m| m.is_file());
+        if has_legacy && has_toml {
+            config_parse_failed = true;
+        }
+        if has_legacy {
+            if merge_cargo_config_sources_closest_wins(&legacy_cfg, anc, &mut merged_sources)
+                .is_err()
+            {
+                config_parse_failed = true;
+            }
+            config_inputs.insert(format!("hier:{idx}:config"), legacy_cfg);
+        } else if has_toml {
+            if merge_cargo_config_sources_closest_wins(&toml_cfg, anc, &mut merged_sources).is_err()
+            {
+                config_parse_failed = true;
+            }
+            config_inputs.insert(format!("hier:{idx}:config.toml"), toml_cfg);
+        }
+    }
+
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(ch) = cargo_home {
+        let already_seen = fs::canonicalize(&ch)
+            .ok()
+            .is_some_and(|c| visited_cargo_dirs.contains(&c));
+        if !already_seen {
+            let def_root = ch.parent().unwrap_or(ch.as_path());
+            let legacy_cfg = ch.join("config");
+            let toml_cfg = ch.join("config.toml");
+            let has_legacy = fs::metadata(&legacy_cfg).is_ok_and(|m| m.is_file());
+            let has_toml = fs::metadata(&toml_cfg).is_ok_and(|m| m.is_file());
+            if has_legacy && has_toml {
+                config_parse_failed = true;
+            }
+            if has_legacy {
+                if merge_cargo_config_sources_closest_wins(
+                    &legacy_cfg,
+                    def_root,
+                    &mut merged_sources,
+                )
+                .is_err()
+                {
+                    config_parse_failed = true;
+                }
+                config_inputs.insert("cargo_home:config".to_string(), legacy_cfg);
+            } else if has_toml {
+                if merge_cargo_config_sources_closest_wins(&toml_cfg, def_root, &mut merged_sources)
+                    .is_err()
+                {
+                    config_parse_failed = true;
+                }
+                config_inputs.insert("cargo_home:config.toml".to_string(), toml_cfg);
             }
         }
     }
+
+    let (mut has_source_or_patch_override, mut has_external_untracked_source, active_vendor_roots) =
+        if config_parse_failed {
+            (true, true, BTreeSet::new())
+        } else {
+            evaluate_merged_cargo_sources(&merged_sources, cleanroom_dir)
+        };
 
     let mut stack = vec![cleanroom_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -2382,14 +2581,6 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
                     return None;
                 }
                 if m.is_file() {
-                    if cfg_rel != "Cargo.lock" {
-                        if config_file_has_source_replacement(&cfg_p) {
-                            has_source_or_patch_override = true;
-                        }
-                        if in_cleanroom_config_has_external_source_dir(&cfg_p, cleanroom_dir) {
-                            has_external_untracked_source = true;
-                        }
-                    }
                     config_inputs.insert(format!("cr:{rel_dir_str}/{cfg_rel}"), cfg_p);
                 }
             }
@@ -2502,12 +2693,14 @@ fn scan_cleanroom_cargo_state(cleanroom_dir: &Path) -> Option<CleanroomCargoScan
         immutable_registry_pkgs,
         has_source_or_patch_override,
         has_external_untracked_source,
+        active_vendor_roots,
         config_digest: cfg_hasher.finish_hex(),
         vendored_dirs,
     })
 }
 
 const VENDOR_STATE_FILENAME: &str = ".lunasense_vendor_state.tsv";
+const CACHE_OWNER_FILENAME: &str = ".lunasense_cache_owner";
 
 fn read_and_clear_vendor_state(
     ctarget: &Path,
@@ -2568,7 +2761,6 @@ fn invalidate_profile_dir_artifacts(
 ) -> Result<(), ()> {
     let mut wiped_non_local = false;
 
-    // 1. Cargo 1.80..1.9x unit fingerprints: `<profile_dir>/.fingerprint/<pkg>-<16hex>/`
     let legacy_fp = profile_dir.join(".fingerprint");
     if fs::symlink_metadata(&legacy_fp).is_ok() {
         let rd = fs::read_dir(&legacy_fp).map_err(|_| ())?;
@@ -2596,9 +2788,6 @@ fn invalidate_profile_dir_artifacts(
         }
     }
 
-    // 2. Both Cargo 1.80..1.9x (`<profile_dir>/build/<pkg>-<16hex>/out`) AND Cargo 1.100+
-    //    (`<profile_dir>/build/<pkg>/<hash>/{fingerprint,out}`): delete the ENTIRE package build
-    //    directory so stale `build.rs` `OUT_DIR` files never leak across branches or runs!
     let build_dir = profile_dir.join("build");
     if fs::symlink_metadata(&build_dir).is_ok() {
         let rd = fs::read_dir(&build_dir).map_err(|_| ())?;
@@ -2637,13 +2826,12 @@ fn invalidate_profile_dir_artifacts(
     Ok(())
 }
 
-/// Prepare a Blitz-owned shared Cargo target directory (`ctarget`) using an explicit allowlist:
-/// - ONLY immutable SHA-256-locked `registry+` packages (when no `[source]`/`[patch]` override is
-///   active) and in-Cleanroom `.cargo-checksum.json` vendored crates (when no external/ancestor
-///   source directory override exists and every vendored directory tree digest matches the last
-///   successful verification) are retained in `keep_verified_pkgs`.
-/// - Returns `Err(())` if any cleanup I/O fails so callers fall back to `cleanroom_dir/target`.
+/// Prepare a Blitz-owned shared Cargo target directory (`ctarget`) using an explicit allowlist.
 fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Result<Option<String>, ()> {
+    let ctarget_meta = fs::symlink_metadata(ctarget).map_err(|_| ())?;
+    if ctarget_meta.file_type().is_symlink() || !ctarget_meta.is_dir() {
+        return Err(());
+    }
     let (prev_cfg, prev_vendors) = read_and_clear_vendor_state(ctarget);
     let scan = scan_cleanroom_cargo_state(cleanroom_dir);
 
@@ -2679,7 +2867,13 @@ fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Result<O
                         }
                     }
                 }
-                for (raw_pkg, _) in sc.vendored_dirs.values() {
+                for (rel_dir, (raw_pkg, _)) in &sc.vendored_dirs {
+                    let under_active_root = rel_dir
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| sc.active_vendor_roots.contains(parent));
+                    if !under_active_root {
+                        continue;
+                    }
                     let snake = raw_pkg.replace('-', "_");
                     if !sc.local_pkgs.contains(raw_pkg) && !sc.local_pkgs.contains(&snake) {
                         keep.insert(raw_pkg.clone());
@@ -2691,45 +2885,55 @@ fn prepare_shared_cargo_target(ctarget: &Path, cleanroom_dir: &Path) -> Result<O
         }
     };
 
-    if fs::symlink_metadata(ctarget).is_ok() {
-        let rd = fs::read_dir(ctarget).map_err(|_| ())?;
-        for ent_res in rd {
-            let ent = ent_res.map_err(|_| ())?;
-            let name = ent.file_name();
-            if name == "tmp" || name == "doc" || name == VENDOR_STATE_FILENAME {
+    let rd = fs::read_dir(ctarget).map_err(|_| ())?;
+    for ent_res in rd {
+        let ent = ent_res.map_err(|_| ())?;
+        let name = ent.file_name();
+        if name == "tmp"
+            || name == "doc"
+            || name == VENDOR_STATE_FILENAME
+            || name == CACHE_OWNER_FILENAME
+        {
+            continue;
+        }
+        let d1 = ent.path();
+        let m1 = fs::symlink_metadata(&d1).map_err(|_| ())?;
+        if m1.file_type().is_symlink() {
+            return Err(());
+        }
+        if !m1.is_dir() {
+            continue;
+        }
+        invalidate_profile_dir_artifacts(
+            &d1,
+            &keep_verified_pkgs,
+            known_local_pkgs.as_ref(),
+            force_purge_deps,
+        )?;
+        let sub_rd = fs::read_dir(&d1).map_err(|_| ())?;
+        for sub_res in sub_rd {
+            let sub_ent = sub_res.map_err(|_| ())?;
+            let sname = sub_ent.file_name();
+            if sname == ".fingerprint"
+                || sname == "build"
+                || sname == "deps"
+                || sname == "incremental"
+                || sname == "examples"
+            {
                 continue;
             }
-            let d1 = ent.path();
-            if !fs::symlink_metadata(&d1).is_ok_and(|m| m.is_dir()) {
-                continue;
+            let d2 = sub_ent.path();
+            let m2 = fs::symlink_metadata(&d2).map_err(|_| ())?;
+            if m2.file_type().is_symlink() {
+                return Err(());
             }
-            invalidate_profile_dir_artifacts(
-                &d1,
-                &keep_verified_pkgs,
-                known_local_pkgs.as_ref(),
-                force_purge_deps,
-            )?;
-            let sub_rd = fs::read_dir(&d1).map_err(|_| ())?;
-            for sub_res in sub_rd {
-                let sub_ent = sub_res.map_err(|_| ())?;
-                let sname = sub_ent.file_name();
-                if sname == ".fingerprint"
-                    || sname == "build"
-                    || sname == "deps"
-                    || sname == "incremental"
-                    || sname == "examples"
-                {
-                    continue;
-                }
-                let d2 = sub_ent.path();
-                if fs::symlink_metadata(&d2).is_ok_and(|m| m.is_dir()) {
-                    invalidate_profile_dir_artifacts(
-                        &d2,
-                        &keep_verified_pkgs,
-                        known_local_pkgs.as_ref(),
-                        force_purge_deps,
-                    )?;
-                }
+            if m2.is_dir() {
+                invalidate_profile_dir_artifacts(
+                    &d2,
+                    &keep_verified_pkgs,
+                    known_local_pkgs.as_ref(),
+                    force_purge_deps,
+                )?;
             }
         }
     }
@@ -2776,10 +2980,50 @@ fn is_shared_cargo_target_compatible_verify_cmd(verify_cmd: Option<&str>) -> boo
     true
 }
 
-/// Resolve a Blitz-owned shared Cargo target directory when locked (`cleanroom.cargo_target_dir`
-/// is `Some`) and `verify_cmd` is Cargo-target-compatible. If the caller supplied
-/// `CARGO_TARGET_DIR`, Blitz isolates its managed cache under `<CARGO_TARGET_DIR>/lunasense_blitz_target`
-/// so pre-existing caller artifacts in `<CARGO_TARGET_DIR>/debug/deps` are never deleted!
+/// Atomically create or verify a Blitz-owned cache directory (`cache_root`), rejecting symlinks
+/// and any pre-existing directory not stamped with a matching `.lunasense_cache_owner` token.
+fn ensure_verified_blitz_cache_dir(cache_root: PathBuf, owner_token: &str) -> Option<PathBuf> {
+    let owner_file = cache_root.join(CACHE_OWNER_FILENAME);
+    match fs::symlink_metadata(&cache_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = cache_root.parent() {
+                fs::create_dir_all(parent).ok()?;
+            }
+            fs::create_dir(&cache_root).ok()?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&owner_file)
+                .ok()?;
+            if f.write_all(owner_token.as_bytes()).is_err() {
+                let _ = remove_dir_all_strict(&cache_root);
+                return None;
+            }
+            Some(cache_root)
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let om = fs::symlink_metadata(&owner_file).ok()?;
+            if om.file_type().is_symlink() || !om.is_file() {
+                return None;
+            }
+            let recorded = fs::read_to_string(&owner_file).ok()?;
+            if recorded != owner_token {
+                return None;
+            }
+            Some(cache_root)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Resolve a Blitz-owned shared Cargo target directory ONLY when this process holds the repo's
+/// `blitz_active.lock` (`cleanroom.cargo_target_dir` is `Some`) and `verify_cmd` is compatible.
+/// - When `CARGO_TARGET_DIR` is set by the caller, Blitz scopes its cache subdirectory per
+///   canonical Git directory (`<CARGO_TARGET_DIR>/lunasense_blitz_<24hex>`) matching the lock unit.
+/// - Rejects symlinks and pre-existing unowned directories via `ensure_verified_blitz_cache_dir`.
 fn resolve_blitz_owned_shared_target_dir(
     cleanroom: &CleanroomGuard,
     verify_cmd: Option<&str>,
@@ -2788,20 +3032,38 @@ fn resolve_blitz_owned_shared_target_dir(
         return None;
     }
     let default_target = cleanroom.cargo_target_dir.as_ref()?;
-    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+    let lunasense_base = default_target.parent()?;
+    if fs::symlink_metadata(lunasense_base)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let owner_canon = fs::canonicalize(lunasense_base).ok()?;
+    let owner_token = owner_canon.to_string_lossy().into_owned();
+
+    let candidate = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(val) if !val.is_empty() => {
             let p = PathBuf::from(val);
-            let abs = if p.is_absolute() {
+            let abs_parent = if p.is_absolute() {
                 p
             } else {
                 std::env::current_dir().ok()?.join(p)
             };
-            abs.join("lunasense_blitz_target")
+            if let Ok(pm) = fs::symlink_metadata(&abs_parent) {
+                if pm.file_type().is_symlink() || !pm.is_dir() {
+                    return None;
+                }
+            }
+            let mut hasher = Sha256Streamer::new();
+            hasher.update(owner_token.as_bytes());
+            let hex = hasher.finish_hex();
+            abs_parent.join(format!("lunasense_blitz_{}", &hex[..24]))
         }
         _ => default_target.clone(),
     };
-    fs::create_dir_all(&target_dir).ok()?;
-    Some(target_dir)
+    ensure_verified_blitz_cache_dir(candidate, &owner_token)
 }
 
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
@@ -2815,7 +3077,18 @@ fn verify_cleanroom(
     let pkg_meta = read_cargo_pkg_meta(cleanroom_dir);
     let can_fast_rmeta =
         fast_rmeta && pkg_meta.is_some() && is_safe_for_direct_rustc(cleanroom_dir);
-    let mut managed_shared_target = resolve_blitz_owned_shared_target_dir(cleanroom, verify_cmd);
+    let has_non_empty_verify_cmd = verify_cmd.is_some_and(|c| !c.trim().is_empty());
+    let will_invoke_cargo = !can_fast_rmeta
+        || (has_non_empty_verify_cmd && is_shared_cargo_target_compatible_verify_cmd(verify_cmd));
+    let active_shared_target: Option<(PathBuf, Option<String>)> = if will_invoke_cargo {
+        resolve_blitz_owned_shared_target_dir(cleanroom, verify_cmd).and_then(|ctarget| {
+            prepare_shared_cargo_target(&ctarget, cleanroom_dir)
+                .ok()
+                .map(|st| (ctarget, st))
+        })
+    } else {
+        None
+    };
 
     let mode = if let (true, Some((pkg_name, pkg_ver, pkg_edition))) = (can_fast_rmeta, pkg_meta) {
         let incr_ready = cleanroom
@@ -2903,17 +3176,6 @@ fn verify_cleanroom(
         }
         "fast-rmeta".to_string()
     } else {
-        // Strictly offline per SECURITY.md (never triggers network fetches).
-        // Only invalidate Blitz-owned `managed_shared_target` (leaving `cleanroom_dir/target`'s
-        // initial `target/debug/deps` hardlink seed untouched for custom `--verify` commands, and
-        // never clobbering a caller's raw `CARGO_TARGET_DIR`).
-        let mut active_target_and_state: Option<(PathBuf, Option<String>)> = None;
-        if let Some(ref ctarget) = managed_shared_target {
-            match prepare_shared_cargo_target(ctarget, cleanroom_dir) {
-                Ok(st) => active_target_and_state = Some((ctarget.clone(), st)),
-                Err(()) => managed_shared_target = None,
-            }
-        }
         let mut cargo_cmd = Command::new("cargo");
         cargo_cmd.current_dir(cleanroom_dir).args([
             "check",
@@ -2922,13 +3184,14 @@ fn verify_cleanroom(
             "--message-format=json",
             "--quiet",
         ]);
-        if let Some((ref ctarget, _)) = active_target_and_state {
+        if let Some((ref ctarget, _)) = active_shared_target {
             cargo_cmd
                 .env("CARGO_TARGET_DIR", ctarget)
                 .env("CARGO_INCREMENTAL", "1");
-        } else if std::env::var_os("CARGO_TARGET_DIR").is_some() {
-            // Isolate from caller's `CARGO_TARGET_DIR` when falling back to local Cleanroom target
-            cargo_cmd.env("CARGO_TARGET_DIR", cleanroom_dir.join("target"));
+        } else {
+            // Ensure Cargo writes directly to `cleanroom_dir/target` (preserving seeded
+            // `target/debug/deps` and agreeing 100% with custom `--verify` commands).
+            cargo_cmd.env_remove("CARGO_TARGET_DIR");
         }
         let out = cargo_cmd
             .output()
@@ -2942,21 +3205,12 @@ fn verify_cleanroom(
         if !out.status.success() {
             return Ok((false, diag_lines, "cargo-check-offline".to_string()));
         }
-        if let Some((ref ctarget, ref st)) = active_target_and_state {
-            commit_shared_cargo_target_state(ctarget, st.as_deref());
-        }
         "cargo-check-offline".to_string()
     };
 
     if let Some(cmd) = verify_cmd {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
-            let mut active_target_and_state: Option<(PathBuf, Option<String>)> = None;
-            if let Some(ref ctarget) = managed_shared_target {
-                if let Ok(st) = prepare_shared_cargo_target(ctarget, cleanroom_dir) {
-                    active_target_and_state = Some((ctarget.clone(), st));
-                }
-            }
             let mut sh_cmd = if cfg!(windows) {
                 let mut c = Command::new("cmd");
                 c.current_dir(cleanroom_dir).args(["/C", trimmed]);
@@ -2966,14 +3220,12 @@ fn verify_cleanroom(
                 c.current_dir(cleanroom_dir).args(["-c", trimmed]);
                 c
             };
-            if let Some((ref ctarget, _)) = active_target_and_state {
+            if let Some((ref ctarget, _)) = active_shared_target {
                 sh_cmd
                     .env("CARGO_TARGET_DIR", ctarget)
                     .env("CARGO_INCREMENTAL", "1");
-            } else if std::env::var_os("CARGO_TARGET_DIR").is_some()
-                && is_shared_cargo_target_compatible_verify_cmd(verify_cmd)
-            {
-                sh_cmd.env("CARGO_TARGET_DIR", cleanroom_dir.join("target"));
+            } else {
+                sh_cmd.env_remove("CARGO_TARGET_DIR");
             }
             let out = sh_cmd
                 .output()
@@ -2987,10 +3239,11 @@ fn verify_cleanroom(
                 }
                 return Ok((false, diag_lines, format!("{mode}+verify-cmd")));
             }
-            if let Some((ref ctarget, ref st)) = active_target_and_state {
-                commit_shared_cargo_target_state(ctarget, st.as_deref());
-            }
         }
+    }
+
+    if let Some((ref ctarget, ref st)) = active_shared_target {
+        commit_shared_cargo_target_state(ctarget, st.as_deref());
     }
 
     Ok((true, diag_lines, mode))
@@ -4286,7 +4539,7 @@ pub fn run_blitz(
             && fs::symlink_metadata(&local_cr_target).is_ok()
         {
             let _ = remove_dir_all_strict(&local_cr_target);
-            if needs_local_target_seed {
+            if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
                 let host_deps = repo_root.join("target/debug/deps");
                 let clean_deps = cleanroom.path().join("target/debug/deps");
                 if host_deps.is_dir() && !clean_deps.is_dir() {
@@ -4302,6 +4555,9 @@ pub fn run_blitz(
             let dest = cleanroom.path().join(rel);
             if base_files.contains_key(rel) {
                 write_cleanroom_file_unlinked(cleanroom.path(), &dest, content)?;
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                    let _ = f.set_modified(rollback_bump_time);
+                }
             } else {
                 write_cleanroom_new_file_exclusive(
                     cleanroom.path(),
