@@ -6293,9 +6293,9 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
     )
     .unwrap();
     let check_build_out = if cfg!(windows) {
-        "dir build-out\\debug >nul && dir target\\debug\\deps\\prebuilt_test_helper.bin >nul"
+        "dir build-out\\debug >nul && dir target\\debug\\deps\\prebuilt_test_helper.bin >nul && echo mutated>>target\\debug\\deps\\prebuilt_test_helper.bin"
     } else {
-        "test -d build-out/debug && test -f target/debug/deps/prebuilt_test_helper.bin"
+        "test -d build-out/debug && test -f target/debug/deps/prebuilt_test_helper.bin && printf mutated >> target/debug/deps/prebuilt_test_helper.bin"
     };
     let cli_bo_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
         .env("CARGO_TARGET_DIR", &caller_ct)
@@ -6319,6 +6319,11 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
         String::from_utf8_lossy(&cli_bo_out.stderr)
     );
     assert!(caller_ct.join("debug/helper.bin").is_file());
+    assert_eq!(
+        std::fs::read(repo_env.join("target/debug/deps/prebuilt_test_helper.bin")).unwrap(),
+        b"helper",
+        "in-place mutation of seeded target/debug/deps inside Cleanroom must NEVER overwrite host artifact"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

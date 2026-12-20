@@ -1485,18 +1485,27 @@ fn find_header_insert_offset(src: &str) -> usize {
     offset
 }
 
-fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.is_dir() {
+/// Copy regular files recursively from `src` to `dst` without sharing inodes (`fs::copy`, never
+/// `fs::hard_link` and never following symlinks) so in-place mutations by custom `--verify`
+/// commands inside Cleanroom can never modify host worktree artifacts.
+fn copy_dir_recursive_isolated(src: &Path, dst: &Path) -> Result<(), String> {
+    if !fs::symlink_metadata(src).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| format!("create_dir_all `{}`: {e}", dst.display()))?;
     let rd = fs::read_dir(src).map_err(|e| format!("read_dir `{}`: {e}", src.display()))?;
     for entry in rd.flatten() {
         let sp = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&sp) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            let _ = hardlink_dir_recursive(&sp, &dp);
-        } else if sp.is_file() && !dp.exists() && fs::hard_link(&sp, &dp).is_err() {
+        if meta.is_dir() {
+            let _ = copy_dir_recursive_isolated(&sp, &dp);
+        } else if meta.is_file() && fs::symlink_metadata(&dp).is_err() {
             let _ = fs::copy(&sp, &dp);
         }
     }
@@ -4411,7 +4420,7 @@ fn prepare_isolated_cleanroom(
         let legacy_host_deps = repo_root.join("target/debug/deps");
         let legacy_clean_deps = guard.path().join("target/debug/deps");
         if legacy_host_deps.is_dir() && !legacy_clean_deps.is_dir() {
-            let _ = hardlink_dir_recursive(&legacy_host_deps, &legacy_clean_deps);
+            let _ = copy_dir_recursive_isolated(&legacy_host_deps, &legacy_clean_deps);
         }
         let fb_tgt = resolve_cleanroom_fallback_target_dir(guard.path());
         let rel_fb = fb_tgt
@@ -4421,7 +4430,7 @@ fn prepare_isolated_cleanroom(
             let cfg_host_deps = repo_root.join(rel_fb).join("debug/deps");
             let cfg_clean_deps = fb_tgt.join("debug/deps");
             if cfg_host_deps.is_dir() && !cfg_clean_deps.is_dir() {
-                let _ = hardlink_dir_recursive(&cfg_host_deps, &cfg_clean_deps);
+                let _ = copy_dir_recursive_isolated(&cfg_host_deps, &cfg_clean_deps);
             }
         }
     }
@@ -4880,7 +4889,23 @@ pub fn run_blitz(
                 let host_deps = repo_root.join(&rel_cr_target).join("debug/deps");
                 let clean_deps = local_cr_target.join("debug/deps");
                 if host_deps.is_dir() && !clean_deps.is_dir() {
-                    let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
+                    let _ = copy_dir_recursive_isolated(&host_deps, &clean_deps);
+                }
+            }
+        }
+        if rel_cr_target != "target"
+            && !tree_paths
+                .iter()
+                .any(|p| p == b"target" || p.starts_with(b"target/"))
+            && fs::symlink_metadata(cleanroom.path().join("target")).is_ok()
+        {
+            let legacy_cr = cleanroom.path().join("target");
+            let _ = remove_dir_all_strict(&legacy_cr);
+            if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
+                let legacy_host_deps = repo_root.join("target/debug/deps");
+                let legacy_clean_deps = legacy_cr.join("debug/deps");
+                if legacy_host_deps.is_dir() && !legacy_clean_deps.is_dir() {
+                    let _ = copy_dir_recursive_isolated(&legacy_host_deps, &legacy_clean_deps);
                 }
             }
         }
