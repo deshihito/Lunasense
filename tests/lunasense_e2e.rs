@@ -6327,3 +6327,221 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blitz_pass2_rollback_preserves_nested_target_ci_deps_and_tracked_uppercase_target_fixture() {
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_pass2_nested_target_ci_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let caller_ct = base.join("caller_shared_ct");
+    std::fs::create_dir_all(&caller_ct).unwrap();
+
+    // 1. Nested `[build] target-dir = "target/ci"` (`49048677_0001`):
+    //    When Pass 1 fails due to `w_bad` and rolls back for Pass 2 (`w_good`), re-seeding MUST
+    //    happen AFTER all removals so `target/ci/debug/deps/helper.bin` is preserved for Pass 2!
+    let repo_ci = base.join("repo_nested_ci");
+    std::fs::create_dir_all(repo_ci.join("src")).unwrap();
+    std::fs::create_dir_all(repo_ci.join(".cargo")).unwrap();
+    std::fs::write(
+        repo_ci.join("Cargo.toml"),
+        "[package]\nname = \"nested_ci_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_ci.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"target/ci\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo_ci.join("src/a.rs"), "pub fn va() -> i32 {\n    1\n}\n").unwrap();
+    std::fs::write(repo_ci.join("src/b.rs"), "pub fn vb() -> i32 {\n    2\n}\n").unwrap();
+    std::fs::write(
+        repo_ci.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub fn sum() -> i32 { a::va() + b::vb() }\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.dev"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init nested target/ci repo"][..],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_ci)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    // Untracked host helper artifacts under both `target/ci/debug/deps` and `target/debug/deps`
+    std::fs::create_dir_all(repo_ci.join("target/ci/debug/deps")).unwrap();
+    std::fs::write(
+        repo_ci.join("target/ci/debug/deps/helper.bin"),
+        b"ci_helper",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo_ci.join("target/debug/deps")).unwrap();
+    std::fs::write(
+        repo_ci.join("target/debug/deps/legacy_helper.bin"),
+        b"legacy_helper",
+    )
+    .unwrap();
+
+    let p_bad = base.join("p_bad.luna");
+    let p_good = base.join("p_good.luna");
+    std::fs::write(
+        &p_bad,
+        "@replace src/a.rs::va {\npub fn va() -> i32 {\n    \"compile_error\"\n}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &p_good,
+        "@replace src/b.rs::vb {\npub fn vb() -> i32 {\n    40\n}\n}\n",
+    )
+    .unwrap();
+
+    let verify_ci_cmd = if cfg!(windows) {
+        "dir target\\ci\\debug >nul && dir target\\ci\\debug\\deps\\helper.bin >nul && dir target\\debug\\deps\\legacy_helper.bin >nul"
+    } else {
+        "test -d target/ci/debug && test -f target/ci/debug/deps/helper.bin && test -f target/debug/deps/legacy_helper.bin"
+    };
+
+    let out_ci = Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_ct)
+        .args([
+            "blitz",
+            "--repo",
+            repo_ci.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--verify",
+            verify_ci_cmd,
+            "--response",
+            &format!("w_bad={}", p_bad.display()),
+            "--response",
+            &format!("w_good={}", p_good.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ci.status.success(),
+        "nested target/ci Pass-2 partial promotion failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ci.stdout),
+        String::from_utf8_lossy(&out_ci.stderr)
+    );
+    let stdout_ci = String::from_utf8_lossy(&out_ci.stdout);
+    assert!(
+        stdout_ci.contains("\"promoted_agents\":[\"w_good\"]"),
+        "stdout={stdout_ci}"
+    );
+    assert!(
+        stdout_ci.contains("\"isolated_agents\":[\"w_bad\"]"),
+        "stdout={stdout_ci}"
+    );
+    assert!(std::fs::read_to_string(repo_ci.join("src/b.rs"))
+        .unwrap()
+        .contains("40"));
+
+    // 2. Tracked `Target/fixture.txt` + `[build] target-dir = "build-out"` (`49048677_0002`):
+    //    On case-insensitive filesystems (macOS/Windows) as well as Linux, Pass-2 rollback MUST
+    //    never delete tracked `Target/fixture.txt` when cleaning `"target"`.
+    let repo_tracked_t = base.join("repo_tracked_upper_target");
+    std::fs::create_dir_all(repo_tracked_t.join("src")).unwrap();
+    std::fs::create_dir_all(repo_tracked_t.join(".cargo")).unwrap();
+    std::fs::create_dir_all(repo_tracked_t.join("Target")).unwrap();
+    std::fs::write(
+        repo_tracked_t.join("Cargo.toml"),
+        "[package]\nname = \"upper_target_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_tracked_t.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"build-out\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo_tracked_t.join("Target/fixture.txt"), "fixture_v1\n").unwrap();
+    std::fs::write(
+        repo_tracked_t.join("src/a.rs"),
+        "pub fn va() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_tracked_t.join("src/b.rs"),
+        "pub fn vb() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_tracked_t.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub const FIXTURE: &str = include_str!(\"../Target/fixture.txt\");\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.dev"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init tracked Target/fixture.txt repo"][..],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_tracked_t)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::create_dir_all(repo_tracked_t.join("build-out/debug/deps")).unwrap();
+    std::fs::write(
+        repo_tracked_t.join("build-out/debug/deps/bo_helper.bin"),
+        b"bo_helper",
+    )
+    .unwrap();
+
+    let verify_bo_cmd = if cfg!(windows) {
+        "dir build-out\\debug >nul && dir build-out\\debug\\deps\\bo_helper.bin >nul && dir Target\\fixture.txt >nul"
+    } else {
+        "test -d build-out/debug && test -f build-out/debug/deps/bo_helper.bin && test -f Target/fixture.txt"
+    };
+
+    let out_bo = Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_ct)
+        .args([
+            "blitz",
+            "--repo",
+            repo_tracked_t.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--verify",
+            verify_bo_cmd,
+            "--response",
+            &format!("w_bad={}", p_bad.display()),
+            "--response",
+            &format!("w_good={}", p_good.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_bo.status.success(),
+        "tracked Target/fixture.txt Pass-2 partial promotion failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_bo.stdout),
+        String::from_utf8_lossy(&out_bo.stderr)
+    );
+    let stdout_bo = String::from_utf8_lossy(&out_bo.stdout);
+    assert!(
+        stdout_bo.contains("\"promoted_agents\":[\"w_good\"]"),
+        "stdout={stdout_bo}"
+    );
+    assert!(
+        stdout_bo.contains("\"isolated_agents\":[\"w_bad\"]"),
+        "stdout={stdout_bo}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_tracked_t.join("Target/fixture.txt")).unwrap(),
+        "fixture_v1\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

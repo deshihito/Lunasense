@@ -1485,6 +1485,55 @@ fn find_header_insert_offset(src: &str) -> usize {
     offset
 }
 
+/// Remove untracked build artifacts under `rel_dir` inside `cleanroom_root` while preserving any
+/// Git-tracked files or directories (matching case-insensitively whenever `case_insensitive_fs`
+/// is `true`, e.g. preserving tracked `Target/fixture.txt` when cleaning `"target"`).
+fn clean_untracked_target_subtree(
+    cleanroom_root: &Path,
+    rel_dir: &str,
+    tree_paths: &BTreeSet<Vec<u8>>,
+    case_insensitive_fs: bool,
+) {
+    let dir_path = cleanroom_root.join(rel_dir);
+    let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+        return;
+    };
+    if !collides_with_existing_tree(rel_dir, tree_paths, case_insensitive_fs) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = remove_dir_all_strict(&dir_path);
+        } else {
+            let _ = fs::remove_file(&dir_path).or_else(|_| fs::remove_dir(&dir_path));
+        }
+        let mut parent_rel = rel_dir;
+        while let Some(slash) = parent_rel.rfind('/') {
+            parent_rel = &parent_rel[..slash];
+            if parent_rel.is_empty()
+                || collides_with_existing_tree(parent_rel, tree_paths, case_insensitive_fs)
+            {
+                break;
+            }
+            if fs::remove_dir(cleanroom_root.join(parent_rel)).is_err() {
+                break;
+            }
+        }
+        return;
+    }
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(&dir_path) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let child_rel = format!("{rel_dir}/{name_str}");
+        clean_untracked_target_subtree(cleanroom_root, &child_rel, tree_paths, case_insensitive_fs);
+    }
+}
+
 /// Copy regular files recursively from `src` to `dst` without sharing inodes (`fs::copy`, never
 /// `fs::hard_link` and never following symlinks) so in-place mutations by custom `--verify`
 /// commands inside Cleanroom can never modify host worktree artifacts.
@@ -4857,6 +4906,14 @@ pub fn run_blitz(
             });
         }
 
+        let rel_cleanroom_target = |p: &Path| -> String {
+            p.strip_prefix(cleanroom.path())
+                .unwrap_or_else(|_| Path::new("target"))
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let rel_pass1_target =
+            rel_cleanroom_target(&resolve_cleanroom_fallback_target_dir(cleanroom.path()));
         let rollback_bump_time = SystemTime::now()
             .checked_add(std::time::Duration::from_secs(2))
             .unwrap_or_else(SystemTime::now);
@@ -4872,42 +4929,33 @@ pub fn run_blitz(
                 dir_index.prune_empty_parents(cleanroom.path(), rel);
             }
         }
-        let local_cr_target = resolve_cleanroom_fallback_target_dir(cleanroom.path());
-        let rel_cr_target = local_cr_target
-            .strip_prefix(cleanroom.path())
-            .unwrap_or_else(|_| Path::new("target"))
-            .to_string_lossy()
-            .replace('\\', "/");
-        let rel_cr_prefix = format!("{rel_cr_target}/");
-        if !tree_paths
-            .iter()
-            .any(|p| p == rel_cr_target.as_bytes() || p.starts_with(rel_cr_prefix.as_bytes()))
-            && fs::symlink_metadata(&local_cr_target).is_ok()
-        {
-            let _ = remove_dir_all_strict(&local_cr_target);
-            if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
-                let host_deps = repo_root.join(&rel_cr_target).join("debug/deps");
-                let clean_deps = local_cr_target.join("debug/deps");
-                if host_deps.is_dir() && !clean_deps.is_dir() {
-                    let _ = copy_dir_recursive_isolated(&host_deps, &clean_deps);
+
+        // Phase 1: Remove all untracked Pass-1 target artifacts BEFORE writing Pass-2 files or
+        // re-seeding `debug/deps` (so nested `[build] target-dir = "target/ci"` is never wiped by a
+        // subsequent `"target"` cleanup, and tracked `Target/fixture.txt` is preserved on
+        // case-insensitive filesystems).
+        let rel_base_target =
+            rel_cleanroom_target(&resolve_cleanroom_fallback_target_dir(cleanroom.path()));
+        let mut cleanup_targets = Vec::with_capacity(3);
+        for cand in [rel_pass1_target, rel_base_target, "target".to_string()] {
+            let is_dup = cleanup_targets.iter().any(|existing: &String| {
+                if case_insensitive_fs {
+                    existing.eq_ignore_ascii_case(&cand)
+                } else {
+                    existing == &cand
                 }
+            });
+            if !is_dup {
+                cleanup_targets.push(cand);
             }
         }
-        if rel_cr_target != "target"
-            && !tree_paths
-                .iter()
-                .any(|p| p == b"target" || p.starts_with(b"target/"))
-            && fs::symlink_metadata(cleanroom.path().join("target")).is_ok()
-        {
-            let legacy_cr = cleanroom.path().join("target");
-            let _ = remove_dir_all_strict(&legacy_cr);
-            if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
-                let legacy_host_deps = repo_root.join("target/debug/deps");
-                let legacy_clean_deps = legacy_cr.join("debug/deps");
-                if legacy_host_deps.is_dir() && !legacy_clean_deps.is_dir() {
-                    let _ = copy_dir_recursive_isolated(&legacy_host_deps, &legacy_clean_deps);
-                }
-            }
+        for rel_tgt in &cleanup_targets {
+            clean_untracked_target_subtree(
+                cleanroom.path(),
+                rel_tgt,
+                &tree_paths,
+                case_insensitive_fs,
+            );
         }
         dir_index.reset_verification_cache();
 
@@ -4928,6 +4976,32 @@ pub fn run_blitz(
                     &mut dir_index,
                     case_insensitive_fs,
                 )?;
+            }
+        }
+
+        // Phase 2: Re-seed isolated host `debug/deps` copies AFTER all removals and Pass-2 file
+        // writes have completed.
+        if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
+            let mut effective_pass2_paths = tree_paths.clone();
+            for rel in pass2_files.keys() {
+                effective_pass2_paths.insert(rel.as_bytes().to_vec());
+            }
+            let pass2_cr_target = resolve_cleanroom_fallback_target_dir(cleanroom.path());
+            let rel_pass2_target = rel_cleanroom_target(&pass2_cr_target);
+            for rel_seed_tgt in ["target", rel_pass2_target.as_str()] {
+                let rel_deps = format!("{rel_seed_tgt}/debug/deps");
+                if collides_with_existing_tree(
+                    &rel_deps,
+                    &effective_pass2_paths,
+                    case_insensitive_fs,
+                ) {
+                    continue;
+                }
+                let host_deps = repo_root.join(rel_seed_tgt).join("debug/deps");
+                let clean_deps = cleanroom.path().join(rel_seed_tgt).join("debug/deps");
+                if host_deps.is_dir() && fs::symlink_metadata(&clean_deps).is_err() {
+                    let _ = copy_dir_recursive_isolated(&host_deps, &clean_deps);
+                }
             }
         }
 
@@ -5130,4 +5204,41 @@ pub fn format_blitz_report_json_string(rep: &BlitzReport) -> String {
 /// Helper for escaping diagnostics when needed externally.
 pub fn format_blitz_error_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(msg))
+}
+
+#[cfg(test)]
+mod pass2_target_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn clean_untracked_target_subtree_preserves_case_insensitive_tracked_target_files() {
+        let tmp =
+            std::env::temp_dir().join(format!("lunasense_ut_clean_target_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("target/debug/deps")).unwrap();
+        fs::create_dir_all(tmp.join("target/ci/debug")).unwrap();
+        fs::write(tmp.join("target/fixture.txt"), b"tracked_fixture").unwrap();
+        fs::write(tmp.join("target/CACHEDIR.TAG"), b"untracked_tag").unwrap();
+        fs::write(tmp.join("target/debug/deps/stale.rmeta"), b"stale").unwrap();
+        fs::write(tmp.join("target/ci/debug/stale_ci.rmeta"), b"stale_ci").unwrap();
+
+        let mut tree_paths = BTreeSet::new();
+        tree_paths.insert(b"Target/fixture.txt".to_vec());
+
+        // Simulating a case-insensitive filesystem (`case_insensitive_fs = true`), `"target"`
+        // collides with tracked `"Target/fixture.txt"`, so `"fixture.txt"` MUST survive while
+        // untracked `CACHEDIR.TAG`, `debug/`, and `ci/` are removed.
+        clean_untracked_target_subtree(&tmp, "target/ci", &tree_paths, true);
+        clean_untracked_target_subtree(&tmp, "target", &tree_paths, true);
+
+        assert_eq!(
+            fs::read(tmp.join("target/fixture.txt")).unwrap(),
+            b"tracked_fixture"
+        );
+        assert!(!tmp.join("target/CACHEDIR.TAG").exists());
+        assert!(!tmp.join("target/debug").exists());
+        assert!(!tmp.join("target/ci").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
