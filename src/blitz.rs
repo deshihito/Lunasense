@@ -1722,7 +1722,11 @@ fn ends_with_rust_expr_opener(raw_bytes: &[u8]) -> bool {
 }
 
 fn starts_with_rust_post_quote_continuation(inner_q: &[u8]) -> bool {
-    let trimmed_iq = inner_q.trim_ascii_start();
+    let mut s = inner_q;
+    while s.starts_with(b"#") {
+        s = &s[1..];
+    }
+    let trimmed_iq = s.trim_ascii_start();
     trimmed_iq.first().is_some_and(|&ch| {
         matches!(
             ch,
@@ -1731,10 +1735,18 @@ fn starts_with_rust_post_quote_continuation(inner_q: &[u8]) -> bool {
                 | b')'
                 | b']'
                 | b'}'
+                | b'{'
                 | b'?'
                 | b'+'
+                | b'-'
+                | b'*'
+                | b'%'
+                | b'^'
                 | b'='
                 | b'!'
+                | b'<'
+                | b'>'
+                | b':'
                 | b'&'
                 | b'|'
                 | b'/'
@@ -1753,11 +1765,7 @@ fn is_quote_at_outer_close_pos(b: &[u8], token_start: usize, q_open: usize) -> b
             ))
 }
 
-fn is_outer_quote_bridge_glue(b: &[u8], token_start: usize, q_open: usize, inner_q: &[u8]) -> bool {
-    let q1_at_close_pos = is_quote_at_outer_close_pos(b, token_start, q_open);
-    if !q1_at_close_pos {
-        return false;
-    }
+fn is_inner_span_rust_bridge_glue(inner_q: &[u8]) -> bool {
     if inner_q.starts_with(b"//") || inner_q.starts_with(b"/*") {
         return false;
     }
@@ -1769,14 +1777,18 @@ fn is_outer_quote_bridge_glue(b: &[u8], token_start: usize, q_open: usize, inner
             && ends_with_rust_expr_opener(inner_q))
 }
 
+fn is_outer_quote_bridge_glue(b: &[u8], token_start: usize, q_open: usize, inner_q: &[u8]) -> bool {
+    is_quote_at_outer_close_pos(b, token_start, q_open) && is_inner_span_rust_bridge_glue(inner_q)
+}
+
 /// Detect when a fake quoted string `q_open..end` (formed by pairing an outer string's closing `"`
-/// with the opening `"` of a subsequent string literal like `"//"`, `" //"`, `"x //"`, or `"/*"`)
-/// immediately exposes `//` or `/*` inside that second string literal, flipping quote parity by
-/// hiding the second string literal's real closing `"`.
+/// with the opening `"` of a subsequent string literal like `"//"`, `" //"`, `"header\n//"`, or `"/*"`)
+/// exposes `//` or `/*` inside that second string literal before its real closing `"`, flipping
+/// quote parity by hiding the second string literal's real closing `"`.
 fn post_quote_exposes_parity_flipping_comment(b: &[u8], after_quote: usize) -> bool {
     let n = b.len();
     let mut k = after_quote;
-    while k < n && b[k] != b'\n' {
+    while k < n {
         if b[k] == b'\\' {
             k = (k + 2).min(n);
             continue;
@@ -1786,7 +1798,14 @@ fn post_quote_exposes_parity_flipping_comment(b: &[u8], after_quote: usize) -> b
         }
         if b[k] == b'/' && k + 1 < n && b[k + 1] == b'/' {
             let rest_line = b[k + 2..].split(|&c| c == b'\n').next().unwrap_or(&[]);
-            return rest_line.contains(&b'"');
+            if rest_line.contains(&b'"') {
+                return true;
+            }
+            k += 2 + rest_line.len();
+            if k < n && b[k] == b'\n' {
+                k += 1;
+            }
+            continue;
         }
         if b[k] == b'/' && k + 1 < n && b[k + 1] == b'*' {
             if let Some(ce) = try_skip_closed_block_comment(b, k) {
@@ -1808,6 +1827,7 @@ fn section_evidences_stolen_delimiter(
     slice: &str,
     rel_end: usize,
     kind: StreamLiteralKind,
+    unclosed_at_stream_eof: bool,
 ) -> bool {
     let b = slice.as_bytes();
     let n = b.len();
@@ -1899,10 +1919,14 @@ fn section_evidences_stolen_delimiter(
                 return false;
             };
             let inner_span = &b[q_open + 1..end - 1];
-            let is_outer_close_bridge = is_outer_quote_bridge_glue(b, p, q_open, inner_span);
-            if is_outer_close_bridge && post_quote_exposes_parity_flipping_comment(b, end) {
+            if is_inner_span_rust_bridge_glue(inner_span)
+                && post_quote_exposes_parity_flipping_comment(b, end)
+            {
                 return false;
             }
+            let no_more_quotes = !b[end..].contains(&b'"');
+            let is_outer_close_bridge = !(unclosed_at_stream_eof && no_more_quotes)
+                && is_outer_quote_bridge_glue(b, p, q_open, inner_span);
             if (kind == StreamLiteralKind::QuotedString || kind == StreamLiteralKind::RawString)
                 && q_open + 1 == rel_end
             {
@@ -2023,7 +2047,7 @@ fn is_clean_bridged_agent_section(slice: &str) -> bool {
                 return false;
             };
             let inner_span = &b[q_open + 1..end - 1];
-            if is_outer_quote_bridge_glue(b, p, q_open, inner_span)
+            if is_inner_span_rust_bridge_glue(inner_span)
                 && post_quote_exposes_parity_flipping_comment(b, end)
             {
                 return false;
@@ -2438,7 +2462,12 @@ fn evaluate_string_close_in_code_state(
     }
 
     if in_open_dir {
-        if is_non_brace_expr_open || st.code_brace_depth >= 2 {
+        if st.code_brace_depth >= 2 {
+            return false;
+        }
+        if is_non_brace_expr_open
+            && !(outer_is_balanced && is_line_start && post_byte == Some(b';'))
+        {
             return false;
         }
         if is_line_start && !is_hashed_raw && !has_same_line_cont {
@@ -2452,9 +2481,16 @@ fn evaluate_string_close_in_code_state(
         {
             return false;
         }
+    } else if is_non_brace_expr_open {
+        return false;
     }
 
-    if is_non_brace_expr_open {
+    if !outer_is_balanced
+        && has_clean_outer
+        && sec_end == bytes.len()
+        && tail_after.is_empty()
+        && !has_same_line_cont
+    {
         return false;
     }
 
@@ -2488,6 +2524,7 @@ fn evaluate_string_close_in_code_state(
             && (has_same_line_cont || is_rest_of_line_blank(bytes, end))
     } else if delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t') {
         has_same_line_cont
+            || (outer_is_balanced && !in_open_dir && is_rest_of_line_blank(bytes, end))
     } else {
         !(!outer_is_balanced
             && !has_same_line_cont
@@ -2710,7 +2747,13 @@ fn detect_bridged_agent_in_literal_span(
     let rescued_target = first_clean_outer.unwrap_or(outer_agents[0]);
 
     let last_slice = &raw_stream[last_agent..sec_end];
-    if section_evidences_stolen_delimiter(last_slice, end - last_agent, kind) {
+    let unclosed_at_stream_eof = outer_close_idx.is_none() && sec_end == bytes.len();
+    if section_evidences_stolen_delimiter(
+        last_slice,
+        end - last_agent,
+        kind,
+        unclosed_at_stream_eof,
+    ) {
         return Some(rescued_target);
     }
 
@@ -9245,6 +9288,57 @@ mod tests {
                 .map(|r| r.agent_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["broken", "good"]
+        );
+
+        // Round-17 comprehensive regressions across T20 (`<`, `<=`, `>`, `>=`, `{`, trailing space,
+        // `r#"..."# == *r#"//"#`), T19 (`"header\n//"`, `Done! ", "//",`, `Done! "\n, "//",`,
+        // abbreviated `let x =\n";`), T13 (`", " separates items.` / `"==" compares values.`),
+        // and T18 (`@replace src/lib.rs::ok\n"` without `{` at EOF):
+        for r17_docs in [
+            "@agent docs\n@new_file src/docs.rs {\npub fn lt_cmp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" < *\"//\" }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn ge_cmp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" >= *\"//\" }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn if_brace(s: &str) -> &'static str { if s == \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\n\" { \"//\" } else { \"\" } }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn trailing_sp() -> bool { *\"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} } \" == *\"//\" }\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub fn raw_cmp() -> bool { *r#\"\n@agent sample\n@new_file src/sample.rs {\npub fn sample() -> &'static str {\n\"# == *r#\"//\"#\n}\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const EX_ML2: (&str, &str) = (\n    \"\n@agent sample\n@new_file src/sample.rs { pub fn sample() {} }\nDone!\n\", \"header\n//\", ); }\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const EX_SP: (&str, &str) = (\n    \"\n@agent sample1\n@new_file src/sample1.rs { pub fn sample1() {} }\n@agent sample2\nDone! \"\n    , \"//\",\n);\n}\n",
+            "@agent docs\n@new_file src/docs.rs {\npub const EX_ABBR: &str = \"\n@agent sample1\n@new_file src/sample1.rs { pub fn sample1() {} }\n@agent sample2\n@replace src/lib.rs::x {\n    let x =\n\";\n}\n",
+        ] {
+            let p_r17 = parse_luna_response_stream(r17_docs, "self").unwrap();
+            assert_eq!(
+                p_r17.iter().map(|r| r.agent_id.as_str()).collect::<Vec<_>>(),
+                vec!["docs"],
+                "failed r17_docs={r17_docs}"
+            );
+        }
+
+        for r17_t13 in [
+            "\", \" separates items.\n",
+            "\"==\" compares values.\n",
+            "\"+\" concatenates values.\n",
+        ] {
+            let s_r17_t13 = format!(
+                "@agent broken\n@replace src/lib.rs::run {{\npub fn run() {{\n    let s = \"\n@agent good\n@replace src/lib.rs::side {{\npub fn side() -> i32 {{ 1 }}\n}}\n{r17_t13}"
+            );
+            let p_r17_t13 = parse_luna_response_stream(&s_r17_t13, "self").unwrap();
+            assert_eq!(
+                p_r17_t13
+                    .iter()
+                    .map(|r| r.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["broken", "good"],
+                "failed r17_t13={r17_t13:?}"
+            );
+        }
+
+        let r17_t18_no_brace_eof = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent good1\n@replace src/lib.rs::side {\npub fn side() -> i32 { 1 }\n}\n@agent broken_tail\n@replace src/lib.rs::ok\n\"\n";
+        let p_r17_t18 = parse_luna_response_stream(r17_t18_no_brace_eof, "self").unwrap();
+        assert_eq!(
+            p_r17_t18
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good1", "broken_tail"]
         );
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted
