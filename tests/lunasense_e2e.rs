@@ -5358,3 +5358,308 @@ fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blitz_devin_pr10_cross_branch_vendored_deps_out_dir_nested_target_member_and_custom_verify() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_devin_pr10_{}_{}",
+        std::process::id(),
+        ts
+    ));
+
+    let run_git = |repo: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // =========================================================================
+    // 1 & 2 & 4: Cross-branch vendored dep missing file (`BUG_0001`),
+    //            stale `build.rs` `OUT_DIR` file (`BUG_0002`), and
+    //            custom `--verify` reading `./target/debug/build` (`BUG_0004`).
+    // =========================================================================
+    let repo1 = base.join("repo_vendor_outdir");
+    std::fs::create_dir_all(repo1.join("src")).unwrap();
+    std::fs::create_dir_all(repo1.join(".cargo")).unwrap();
+    std::fs::create_dir_all(repo1.join("vendor/ext_math/src")).unwrap();
+
+    std::fs::write(
+        repo1.join("vendor/ext_math/Cargo.toml"),
+        "[package]\nname = \"ext_math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo1.join("vendor/ext_math/src/lib.rs"),
+        "pub mod sub;\npub fn calc(v: i32) -> i32 { sub::inner(v) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo1.join("vendor/ext_math/src/sub.rs"),
+        "pub fn inner(v: i32) -> i32 { v * 3 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo1.join("vendor/ext_math/.cargo-checksum.json"),
+        "{\"files\":{}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo1.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo1.join("Cargo.toml"),
+        "[package]\nname = \"app_pr10\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_math = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo1.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=tables.input\");\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/always_marker.txt\"), \"ok\").unwrap();\n    if std::path::Path::new(\"tables.input\").exists() {\n        std::fs::write(format!(\"{out}/tables.rs\"), \"pub const GEN_TABLE: i32 = 50;\\n\").unwrap();\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo1.join("tables.input"), "enable\n").unwrap();
+    std::fs::write(
+        repo1.join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/tables.rs\"));\npub fn entry(x: i32) -> i32 {\n    ext_math::calc(x) + GEN_TABLE\n}\n",
+    )
+    .unwrap();
+
+    assert!(std::process::Command::new("cargo")
+        .current_dir(&repo1)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    run_git(&repo1, &["init", "-q"]);
+    run_git(&repo1, &["config", "user.email", "test@lunasense.local"]);
+    run_git(&repo1, &["config", "user.name", "Lunasense Test"]);
+    run_git(&repo1, &["checkout", "-q", "-b", "branch_a"]);
+    run_git(&repo1, &["add", "."]);
+    run_git(&repo1, &["commit", "-q", "-m", "branch_a baseline"]);
+
+    // Branch B1 (`no_tables`): `tables.input` removed and `src/lib.rs` doesn't include `tables.rs` yet.
+    run_git(&repo1, &["checkout", "-q", "-b", "no_tables"]);
+    std::fs::remove_file(repo1.join("tables.input")).unwrap();
+    std::fs::write(
+        repo1.join("src/lib.rs"),
+        "pub fn entry(x: i32) -> i32 {\n    ext_math::calc(x)\n}\n",
+    )
+    .unwrap();
+    run_git(&repo1, &["add", "-A"]);
+    run_git(&repo1, &["commit", "-q", "-m", "remove tables.input"]);
+
+    // Branch B2 (`broken_vendor`): identical Cargo.toml & Cargo.lock, but `vendor/ext_math/src/sub.rs` missing!
+    run_git(&repo1, &["checkout", "-q", "branch_a"]);
+    run_git(&repo1, &["checkout", "-q", "-b", "broken_vendor"]);
+    std::fs::remove_file(repo1.join("vendor/ext_math/src/sub.rs")).unwrap();
+    run_git(&repo1, &["add", "-A"]);
+    run_git(&repo1, &["commit", "-q", "-m", "missing vendor sub.rs"]);
+    run_git(&repo1, &["checkout", "-q", "branch_a"]);
+
+    // Warm `blitz_cargo_target` on `branch_a` (populates both `ext_math` artifact and `OUT_DIR/tables.rs`).
+    let ok_a = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::entry {\npub fn entry(x: i32) -> i32 {\n    ext_math::calc(x) + GEN_TABLE + 1\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "branch_a".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("warm branch_a".to_string()),
+        },
+    )
+    .expect("branch_a should pass");
+    assert!(ok_a.ok);
+
+    // BUG_0002 check: patching `no_tables` to re-reference `$OUT_DIR/tables.rs` MUST FAIL (no stale OUT_DIR!).
+    let stale_outdir_res = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_out".to_string(),
+            raw_text: "@file_header src/lib.rs {\ninclude!(concat!(env!(\"OUT_DIR\"), \"/tables.rs\"));\n}\n@replace src/lib.rs::entry {\npub fn entry(x: i32) -> i32 {\n    ext_math::calc(x) + GEN_TABLE\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "no_tables".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: false,
+            strict_clean_worktree: false,
+            commit_message: Some("must fail missing tables.rs".to_string()),
+        },
+    );
+    assert!(
+        stale_outdir_res.is_err(),
+        "BUG_0002: stale OUT_DIR generated file from another branch must NOT persist"
+    );
+
+    // Re-warm `branch_a` so `ext_math` cache state is valid, then test `broken_vendor` (`BUG_0001`).
+    let ok_a2 = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w1".to_string(),
+            raw_text: "@replace src/lib.rs::entry {\npub fn entry(x: i32) -> i32 {\n    ext_math::calc(x) + GEN_TABLE + 2\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "branch_a".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("rewarm branch_a".to_string()),
+        },
+    )
+    .expect("branch_a rewarm should pass");
+    assert!(ok_a2.ok);
+
+    // BUG_0001 check: patching only `src/lib.rs` on `broken_vendor` MUST FAIL due to missing `vendor/ext_math/src/sub.rs`!
+    let broken_vendor_res = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_vend".to_string(),
+            raw_text: "@replace src/lib.rs::entry {\npub fn entry(x: i32) -> i32 {\n    ext_math::calc(x) + GEN_TABLE + 9\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "broken_vendor".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: false,
+            strict_clean_worktree: false,
+            commit_message: Some("must fail broken vendor".to_string()),
+        },
+    );
+    assert!(
+        broken_vendor_res.is_err(),
+        "BUG_0001: altered/incomplete vendored dependency on another branch must NOT pass via cached artifacts"
+    );
+
+    // BUG_0004 check: custom `--verify` inspecting `./target/debug/build` in Cleanroom MUST find generated build outputs!
+    let custom_verify_cmd = if cfg!(windows) {
+        "dir target\\debug\\build >nul"
+    } else {
+        "test -d target/debug/build"
+    };
+    let custom_ver_ok = lunasense::run_blitz(
+        &repo1,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_cust".to_string(),
+            raw_text: "@replace src/lib.rs::entry {\npub fn entry(x: i32) -> i32 {\n    ext_math::calc(x) + GEN_TABLE + 3\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "branch_a".to_string(),
+            partial: false,
+            fast_rmeta: false,
+            verify_cmd: Some(custom_verify_cmd.to_string()),
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("custom verify sees ./target/debug/build".to_string()),
+        },
+    )
+    .expect("BUG_0004: custom --verify command must see ./target/debug/build inside Cleanroom");
+    assert!(custom_ver_ok.ok);
+
+    // =========================================================================
+    // 3: Workspace member located under `crates/target` (`BUG_0003`).
+    // =========================================================================
+    let repo2 = base.join("repo_ws_target_member");
+    std::fs::create_dir_all(repo2.join("crates/app/src")).unwrap();
+    std::fs::create_dir_all(repo2.join("crates/target/src")).unwrap();
+    std::fs::write(
+        repo2.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app\", \"crates/target\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo2.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"ws_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo2.join("crates/app/src/lib.rs"),
+        "pub fn app_fn() -> i32 {\n    10\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo2.join("crates/target/Cargo.toml"),
+        "[package]\nname = \"ws_target_backend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo2.join("crates/target/src/lib.rs"),
+        "pub fn emit_code() -> i32 {\n    11\n}\n",
+    )
+    .unwrap();
+
+    run_git(&repo2, &["init", "-q"]);
+    run_git(&repo2, &["config", "user.email", "test@lunasense.local"]);
+    run_git(&repo2, &["config", "user.name", "Lunasense Test"]);
+    run_git(&repo2, &["add", "."]);
+    run_git(
+        &repo2,
+        &["commit", "-q", "-m", "init workspace with crates/target"],
+    );
+
+    let ws_ok = lunasense::run_blitz(
+        &repo2,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_ws1".to_string(),
+            raw_text: "@replace crates/target/src/lib.rs::emit_code {\npub fn emit_code() -> i32 {\n    22\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("warm crates/target".to_string()),
+        },
+    )
+    .expect("crates/target valid edit should pass");
+    assert!(ws_ok.ok);
+
+    // Immediate same-length type error inside `crates/target/src/lib.rs` MUST be rejected!
+    let ws_bad = lunasense::run_blitz(
+        &repo2,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_ws_bad".to_string(),
+            raw_text: "@replace crates/target/src/lib.rs::emit_code {\npub fn emit_code() -> i32 {\n    \"\"\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: true,
+            verify_cmd: None,
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("broken crates/target must fail".to_string()),
+        },
+    );
+    assert!(
+        ws_bad.is_err(),
+        "BUG_0003: workspace member under `crates/target` must have its fingerprint invalidated"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
