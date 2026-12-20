@@ -84,28 +84,26 @@ lunasense space setup --zero-shot --repo /path/to/your-repo
 2 シンボル以下の小規模改修は直接編集を推奨します。3 シンボル以上や同一ハブファイルへの並列改修では、`pack` で必要シンボルだけを抽出し、並列ワーカーから `@replace` ブロックを回収して `blitz` で一括合成・検証します。
 
 ```bash
-# 1. 対象シンボルだけの軽量コンテキストパックを生成
-lunasense pack \
-  --repo . \
-  --target w1=src/daemon.rs::escape_json::"制御文字のエスケープを追加" \
-  --target w2=src/daemon.rs::is_loopback_ip::"IPv6ループバック判定を厳格化" \
-  -o /tmp/pack.json
+# 0. シンボル一覧・行番号の高速検索（ファイル名サフィックス解決対応）
+lunasense pack --repo . --list blitz.rs --filter cleanroom
 
-# 2. 各ワーカーの応答（agent_id と @replace ブロック）を JSON 配列で保存
-# 例: /tmp/responses.json
-# [
-#   {"agent_id": "w1", "response": "@replace src/daemon.rs::escape_json\nfn escape_json(...) { ... }\n@end"},
-#   {"agent_id": "w2", "response": "@replace src/daemon.rs::is_loopback_ip\nfn is_loopback_ip(...) { ... }\n@end"}
-# ]
+# 1. 対象シンボルだけの軽量コンテキストパックを生成（--compact で重複プロンプトを省略しトークン約60%削減）
+lunasense pack --repo . --compact \
+  --target w1=daemon.rs::escape_json::"制御文字のエスケープを追加" \
+  --target w2=daemon.rs::is_loopback_ip::"IPv6ループバック判定を厳格化"
 
-# 3. 同一ファイル並列マージ + 高速 .rmeta 検証 + 故障シンボルのみ隔離して健全分を昇格
-lunasense blitz \
-  --repo . \
-  --responses /tmp/responses.json \
-  --partial \
-  --fast-rmeta \
-  --strict-clean-worktree \
-  --sync-worktree
+# 2. JSONエスケープ・一時ファイル不要の --stdin ストリーム（@agent セクションまたは --responses JSON）で一括マージ・検証
+lunasense blitz --repo . --stdin --partial --fast-rmeta --strict-clean-worktree --sync-worktree << 'LUNA'
+@agent w1
+@replace src/daemon.rs::escape_json {
+pub fn escape_json(s: &str) -> String { /* ... */ s.to_string() }
+}
+
+@agent w2
+@replace src/daemon.rs::is_loopback_ip {
+pub fn is_loopback_ip(ip: std::net::IpAddr) -> bool { ip.is_loopback() }
+}
+LUNA
 ```
 
 テストまで通す場合は `--verify "cargo test --all-targets"` を追加します。

@@ -7,8 +7,9 @@
 
 use crate::blast::{HypotheticalChange, WhatIfConfig};
 use crate::blitz::{
-    blitz_report_to_json, pack_report_to_json, parse_luna_patches, resolve_default_sync_worktree,
-    run_blitz, run_pack, BlitzConfig, BlitzResponseInput, PackTarget,
+    blitz_report_to_json, pack_report_to_json_with_options, parse_luna_patches,
+    parse_luna_response_stream, resolve_default_sync_worktree, run_blitz, run_list_symbols,
+    run_pack, symbol_list_report_to_json, BlitzConfig, BlitzResponseInput, PackTarget,
 };
 use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::GateDecision;
@@ -527,10 +528,21 @@ impl McpServer {
                 ]))
             }
             "space_pack" => {
+                if let Some(list_file) = args.get_str("list_file") {
+                    if args.get("targets").is_some() {
+                        return Err("cannot combine `list_file` with `targets`".to_string());
+                    }
+                    let filter = args.get_str("filter");
+                    let rep =
+                        run_list_symbols(self.space.repo_root(), &[list_file.to_string()], filter)?;
+                    return Ok(symbol_list_report_to_json(&rep));
+                }
+                let compact = args.get_bool("compact").unwrap_or(false);
+                let include_contracts = args.get_bool("include_contracts").unwrap_or(true);
                 let arr = args
                     .get("targets")
                     .and_then(JsonVal::as_arr)
-                    .ok_or("missing `targets` array")?;
+                    .ok_or("missing `targets` array (or `list_file`)")?;
                 let mut targets = Vec::with_capacity(arr.len());
                 for item in arr {
                     let agent_id = item
@@ -558,15 +570,15 @@ impl McpServer {
                     });
                 }
                 let rep = run_pack(self.space.repo_root(), &targets)?;
-                Ok(pack_report_to_json(&rep))
+                Ok(pack_report_to_json_with_options(
+                    &rep,
+                    compact,
+                    include_contracts,
+                ))
             }
             "space_blitz" => {
-                let arr = args
-                    .get("responses")
-                    .and_then(JsonVal::as_arr)
-                    .ok_or("missing `responses` array")?;
                 // Enforce active Space leases and fencing tokens so MCP callers cannot bypass
-                // exclusive worker ownership held in `AgentGitSpace`.
+                // exclusive worker ownership held in `AgentGitSpace` (via either `responses` or `raw_stream`).
                 let status = self.space.status_json();
                 let active_leases: Vec<(String, u64, Vec<String>)> = status
                     .get("leases")
@@ -584,42 +596,69 @@ impl McpServer {
                     })
                     .unwrap_or_default();
 
-                let mut responses = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let agent_id = item
-                        .get_str("agent_id")
-                        .ok_or("missing `agent_id`")?
-                        .to_string();
-                    let provided_token = item.get_u64("fencing_token");
-                    let raw_text = item
-                        .get_str("raw_text")
-                        .or_else(|| item.get_str("patch"))
-                        .ok_or("missing `raw_text`")?
-                        .to_string();
-
+                let check_lease_for_entry = |agent_id: &str,
+                                             raw_text: &str,
+                                             provided_token: Option<u64>|
+                 -> Result<(), String> {
                     if !active_leases.is_empty() {
-                        if let Ok(parsed) = parse_luna_patches(&agent_id, &raw_text) {
+                        if let Ok(parsed) = parse_luna_patches(agent_id, raw_text) {
                             for ap in &parsed {
                                 let target_path = ap.op.file_path();
                                 for (owner, lease_tok, leased_paths) in &active_leases {
                                     if leased_paths.iter().any(|p| p == target_path) {
-                                        if owner != &agent_id {
+                                        if owner != agent_id {
                                             return Err(format!(
-                                                "lease violation: `{target_path}` is exclusively leased by `{owner}` (rejected `{agent_id}`)"
-                                            ));
+                                                    "lease violation: `{target_path}` is exclusively leased by `{owner}` (rejected `{agent_id}`)"
+                                                ));
                                         }
                                         if provided_token != Some(*lease_tok) {
                                             return Err(format!(
-                                                "fencing token mismatch for `{agent_id}` on leased `{target_path}` (expected {lease_tok})"
-                                            ));
+                                                    "fencing token mismatch for `{agent_id}` on leased `{target_path}` (expected {lease_tok})"
+                                                ));
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    Ok(())
+                };
 
-                    responses.push(BlitzResponseInput { agent_id, raw_text });
+                let mut responses = Vec::new();
+                if let Some(raw_stream) = args.get_str("raw_stream") {
+                    if args.get("responses").is_some() {
+                        return Err("cannot combine `raw_stream` with `responses`".to_string());
+                    }
+                    let default_aid = args.get_str("default_agent_id").unwrap_or("self");
+                    let top_token = args.get_u64("fencing_token");
+                    let tokens_map = args.get("fencing_tokens");
+                    for entry in parse_luna_response_stream(raw_stream, default_aid)? {
+                        let tok = tokens_map
+                            .and_then(|obj| obj.get_u64(&entry.agent_id))
+                            .or(top_token);
+                        check_lease_for_entry(&entry.agent_id, &entry.raw_text, tok)?;
+                        responses.push(entry);
+                    }
+                } else {
+                    let arr = args
+                        .get("responses")
+                        .and_then(JsonVal::as_arr)
+                        .ok_or("missing `responses` array (or `raw_stream`)")?;
+                    responses.reserve(arr.len());
+                    for item in arr {
+                        let agent_id = item
+                            .get_str("agent_id")
+                            .ok_or("missing `agent_id`")?
+                            .to_string();
+                        let provided_token = item.get_u64("fencing_token");
+                        let raw_text = item
+                            .get_str("raw_text")
+                            .or_else(|| item.get_str("patch"))
+                            .ok_or("missing `raw_text`")?
+                            .to_string();
+                        check_lease_for_entry(&agent_id, &raw_text, provided_token)?;
+                        responses.push(BlitzResponseInput { agent_id, raw_text });
+                    }
                 }
                 let branch = args.get_str("branch").unwrap_or("HEAD").to_string();
                 let default_sync = resolve_default_sync_worktree(self.space.repo_root(), &branch);
@@ -1049,13 +1088,13 @@ fn build_tools_list() -> JsonVal {
             ),
             tool_descriptor(
                 "space_pack",
-                "Scan Rust source files and emit compact Zero-Tool 1-Turn subagent prompt packets (exact Type::fn_name spans + sibling contracts) for parallel Symbol-Blitz.",
-                &["targets"],
+                "Scan Rust source files (accepting unique trailing path suffixes, `compact: true` to omit duplicate prompt text, or `list_file` + `filter` for fast symbol discovery) for Symbol-Blitz.",
+                &[],
             ),
             tool_descriptor(
                 "space_blitz",
-                "Merge disjoint intra-file @replace/@insert_after/@file_header/@new_file patches from N Zero-Tool subagents, isolate broken functions by line-range while promoting healthy siblings in the same file, and commit via Git object store.",
-                &["responses"],
+                "Merge disjoint intra-file @replace/@insert_after/@file_header/@new_file patches from `responses` or unescaped `raw_stream` (with optional `@agent <id>` sections), isolate culprits, and commit via Git object store.",
+                &[],
             ),
             tool_descriptor(
                 "lunasense_verify_mux",

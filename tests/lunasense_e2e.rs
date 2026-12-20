@@ -6655,3 +6655,320 @@ fn blitz_pass2_rollback_preserves_nested_target_ci_deps_and_tracked_uppercase_ta
     let _ = std::fs::remove_dir_all(&victim_outside);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blitz_compact_pack_suffix_list_stdin_multi_agent_stream_and_bidirectional_rmeta_cache() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = std::env::temp_dir().join(format!("lunasense_pr11_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src/nested")).unwrap();
+    std::fs::create_dir_all(repo.join("src/dup_a")).unwrap();
+    std::fs::create_dir_all(repo.join("src/dup_b")).unwrap();
+
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"fast_ux_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/nested/engine_core.rs"),
+        "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n\npub fn beta(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/dup_a/common.rs"),
+        "pub fn ca() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/dup_b/common.rs"),
+        "pub fn cb() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod nested { pub mod engine_core; }\npub mod dup_a { pub mod common; }\npub mod dup_b { pub mod common; }\npub fn entry(v: i32) -> i32 { nested::engine_core::alpha(v) + nested::engine_core::beta(v) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/main.rs"),
+        "fn cli_helper(v: i32) -> i32 {\n    fast_ux_demo::entry(v)\n}\n\nfn main() {\n    println!(\"{} {}\", env!(\"CARGO_PKG_VERSION\"), cli_helper(3));\n}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@lunasense.dev"][..],
+        &["config", "user.name", "Lunasense Test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "seed fast ux demo"][..],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let bin = env!("CARGO_BIN_EXE_lunasense");
+
+    // 1. `pack --list <unique_suffix> --filter <substr>` resolves `engine_core.rs` -> `src/nested/engine_core.rs`
+    let list_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--list",
+            "engine_core.rs",
+            "--filter",
+            "BET",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json = lunasense::JsonVal::parse(&String::from_utf8_lossy(&list_out.stdout)).unwrap();
+    assert_eq!(list_json.get_u64("total_symbols"), Some(2));
+    assert_eq!(list_json.get_u64("matched_symbols"), Some(1));
+    let syms = list_json.get("symbols").unwrap().as_arr().unwrap();
+    assert_eq!(
+        syms[0].get_str("file_path"),
+        Some("src/nested/engine_core.rs")
+    );
+    assert_eq!(syms[0].get_str("qualified_symbol"), Some("beta"));
+
+    // Ambiguous suffix `common.rs` MUST fail closed with both candidates listed!
+    let ambig_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--list",
+            "common.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ambig_out.status.success());
+    let ambig_err = String::from_utf8_lossy(&ambig_out.stderr);
+    assert!(
+        ambig_err.contains("ambiguous target file suffix")
+            && ambig_err.contains("src/dup_a/common.rs")
+            && ambig_err.contains("src/dup_b/common.rs"),
+        "ambig_err={ambig_err}"
+    );
+
+    // Symlink at exact path `evil_link.rs` MUST NOT be masked by `src/nested/evil_link.rs`!
+    #[cfg(unix)]
+    {
+        std::fs::write(repo.join("src/nested/evil_link.rs"), "pub fn ok() {}\n").unwrap();
+        std::os::unix::fs::symlink(
+            repo.join("src/nested/evil_link.rs"),
+            repo.join("evil_link.rs"),
+        )
+        .unwrap();
+        let sym_out = Command::new(bin)
+            .args([
+                "pack",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--target",
+                "w1=evil_link.rs::ok",
+            ])
+            .output()
+            .unwrap();
+        assert!(!sym_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&sym_out.stderr).contains("symlink"),
+            "symlink at exact path must fail closed"
+        );
+        std::fs::remove_file(repo.join("evil_link.rs")).unwrap();
+        std::fs::remove_file(repo.join("src/nested/evil_link.rs")).unwrap();
+    }
+
+    // 2. `pack --compact` omits `zero_tool_prompt` and cuts JSON payload size by > 45%
+    let full_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--target",
+            "w1=engine_core.rs::alpha::Add ten",
+        ])
+        .output()
+        .unwrap();
+    let compact_out = Command::new(bin)
+        .args([
+            "pack",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--compact",
+            "--target",
+            "w1=engine_core.rs::alpha::Add ten",
+        ])
+        .output()
+        .unwrap();
+    assert!(full_out.status.success() && compact_out.status.success());
+    assert!(compact_out.stdout.len() * 100 < full_out.stdout.len() * 65);
+    let compact_val =
+        lunasense::JsonVal::parse(&String::from_utf8_lossy(&compact_out.stdout)).unwrap();
+    let pkt0 = &compact_val.get("packets").unwrap().as_arr().unwrap()[0];
+    assert_eq!(pkt0.get_str("file_path"), Some("src/nested/engine_core.rs"));
+    assert!(pkt0.get("current_source").is_some());
+    assert!(pkt0.get("zero_tool_prompt").is_none());
+
+    // 3. `blitz --stdin` with multi-agent `@agent` headers, embedded `@agent` inside a Rust string
+    //    literal (must NOT split patch!), and partial fault isolation (`w_bad` isolated, `w_good` promoted)!
+    let raw_stream = r#"
+@agent w_good
+@replace src/nested/engine_core.rs::alpha {
+pub fn alpha(x: i32) -> i32 {
+    let _literal_guard = "@agent must_not_hijack_inside_rust_body";
+    x + 10
+}
+}
+
+@agent w_bad
+@replace src/nested/engine_core.rs::beta {
+pub fn beta(x: i32) -> i32 {
+    "type_error_in_beta"
+}
+}
+"#;
+    let mut child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw_stream.as_bytes())
+        .unwrap();
+    let stream_res = child.wait_with_output().unwrap();
+    assert!(
+        stream_res.status.success(),
+        "blitz --stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stream_res.stdout),
+        String::from_utf8_lossy(&stream_res.stderr)
+    );
+    let stream_stdout = String::from_utf8_lossy(&stream_res.stdout);
+    assert!(
+        stream_stdout.contains("\"promoted_agents\":[\"w_good\"]"),
+        "{stream_stdout}"
+    );
+    assert!(
+        stream_stdout.contains("\"isolated_agents\":[\"w_bad\"]"),
+        "{stream_stdout}"
+    );
+    assert!(repo.join(".git/lunasense/libblitz_cached.rmeta").is_file());
+    assert!(repo.join(".git/lunasense/blitz_rmeta_cache.tsv").is_file());
+
+    // 4. `src/main.rs`-only edit via `--stdin` hits cached `libblitz_cached.rmeta` (Short-Circuit A),
+    //    while STILL catching a real compile error in `src/main.rs` first!
+    let bad_main_stream =
+        "@replace src/main.rs::cli_helper {\nfn cli_helper(v: i32) -> i32 { \"bad_main\" }\n}\n";
+    let mut bad_main_child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bad_main_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(bad_main_stream.as_bytes())
+        .unwrap();
+    assert!(
+        !bad_main_child.wait_with_output().unwrap().status.success(),
+        "compile error in src/main.rs must still be caught when reusing libblitz_cached.rmeta"
+    );
+
+    let good_main_stream = "@replace src/main.rs::cli_helper {\nfn cli_helper(v: i32) -> i32 { fast_ux_demo::entry(v) + 100 }\n}\n";
+    let mut good_main_child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--agent",
+            "main_editor",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    good_main_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(good_main_stream.as_bytes())
+        .unwrap();
+    let good_main_res = good_main_child.wait_with_output().unwrap();
+    assert!(
+        good_main_res.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&good_main_res.stdout),
+        String::from_utf8_lossy(&good_main_res.stderr)
+    );
+    assert!(String::from_utf8_lossy(&good_main_res.stdout)
+        .contains("\"promoted_agents\":[\"main_editor\"]"));
+
+    // Breaking a public signature in `src/lib.rs` (changing `entry(v: i32)` -> `entry(v: i32, y: i32)`)
+    // MUST change `lib.rmeta`, invalidate Short-Circuit B, run `bin_cmd` on `src/main.rs`, and reject!
+    let break_sig_stream = "@replace src/lib.rs::entry {\npub fn entry(v: i32, y: i32) -> i32 { nested::engine_core::alpha(v) + nested::engine_core::beta(y) }\n}\n";
+    let mut break_sig_child = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--no-partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    break_sig_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(break_sig_stream.as_bytes())
+        .unwrap();
+    assert!(
+        !break_sig_child.wait_with_output().unwrap().status.success(),
+        "breaking public lib signature used by src/main.rs must invalidate bin short-circuit and fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

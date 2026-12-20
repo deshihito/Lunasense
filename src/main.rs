@@ -2,9 +2,11 @@
 
 use lunasense::{
     benchmark_space_vs_worktrees, escape_json, format_blitz_report_json_string,
-    format_pack_report_json_string, load_engine_from_file, render_zero_shot_agents_md,
-    render_zero_shot_claude_md, run_blitz, run_pack, send_daemon_request_with_token,
-    try_generate_daemon_auth_token, verify_multiplexed_rust_candidates, write_agent_mcp_configs,
+    format_pack_report_json_string_with_options, format_symbol_list_report_json_string,
+    load_engine_from_file, parse_luna_response_stream, render_zero_shot_agents_md,
+    render_zero_shot_claude_md, run_blitz, run_list_symbols, run_pack,
+    send_daemon_request_with_token, try_generate_daemon_auth_token,
+    verify_multiplexed_rust_candidates, write_agent_mcp_configs,
     zero_shot_orchestration_instructions, AgentGitSpace, BlitzConfig, BlitzResponseInput,
     BvocabTokenizer, ContractDfaState, DaemonServer, EpochFilter, FileArtifact, GateConfig,
     GateDecision, GraftedDraftTree, HypotheticalChange, JsonVal, LunasenseEngine, McpServer,
@@ -14,7 +16,7 @@ use lunasense::{
 };
 use std::env;
 use std::fs;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -48,8 +50,8 @@ fn print_usage() {
            lunasense space what-if --change <sig:sym=new_sig|expr> [--budget N] [--repo <git_dir>]\n  \
            lunasense space add-constraint --statement <expr> [--module <mod>] [--repo <git_dir>]\n  \
            lunasense space integrate [--verify <cmd>] [--sync-worktree] [--partial] [--strict-clean-worktree] [--repo <git_dir>]\n  \
-           lunasense pack --target <agent>=<file>::<symbol>[::<instruction>] ... [--targets-json <file.json>] [--repo <git_dir>] [-o <out.json>]\n  \
-           lunasense blitz --responses <responses.json> [--repo <git_dir>] [--branch HEAD] [--partial] [--no-partial] [--fast-rmeta] [--no-fast-rmeta] [--verify <cmd>] [--sync-worktree] [--strict-clean-worktree] [--no-strict-clean-worktree] [-m <msg>]\n  \
+           lunasense pack [--compact] [--no-contracts] --target <agent>=<file_or_suffix>::<symbol>[::<instruction>] ... | --list <file_or_suffix> [--filter <substr>] [--repo <git_dir>] [-o <out.json>]\n  \
+           lunasense blitz (--responses <responses.json> | --stdin [--agent <id>] | --response <agent>=<file>) [--repo <git_dir>] [--branch HEAD] [--partial] [--fast-rmeta] [--verify <cmd>] [--sync-worktree] [--strict-clean-worktree] [-m <msg>]\n  \
            lunasense verify-mux --candidate <id>=<file.rs> [--candidate <id2>=<file2.rs> ...] [--metadata-only]\n  \
            lunasense mcp serve [--repo <git_dir>] [--index <in.lsidx>] [--branch main]\n  \
            lunasense bench [--tokens N]\n  \
@@ -1732,40 +1734,41 @@ fn parse_pack_target_spec_with_repo(
             let mut resolved_from_file: Option<(&str, &str)> = None;
             if sym_and_inst.contains("::") {
                 if let Some(root) = repo_dir {
-                    if let (Ok(canon_root), Ok(rel)) = (
-                        fs::canonicalize(root),
-                        lunasense::validate_repo_rel_path(fp),
-                    ) {
-                        if let Ok(src) =
-                            lunasense::read_repo_file_no_symlink(&canon_root, root, &rel)
+                    if let Ok(canon_root) = fs::canonicalize(root) {
+                        if let Ok(rel) =
+                            lunasense::resolve_unique_repo_file_path(&canon_root, root, fp)
                         {
-                            let spans = lunasense::extract_symbol_spans(&rel, &src);
-                            if lunasense::find_symbol_span_in_source(
-                                &spans,
-                                &rel,
-                                Some(&src),
-                                sym_and_inst,
-                            )
-                            .is_ok()
+                            if let Ok(src) =
+                                lunasense::read_repo_file_no_symlink(&canon_root, root, &rel)
                             {
-                                resolved_from_file = Some((sym_and_inst, DEFAULT_INST));
-                            } else {
-                                let sep_indices: Vec<usize> =
-                                    sym_and_inst.match_indices("::").map(|(i, _)| i).collect();
-                                for &idx in sep_indices.iter().rev() {
-                                    let cand = sym_and_inst[..idx].trim();
-                                    if !cand.is_empty()
-                                        && lunasense::find_symbol_span_in_source(
-                                            &spans,
-                                            &rel,
-                                            Some(&src),
-                                            cand,
-                                        )
-                                        .is_ok()
-                                    {
-                                        resolved_from_file =
-                                            Some((cand, sym_and_inst[idx + 2..].trim()));
-                                        break;
+                                let spans = lunasense::extract_symbol_spans(&rel, &src);
+                                if lunasense::find_symbol_span_in_source(
+                                    &spans,
+                                    &rel,
+                                    Some(&src),
+                                    sym_and_inst,
+                                )
+                                .is_ok()
+                                {
+                                    resolved_from_file = Some((sym_and_inst, DEFAULT_INST));
+                                } else {
+                                    let sep_indices: Vec<usize> =
+                                        sym_and_inst.match_indices("::").map(|(i, _)| i).collect();
+                                    for &idx in sep_indices.iter().rev() {
+                                        let cand = sym_and_inst[..idx].trim();
+                                        if !cand.is_empty()
+                                            && lunasense::find_symbol_span_in_source(
+                                                &spans,
+                                                &rel,
+                                                Some(&src),
+                                                cand,
+                                            )
+                                            .is_ok()
+                                        {
+                                            resolved_from_file =
+                                                Some((cand, sym_and_inst[idx + 2..].trim()));
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1829,6 +1832,10 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     }
     let mut repo_dir = PathBuf::from(".");
     let mut out_path: Option<PathBuf> = None;
+    let mut compact = false;
+    let mut include_contracts = true;
+    let mut list_files: Vec<String> = Vec::new();
+    let mut filter: Option<String> = None;
     let mut pending: Vec<PendingTarget> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -1840,6 +1847,25 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             "-o" | "--out" => {
                 i += 1;
                 out_path = Some(PathBuf::from(args.get(i).ok_or("missing `--out` value")?));
+            }
+            "--compact" => compact = true,
+            "--no-compact" => compact = false,
+            "--no-contracts" => include_contracts = false,
+            "--list" => {
+                i += 1;
+                list_files.push(
+                    args.get(i)
+                        .ok_or("missing `--list <file_or_suffix>` value")?
+                        .clone(),
+                );
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(
+                    args.get(i)
+                        .ok_or("missing `--filter <substr>` value")?
+                        .clone(),
+                );
             }
             "--target" | "-t" => {
                 i += 1;
@@ -1888,17 +1914,30 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let mut targets: Vec<PackTarget> = Vec::with_capacity(pending.len());
-    for item in pending {
-        match item {
-            PendingTarget::Raw(spec) => {
-                targets.push(parse_pack_target_spec_with_repo(&spec, Some(&repo_dir))?);
-            }
-            PendingTarget::Parsed(t) => targets.push(t),
+
+    let json_str = if !list_files.is_empty() {
+        if !pending.is_empty() {
+            return Err("cannot combine `--list` with `--target` or `--targets-json`".to_string());
         }
-    }
-    let rep = run_pack(&repo_dir, &targets)?;
-    let json_str = format_pack_report_json_string(&rep);
+        let rep = run_list_symbols(&repo_dir, &list_files, filter.as_deref())?;
+        format_symbol_list_report_json_string(&rep)
+    } else {
+        if filter.is_some() {
+            return Err("`--filter` requires `--list <file_or_suffix>`".to_string());
+        }
+        let mut targets: Vec<PackTarget> = Vec::with_capacity(pending.len());
+        for item in pending {
+            match item {
+                PendingTarget::Raw(spec) => {
+                    targets.push(parse_pack_target_spec_with_repo(&spec, Some(&repo_dir))?);
+                }
+                PendingTarget::Parsed(t) => targets.push(t),
+            }
+        }
+        let rep = run_pack(&repo_dir, &targets)?;
+        format_pack_report_json_string_with_options(&rep, compact, include_contracts)
+    };
+
     if let Some(p) = out_path {
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1915,6 +1954,9 @@ fn cmd_blitz(args: &[String]) -> Result<(), String> {
     let mut repo_dir = PathBuf::from(".");
     let mut cfg = BlitzConfig::default();
     let mut explicit_sync: Option<bool> = None;
+    let mut read_from_stdin = false;
+    let mut default_agent_id = String::from("self");
+    let mut stream_files: Vec<PathBuf> = Vec::new();
     let mut responses: Vec<BlitzResponseInput> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -1935,6 +1977,17 @@ fn cmd_blitz(args: &[String]) -> Result<(), String> {
                 i += 1;
                 cfg.commit_message =
                     Some(args.get(i).ok_or("missing `--message` value")?.to_string());
+            }
+            "--stdin" => read_from_stdin = true,
+            "--agent" => {
+                i += 1;
+                default_agent_id = args.get(i).ok_or("missing `--agent` value")?.to_string();
+            }
+            "--stream-file" => {
+                i += 1;
+                stream_files.push(PathBuf::from(
+                    args.get(i).ok_or("missing `--stream-file` path")?,
+                ));
             }
             "--partial" => cfg.partial = true,
             "--no-partial" => cfg.partial = false,
@@ -1985,6 +2038,18 @@ fn cmd_blitz(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown `blitz` option `{other}`")),
         }
         i += 1;
+    }
+    for sf in &stream_files {
+        let raw_s = fs::read_to_string(sf)
+            .map_err(|e| format!("failed to read `{}`: {e}", sf.display()))?;
+        responses.extend(parse_luna_response_stream(&raw_s, &default_agent_id)?);
+    }
+    if read_from_stdin {
+        let mut raw_stdin = String::new();
+        io::stdin()
+            .read_to_string(&mut raw_stdin)
+            .map_err(|e| format!("failed reading `--stdin`: {e}"))?;
+        responses.extend(parse_luna_response_stream(&raw_stdin, &default_agent_id)?);
     }
     cfg.sync_worktree = explicit_sync
         .unwrap_or_else(|| lunasense::resolve_default_sync_worktree(&repo_dir, &cfg.branch));

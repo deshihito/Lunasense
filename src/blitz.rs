@@ -169,6 +169,26 @@ pub struct PackReport {
     pub packets: Vec<ZeroToolPacket>,
 }
 
+/// Compact symbol metadata entry returned by [`run_list_symbols`] (`lunasense pack --list`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolListEntry {
+    pub file_path: String,
+    pub qualified_symbol: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+}
+
+/// Summary report returned by [`run_list_symbols`].
+#[derive(Clone, Debug)]
+pub struct SymbolListReport {
+    pub scanned_files: usize,
+    pub total_symbols: usize,
+    pub matched_symbols: usize,
+    pub elapsed_ms: f64,
+    pub symbols: Vec<SymbolListEntry>,
+}
+
 /// Operation kind parsed from `@luna-patch` wire syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlitzPatchOp {
@@ -383,8 +403,10 @@ fn byte_offset_to_line(src: &str, offset: usize) -> usize {
 fn try_skip_raw_string(b: &[u8], i: usize) -> Option<usize> {
     let n = b.len();
     let is_r = b[i] == b'r' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'#');
-    let is_br =
-        b[i] == b'b' && i + 2 < n && b[i + 1] == b'r' && (b[i + 2] == b'"' || b[i + 2] == b'#');
+    let is_br = (b[i] == b'b' || b[i] == b'c')
+        && i + 2 < n
+        && b[i + 1] == b'r'
+        && (b[i + 2] == b'"' || b[i + 2] == b'#');
     if !is_r && !is_br {
         return None;
     }
@@ -442,8 +464,8 @@ fn try_skip_non_code_token(b: &[u8], i: usize) -> Option<usize> {
     if let Some(next) = try_skip_raw_string(b, i) {
         return Some(next);
     }
-    if c == b'"' || (c == b'b' && i + 1 < n && b[i + 1] == b'"') {
-        let mut p = if c == b'b' { i + 2 } else { i + 1 };
+    if c == b'"' || ((c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'"') {
+        let mut p = if c == b'"' { i + 1 } else { i + 2 };
         while p < n {
             if b[p] == b'\\' {
                 p = (p + 2).min(n);
@@ -932,8 +954,185 @@ pub fn find_symbol_span<'a>(
     find_symbol_span_in_source(spans, file_path, None, symbol)
 }
 
-/// Stage 1 (`lunasense pack`): lazily scan only the unique target files (rejecting symlinks and
-/// out-of-repo escapes) and generate self-contained Zero-Tool 1-Turn prompt packets.
+const MAX_REPO_SUFFIX_SCAN_ENTRIES: usize = 50_000;
+
+/// Resolve a validated repository-relative file path or a unique trailing path suffix (such as
+/// `"blitz.rs"` -> `"src/blitz.rs"` or `"cli/main.rs"` -> `"crates/cli/src/main.rs"`) without
+/// ever following symlinks.
+///
+/// If `repo_root.join(&rel)` (or any intermediate component of `rel`) exists on disk — including
+/// as a symlink or non-directory — returns `rel` directly so [`read_repo_file_no_symlink`]
+/// enforces its strict symlink/type rejection instead of masking it with a suffix fallback.
+pub fn resolve_unique_repo_file_path(
+    canon_repo: &Path,
+    repo_root: &Path,
+    raw_path: &str,
+) -> Result<String, String> {
+    let rel = validate_repo_rel_path(raw_path)?;
+    let segs: Vec<&str> = rel.split('/').collect();
+    let mut cur = repo_root.to_path_buf();
+    let mut missing = false;
+    for (idx, seg) in segs.iter().enumerate() {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Ok(rel);
+                }
+                if idx + 1 < segs.len() && !m.is_dir() {
+                    return Ok(rel);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                break;
+            }
+            Err(_) => return Ok(rel),
+        }
+    }
+    if !missing {
+        return Ok(rel);
+    }
+
+    let suffix_needle = format!("/{rel}");
+    let mut matches: Vec<String> = Vec::new();
+    let mut scanned: usize = 0;
+    let mut stack: Vec<(PathBuf, String)> = vec![(repo_root.to_path_buf(), String::new())];
+
+    while let Some((dir, prefix)) = stack.pop() {
+        let rd = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to scan repository `{}`: {e}", dir.display()))?;
+        for ent_res in rd {
+            let Ok(ent) = ent_res else {
+                continue;
+            };
+            scanned = scanned.saturating_add(1);
+            if scanned > MAX_REPO_SUFFIX_SCAN_ENTRIES {
+                return Err(format!(
+                    "target file `{rel}` not found directly and repository exceeds {MAX_REPO_SUFFIX_SCAN_ENTRIES} entries for suffix scan; pass exact repo-relative path"
+                ));
+            }
+            let fname = ent.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if name_str == ".git" || name_str == "target" || name_str == "node_modules" {
+                continue;
+            }
+            let ep = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let child_rel = if prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if meta.is_dir() {
+                stack.push((ep, child_rel));
+            } else if meta.is_file() && child_rel.ends_with(&suffix_needle) {
+                if let Ok(canon_f) = fs::canonicalize(&ep) {
+                    if canon_f.starts_with(canon_repo) {
+                        matches.push(child_rel);
+                    }
+                }
+            }
+        }
+    }
+
+    matches.sort();
+    match matches.len() {
+        0 => Err(format!("target file `{rel}` not found")),
+        1 => Ok(matches.remove(0)),
+        n => {
+            let preview = matches
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "ambiguous target file suffix `{rel}` ({n} matches: {preview}); specify exact repo-relative path"
+            ))
+        }
+    }
+}
+
+/// Fast lexical symbol discovery (`lunasense pack --list <file_or_suffix> [--filter <substr>]`).
+pub fn run_list_symbols(
+    repo_root: &Path,
+    file_specs: &[String],
+    filter: Option<&str>,
+) -> Result<SymbolListReport, String> {
+    let t0 = Instant::now();
+    if file_specs.is_empty() {
+        return Err("`pack --list` requires at least one file path or suffix".to_string());
+    }
+    let canon_repo = fs::canonicalize(repo_root)
+        .map_err(|e| format!("failed to canonicalize repo `{}`: {e}", repo_root.display()))?;
+    let needle_lower = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut ordered_rels: Vec<String> = Vec::new();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for raw in file_specs {
+        let rel = resolve_unique_repo_file_path(&canon_repo, repo_root, raw)?;
+        if !files.contains_key(&rel) {
+            let txt = read_repo_file_no_symlink(&canon_repo, repo_root, &rel)?;
+            files.insert(rel.clone(), txt);
+            ordered_rels.push(rel);
+        }
+    }
+
+    let mut total_symbols = 0usize;
+    let mut symbols = Vec::new();
+    for rel in &ordered_rels {
+        let Some(src) = files.get(rel) else {
+            continue;
+        };
+        let spans = extract_symbol_spans(rel, src);
+        total_symbols += spans.len();
+        for sp in spans {
+            let keep = match needle_lower.as_deref() {
+                None => true,
+                Some(n) => {
+                    sp.qualified_name.to_ascii_lowercase().contains(n)
+                        || sp.signature_preview.to_ascii_lowercase().contains(n)
+                        || sp
+                            .trait_qualified_name
+                            .as_ref()
+                            .is_some_and(|tq| tq.to_ascii_lowercase().contains(n))
+                }
+            };
+            if keep {
+                symbols.push(SymbolListEntry {
+                    file_path: sp.file_path,
+                    qualified_symbol: sp.qualified_name,
+                    start_line: sp.start_line,
+                    end_line: sp.end_line,
+                    signature: sp.signature_preview,
+                });
+            }
+        }
+    }
+
+    Ok(SymbolListReport {
+        scanned_files: files.len(),
+        total_symbols,
+        matched_symbols: symbols.len(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        symbols,
+    })
+}
+
+/// Stage 1 (`lunasense pack`): lazily scan only the unique target files (resolving unique trailing
+/// path suffixes while rejecting symlinks and out-of-repo escapes) and generate self-contained
+/// Zero-Tool 1-Turn prompt packets.
 pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, String> {
     let t0 = Instant::now();
     if targets.is_empty() {
@@ -942,13 +1141,15 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     let canon_repo = fs::canonicalize(repo_root)
         .map_err(|e| format!("failed to canonicalize repo `{}`: {e}", repo_root.display()))?;
 
+    let mut resolved_rels: Vec<String> = Vec::with_capacity(targets.len());
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     for t in targets {
-        let rel = validate_repo_rel_path(&t.file_path)?;
-        if let std::collections::btree_map::Entry::Vacant(ent) = files.entry(rel) {
+        let rel = resolve_unique_repo_file_path(&canon_repo, repo_root, &t.file_path)?;
+        if let std::collections::btree_map::Entry::Vacant(ent) = files.entry(rel.clone()) {
             let txt = read_repo_file_no_symlink(&canon_repo, repo_root, ent.key())?;
             ent.insert(txt);
         }
+        resolved_rels.push(rel);
     }
 
     let mut spans_by_file: HashMap<String, Vec<SymbolSpan>> = HashMap::new();
@@ -963,8 +1164,7 @@ pub fn run_pack(repo_root: &Path, targets: &[PackTarget]) -> Result<PackReport, 
     let mut packets = Vec::with_capacity(targets.len());
     let mut packed_prompts_bytes = 0usize;
 
-    for t in targets {
-        let rel = validate_repo_rel_path(&t.file_path)?;
+    for (t, rel) in targets.iter().zip(resolved_rels) {
         touched_files.insert(rel.clone());
         let src = files
             .get(&rel)
@@ -1178,6 +1378,173 @@ pub fn parse_luna_patches(agent_id: &str, raw_text: &str) -> Result<Vec<AgentPat
         ));
     }
     Ok(out)
+}
+
+fn validate_stream_agent_id(raw_id: &str) -> Result<String, String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!(
+            "invalid `@agent` identifier `{trimmed}` (must be 1..=128 ASCII chars)"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "invalid `@agent` identifier `{trimmed}` (allowed characters: `[A-Za-z0-9_.-]`)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_horizontal_line_start(bytes: &[u8], pos: usize) -> bool {
+    let mut k = pos;
+    while k > 0 {
+        let prev = bytes[k - 1];
+        if prev == b'\n' {
+            return true;
+        }
+        if prev != b' ' && prev != b'\t' {
+            return false;
+        }
+        k -= 1;
+    }
+    true
+}
+
+/// Parse a raw multi-agent `@luna` stream (or JSON responses array/object) from `--stdin` or MCP
+/// `raw_stream` into ordered [`BlitzResponseInput`] items without requiring JSON string escaping.
+///
+/// Recognizes optional top-level `@agent <agent_id>` section headers strictly outside `{ ... }`
+/// patch bodies (so `@agent` inside Rust string literals, comments, or function bodies never splits
+/// a patch), defaulting to `default_agent_id` before any `@agent` header appears.
+pub fn parse_luna_response_stream(
+    raw_stream: &str,
+    default_agent_id: &str,
+) -> Result<Vec<BlitzResponseInput>, String> {
+    let trimmed_all = raw_stream.trim();
+    if trimmed_all.is_empty() {
+        return Err("empty blitz input stream".to_string());
+    }
+    if trimmed_all.starts_with('[') || trimmed_all.starts_with('{') {
+        let val = JsonVal::parse(trimmed_all)
+            .map_err(|e| format!("invalid JSON in blitz stream: {e}"))?;
+        let arr = val
+            .as_arr()
+            .or_else(|| val.get("responses").and_then(JsonVal::as_arr))
+            .ok_or("JSON blitz stream must be an array or object with `responses` array")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let agent_id = item
+                .get_str("agent_id")
+                .ok_or("missing `agent_id` in JSON stream")?
+                .to_string();
+            let raw_text = item
+                .get_str("raw_text")
+                .or_else(|| item.get_str("patch"))
+                .ok_or("missing `raw_text` in JSON stream")?
+                .to_string();
+            out.push(BlitzResponseInput { agent_id, raw_text });
+        }
+        return Ok(out);
+    }
+
+    let default_id = validate_stream_agent_id(default_agent_id)?;
+    let bytes = raw_stream.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut current_agent: Option<String> = None;
+    let mut order: Vec<String> = Vec::new();
+    let mut by_agent: BTreeMap<String, String> = BTreeMap::new();
+
+    while i < n {
+        if bytes[i] == b'@' && is_horizontal_line_start(bytes, i) {
+            let tail = &raw_stream[i..];
+            if let Some(after_kw) = tail.strip_prefix("@agent") {
+                if after_kw.is_empty()
+                    || after_kw.starts_with(' ')
+                    || after_kw.starts_with('\t')
+                    || after_kw.starts_with('\r')
+                    || after_kw.starts_with('\n')
+                {
+                    let line_rel_end = after_kw.find('\n').unwrap_or(after_kw.len());
+                    let id_raw = after_kw[..line_rel_end].trim_end_matches('\r').trim();
+                    let aid = validate_stream_agent_id(id_raw)?;
+                    if !by_agent.contains_key(&aid) {
+                        order.push(aid.clone());
+                        by_agent.insert(aid.clone(), String::new());
+                    }
+                    current_agent = Some(aid);
+                    i += 6 + line_rel_end;
+                    if i < n && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'@' {
+            let tail = &raw_stream[i..];
+            let directive = if tail.starts_with("@replace ") || tail.starts_with("@replace\t") {
+                Some(("@replace", 8usize))
+            } else if tail.starts_with("@insert_after ") || tail.starts_with("@insert_after\t") {
+                Some(("@insert_after", 13usize))
+            } else if tail.starts_with("@file_header ") || tail.starts_with("@file_header\t") {
+                Some(("@file_header", 12usize))
+            } else if tail.starts_with("@new_file ") || tail.starts_with("@new_file\t") {
+                Some(("@new_file", 9usize))
+            } else {
+                None
+            };
+
+            if let Some((kind, kw_len)) = directive {
+                let aid = current_agent.clone().unwrap_or_else(|| default_id.clone());
+                let header_start = i + kw_len;
+                let Some(rel_open) = raw_stream[header_start..].find('{') else {
+                    return Err(format!(
+                        "agent `{aid}`: missing opening `{{` for `{kind}` directive"
+                    ));
+                };
+                let open_idx = header_start + rel_open;
+                let target_spec = raw_stream[header_start..open_idx].trim();
+                let Some(close_idx) = find_matching_brace(raw_stream, open_idx) else {
+                    return Err(format!(
+                        "agent `{aid}`: unclosed `{{` block for `{kind} {target_spec}`"
+                    ));
+                };
+                if !by_agent.contains_key(&aid) {
+                    order.push(aid.clone());
+                }
+                let buf = by_agent.entry(aid).or_default();
+                buf.push_str(&raw_stream[i..=close_idx]);
+                buf.push('\n');
+                i = close_idx + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    if order.is_empty() {
+        return Err(
+            "blitz stream contained no `@replace`, `@insert_after`, `@file_header`, `@new_file`, or `@agent` directives"
+                .to_string(),
+        );
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|aid| {
+            let raw_text = by_agent.remove(&aid).unwrap_or_default();
+            BlitzResponseInput {
+                agent_id: aid,
+                raw_text,
+            }
+        })
+        .collect())
 }
 
 fn is_case_insensitive_dir(dir: &Path) -> bool {
@@ -3721,6 +4088,608 @@ fn resolve_and_lock_blitz_shared_target_dir(
     Some((verified_dir, lock_guard))
 }
 
+const RMETA_CACHE_STATE_FILENAME: &str = "blitz_rmeta_cache.tsv";
+const RMETA_CACHED_LIB_FILENAME: &str = "libblitz_cached.rmeta";
+
+#[derive(Clone, Debug)]
+struct SavedFastRmetaState {
+    non_main_digest: String,
+    lib_rmeta_sha256: String,
+    bin_verified_lib_rmeta_sha256: String,
+    bin_verified_main_sha256: String,
+}
+
+struct FastRmetaCleanroomSnapshot {
+    non_main_digest: String,
+    main_sha256: Option<String>,
+    main_self_contained: bool,
+    can_cache_lib: bool,
+}
+
+fn query_rustc_vv_fingerprint() -> Option<String> {
+    static BASE_VV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let base = BASE_VV
+        .get_or_init(|| {
+            let out = Command::new("rustc").arg("-vV").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let mut h = Sha256Streamer::new();
+            h.update(&out.stdout);
+            Some(h.finish_hex())
+        })
+        .clone()?;
+    let mut h = Sha256Streamer::new();
+    h.update(base.as_bytes());
+    if let Some(boot) = std::env::var_os("RUSTC_BOOTSTRAP") {
+        h.update(b"\0RUSTC_BOOTSTRAP=");
+        h.update(boot.to_string_lossy().as_bytes());
+    }
+    Some(h.finish_hex())
+}
+
+fn skip_rust_ws_and_non_code(b: &[u8], mut i: usize) -> usize {
+    let n = b.len();
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Only skip comments here (never skip string literals when peeking syntax tokens!).
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            if let Some(next) = try_skip_non_code_token(b, i) {
+                i = next;
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+/// Verify that `src` has well-formed comments/literals and that every `env!` / `option_env!`
+/// invocation only reads `CARGO_PKG_VERSION` or `CARGO_PKG_NAME`.
+fn uses_only_pkg_meta_env_macros(src: &str) -> bool {
+    if crate::verify::try_rust_semantic_fingerprint_hex(src).is_none() {
+        return false;
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        // Raw identifier prefix `r#`
+        if b[i] == b'r'
+            && i + 2 < n
+            && b[i + 1] == b'#'
+            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
+        {
+            i += 2;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            // Handle `c"..."` C-string literals so content inside `c"..."` is skipped as a literal
+            if (b[i] == b'b' || b[i] == b'c') && i + 1 < n && b[i + 1] == b'"' {
+                if let Some(next) = try_skip_non_code_token(b, i + 1) {
+                    i = next;
+                    continue;
+                }
+                return false;
+            }
+            let s = i;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &src[s..i];
+            if ident == "option_env" {
+                return false;
+            }
+            if ident == "env" {
+                let bang = skip_rust_ws_and_non_code(b, i);
+                if bang + 2 <= n
+                    && &src[bang..bang + 2] == "as"
+                    && !b
+                        .get(bang + 2)
+                        .copied()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return false;
+                }
+                if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
+                    let open_p = skip_rust_ws_and_non_code(b, bang + 1);
+                    if open_p >= n || (b[open_p] != b'(' && b[open_p] != b'[') {
+                        return false;
+                    }
+                    let close_ch = if b[open_p] == b'(' { b')' } else { b']' };
+                    let str_start = skip_rust_ws_and_non_code(b, open_p + 1);
+                    let tail = &src[str_start..];
+                    let after_arg = if tail.starts_with("\"CARGO_PKG_VERSION\"") {
+                        str_start + "\"CARGO_PKG_VERSION\"".len()
+                    } else if tail.starts_with("\"CARGO_PKG_NAME\"") {
+                        str_start + "\"CARGO_PKG_NAME\"".len()
+                    } else {
+                        return false;
+                    };
+                    let mut close_p = skip_rust_ws_and_non_code(b, after_arg);
+                    if close_p < n && b[close_p] == b',' {
+                        close_p = skip_rust_ws_and_non_code(b, close_p + 1);
+                    }
+                    if close_p >= n || b[close_p] != close_ch {
+                        return false;
+                    }
+                    i = close_p + 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Verify that `src/main.rs` cannot load any external filesystem file beyond `src/main.rs` and
+/// `--extern <pkg>=lib.rmeta` (all `mod` items are inline `mod <ident> { ... }`, no `#[path]` /
+/// `include*!` / `macro_rules!`, and all macro invocations belong to the pure built-in std set).
+/// Lexically inspect non-comment, non-string Rust code tokens of a library source file to ensure
+/// it exports no `#[macro_export]` macros, uses only `CARGO_PKG_VERSION`/`CARGO_PKG_NAME` in `env!`,
+/// and does not reference `main.rs` or `debug/deps` via `#[path = ...]` or `include*!(...)`.
+fn is_clean_lib_rs_for_rmeta_cache(src: &str) -> bool {
+    if !uses_only_pkg_meta_env_macros(src) {
+        return false;
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == b'#' {
+            let mut k = skip_rust_ws_and_non_code(b, i + 1);
+            if k < n && b[k] == b'!' {
+                k = skip_rust_ws_and_non_code(b, k + 1);
+            }
+            if k < n && b[k] == b'[' {
+                let attr_start = k + 1;
+                let mut depth = 1usize;
+                let mut p = attr_start;
+                while p < n && depth > 0 {
+                    if let Some(next) = try_skip_non_code_token(b, p) {
+                        p = next;
+                        continue;
+                    }
+                    if b[p] == b'[' {
+                        depth += 1;
+                    } else if b[p] == b']' {
+                        depth -= 1;
+                    }
+                    p += 1;
+                }
+                if depth != 0 {
+                    return false;
+                }
+                let attr_inner = &src[attr_start..p - 1];
+                if attr_inner.contains("macro_export")
+                    || (attr_inner.contains("path")
+                        && (attr_inner.contains("main.rs")
+                            || attr_inner.contains("debug/deps")
+                            || attr_inner.contains("..")
+                            || attr_inner.contains("bin/")
+                            || attr_inner.contains("bin\\")))
+                {
+                    return false;
+                }
+                i = p;
+                continue;
+            }
+        }
+        if b[i] == b'r'
+            && i + 2 < n
+            && b[i + 1] == b'#'
+            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
+        {
+            i += 2;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let st = i;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &src[st..i];
+            if matches!(ident, "include" | "include_str" | "include_bytes") {
+                let bang = skip_rust_ws_and_non_code(b, i);
+                if bang < n && b[bang] == b'!' && (bang + 1 >= n || b[bang + 1] != b'=') {
+                    // Reject any `include*!` macro in lib files conservatively unless its string
+                    // literal clearly does not reference `main.rs` or `debug/deps`.
+                    let open_p = skip_rust_ws_and_non_code(b, bang + 1);
+                    if open_p >= n {
+                        return false;
+                    }
+                    let lit_start = skip_rust_ws_and_non_code(b, open_p + 1);
+                    let Some(lit_end) = try_skip_non_code_token(b, lit_start) else {
+                        return false;
+                    };
+                    let lit_slice = &src[lit_start..lit_end];
+                    if lit_slice.contains("main.rs")
+                        || lit_slice.contains("debug/deps")
+                        || lit_slice.contains("..")
+                        || lit_slice.contains("bin/")
+                        || lit_slice.contains("bin\\")
+                    {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_self_contained_bin_root(src: &str) -> bool {
+    if !uses_only_pkg_meta_env_macros(src) {
+        return false;
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = try_skip_non_code_token(b, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == b'#' {
+            let mut k = skip_rust_ws_and_non_code(b, i + 1);
+            if k < n && b[k] == b'!' {
+                k = skip_rust_ws_and_non_code(b, k + 1);
+            }
+            if k < n && b[k] == b'[' {
+                let attr_start = k + 1;
+                let mut depth = 1usize;
+                let mut p = attr_start;
+                while p < n && depth > 0 {
+                    if let Some(next) = try_skip_non_code_token(b, p) {
+                        p = next;
+                        continue;
+                    }
+                    if b[p] == b'[' {
+                        depth += 1;
+                    } else if b[p] == b']' {
+                        depth -= 1;
+                    }
+                    p += 1;
+                }
+                if depth != 0 {
+                    return false;
+                }
+                let attr_inner = &src[attr_start..p - 1];
+                if attr_inner.contains("path") || attr_inner.contains("include") {
+                    return false;
+                }
+                i = p;
+                continue;
+            }
+        }
+        if (b[i] == b'b' || b[i] == b'c') && i + 1 < n && b[i + 1] == b'"' {
+            if let Some(next) = try_skip_non_code_token(b, i + 1) {
+                i = next;
+                continue;
+            }
+            return false;
+        }
+        let mut is_raw_ident = false;
+        if b[i] == b'r'
+            && i + 2 < n
+            && b[i + 1] == b'#'
+            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_')
+        {
+            is_raw_ident = true;
+            i += 2;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let s = i;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &src[s..i];
+            if matches!(
+                ident,
+                "macro_rules" | "include" | "include_str" | "include_bytes"
+            ) {
+                return false;
+            }
+            if ident == "mod" {
+                let mut k = skip_rust_ws_and_non_code(b, i);
+                if k + 2 < n
+                    && b[k] == b'r'
+                    && b[k + 1] == b'#'
+                    && (b[k + 2].is_ascii_alphabetic() || b[k + 2] == b'_')
+                {
+                    k += 2;
+                }
+                if k >= n || !(b[k].is_ascii_alphabetic() || b[k] == b'_') {
+                    return false;
+                }
+                while k < n && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                    k += 1;
+                }
+                let brace_pos = skip_rust_ws_and_non_code(b, k);
+                if brace_pos >= n || b[brace_pos] != b'{' {
+                    return false;
+                }
+                i = brace_pos + 1;
+                continue;
+            }
+            let is_strict_kw = !is_raw_ident
+                && matches!(
+                    ident,
+                    "as" | "async"
+                        | "await"
+                        | "break"
+                        | "const"
+                        | "continue"
+                        | "crate"
+                        | "dyn"
+                        | "else"
+                        | "enum"
+                        | "extern"
+                        | "false"
+                        | "fn"
+                        | "for"
+                        | "if"
+                        | "impl"
+                        | "in"
+                        | "let"
+                        | "loop"
+                        | "match"
+                        | "mod"
+                        | "move"
+                        | "mut"
+                        | "pub"
+                        | "ref"
+                        | "return"
+                        | "self"
+                        | "Self"
+                        | "static"
+                        | "struct"
+                        | "super"
+                        | "trait"
+                        | "true"
+                        | "type"
+                        | "unsafe"
+                        | "use"
+                        | "where"
+                        | "while"
+                );
+            let bang = skip_rust_ws_and_non_code(b, i);
+            if !is_strict_kw
+                && bang < n
+                && b[bang] == b'!'
+                && (bang + 1 >= n || b[bang + 1] != b'=')
+            {
+                let allowed = matches!(
+                    ident,
+                    "println"
+                        | "eprintln"
+                        | "print"
+                        | "eprint"
+                        | "format"
+                        | "format_args"
+                        | "write"
+                        | "writeln"
+                        | "vec"
+                        | "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "matches"
+                        | "cfg"
+                        | "panic"
+                        | "unreachable"
+                        | "todo"
+                        | "unimplemented"
+                        | "compile_error"
+                        | "concat"
+                        | "stringify"
+                        | "line"
+                        | "column"
+                        | "file"
+                        | "module_path"
+                        | "env"
+                );
+                if !allowed {
+                    return false;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn snapshot_cleanroom_for_fast_rmeta(
+    cleanroom_dir: &Path,
+    pkg_name: &str,
+    pkg_ver: &str,
+    pkg_edition: &str,
+) -> Option<FastRmetaCleanroomSnapshot> {
+    let rustc_fp = query_rustc_vv_fingerprint()?;
+    let rel_fb = resolve_cleanroom_fallback_target_rel(cleanroom_dir);
+    let fb_deps_prefix = format!("{rel_fb}/debug/deps");
+
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(cleanroom_dir.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let rd = fs::read_dir(&dir).ok()?;
+        for ent_res in rd {
+            let ent = ent_res.ok()?;
+            let name = ent.file_name();
+            let name_str = name.to_str()?;
+            if name_str == ".git" {
+                continue;
+            }
+            let child_rel = if prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if child_rel == "target/debug/deps"
+                || child_rel.starts_with("target/debug/deps/")
+                || child_rel == fb_deps_prefix
+                || child_rel.starts_with(&format!("{fb_deps_prefix}/"))
+            {
+                continue;
+            }
+            let p = ent.path();
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.is_dir() {
+                stack.push((p, child_rel));
+            } else if meta.is_file() {
+                files.insert(child_rel, p);
+            }
+        }
+    }
+
+    let mut non_main_hasher = Sha256Streamer::new();
+    non_main_hasher.update(b"lunasense_fast_rmeta_v1\0");
+    non_main_hasher.update(rustc_fp.as_bytes());
+    non_main_hasher.update(b"\0");
+    non_main_hasher.update(pkg_name.as_bytes());
+    non_main_hasher.update(b"\0");
+    non_main_hasher.update(pkg_ver.as_bytes());
+    non_main_hasher.update(b"\0");
+    non_main_hasher.update(pkg_edition.as_bytes());
+    non_main_hasher.update(b"\0");
+
+    let mut main_sha256: Option<String> = None;
+    let mut main_self_contained = false;
+    let mut can_cache_lib = true;
+
+    for (rel, path) in &files {
+        let f_sha = sha256_file_hex(path).ok()?;
+        if rel == "src/main.rs" {
+            let txt = fs::read_to_string(path).ok()?;
+            main_self_contained = is_self_contained_bin_root(&txt);
+            main_sha256 = Some(f_sha);
+            continue;
+        }
+        non_main_hasher.update(&(rel.len() as u64).to_le_bytes());
+        non_main_hasher.update(rel.as_bytes());
+        non_main_hasher.update(f_sha.as_bytes());
+        non_main_hasher.update(b"\n");
+        if can_cache_lib
+            && rel.starts_with("src/")
+            && !rel.starts_with("src/bin/")
+            && rel.ends_with(".rs")
+        {
+            match fs::read_to_string(path) {
+                Ok(rs_txt) => {
+                    if !is_clean_lib_rs_for_rmeta_cache(&rs_txt) {
+                        can_cache_lib = false;
+                    }
+                }
+                Err(_) => {
+                    can_cache_lib = false;
+                }
+            }
+        }
+    }
+
+    Some(FastRmetaCleanroomSnapshot {
+        non_main_digest: non_main_hasher.finish_hex(),
+        main_sha256,
+        main_self_contained,
+        can_cache_lib,
+    })
+}
+
+fn load_saved_fast_rmeta_state(base_dir: &Path) -> Option<SavedFastRmetaState> {
+    let p = base_dir.join(RMETA_CACHE_STATE_FILENAME);
+    let m = fs::symlink_metadata(&p).ok()?;
+    if m.file_type().is_symlink() || !m.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&p).ok()?;
+    let line = raw.lines().next()?;
+    let mut cols = line.split('\t');
+    let non_main_digest = cols.next()?.trim().to_string();
+    let lib_rmeta_sha256 = cols.next()?.trim().to_string();
+    let bin_verified_lib_rmeta_sha256 = cols.next()?.trim().to_string();
+    let bin_verified_main_sha256 = cols.next()?.trim().to_string();
+    if non_main_digest.len() != 64 || lib_rmeta_sha256.len() != 64 {
+        return None;
+    }
+    Some(SavedFastRmetaState {
+        non_main_digest,
+        lib_rmeta_sha256,
+        bin_verified_lib_rmeta_sha256,
+        bin_verified_main_sha256,
+    })
+}
+
+fn save_fast_rmeta_state(
+    base_dir: &Path,
+    active_lib_rmeta: &Path,
+    reused_cached_lib: bool,
+    non_main_digest: &str,
+    lib_rmeta_sha: &str,
+    bin_lib_sha: &str,
+    bin_main_sha: &str,
+) {
+    let cached_rmeta = base_dir.join(RMETA_CACHED_LIB_FILENAME);
+    let state_path = base_dir.join(RMETA_CACHE_STATE_FILENAME);
+    if fs::symlink_metadata(&cached_rmeta).is_ok_and(|m| m.file_type().is_symlink())
+        || fs::symlink_metadata(&state_path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return;
+    }
+    if !reused_cached_lib {
+        let tmp_rmeta = base_dir.join("libblitz_cached.rmeta.tmp");
+        let _ = fs::remove_file(&tmp_rmeta);
+        if fs::copy(active_lib_rmeta, &tmp_rmeta).is_err() {
+            return;
+        }
+        if fs::rename(&tmp_rmeta, &cached_rmeta).is_err() {
+            let _ = fs::remove_file(&cached_rmeta);
+            if fs::rename(&tmp_rmeta, &cached_rmeta).is_err() {
+                let _ = fs::remove_file(&tmp_rmeta);
+                return;
+            }
+        }
+    }
+    let payload = format!("{non_main_digest}\t{lib_rmeta_sha}\t{bin_lib_sha}\t{bin_main_sha}\n");
+    let _ = fs::write(&state_path, payload);
+}
+
 /// Run verification on `cleanroom`, returning `(passed, json_diagnostics_lines, mode)`.
 fn verify_cleanroom(
     cleanroom: &CleanroomGuard,
@@ -3758,42 +4727,40 @@ fn verify_cleanroom(
         let _ = fs::remove_file(lib_rmeta);
         let _ = fs::remove_file(bin_rmeta);
 
-        let mut lib_cmd = Command::new("rustc");
-        lib_cmd
-            .current_dir(cleanroom_dir)
-            .env("CARGO_PKG_VERSION", &pkg_ver)
-            .env("CARGO_PKG_NAME", &pkg_name)
-            .args([
-                "--edition",
-                &pkg_edition,
-                "--crate-type",
-                "lib",
-                "-C",
-                "debuginfo=0",
-                "--emit=metadata",
-                "--error-format=json",
-            ]);
-        if let Some(idir) = incr_ready {
+        let cache_base = if cleanroom.lock_path.is_some() {
+            lib_rmeta.parent()
+        } else {
+            None
+        };
+        let rmeta_snap = cache_base.and_then(|_| {
+            snapshot_cleanroom_for_fast_rmeta(cleanroom_dir, &pkg_name, &pkg_ver, &pkg_edition)
+        });
+        let saved_rmeta_state = cache_base.and_then(load_saved_fast_rmeta_state);
+
+        let mut reused_cached_lib = false;
+        let mut actual_lib_rmeta_sha: Option<String> = None;
+        if let (Some(base_dir), Some(ref snap), Some(ref prev)) =
+            (cache_base, &rmeta_snap, &saved_rmeta_state)
+        {
+            if snap.can_cache_lib && snap.non_main_digest == prev.non_main_digest {
+                let cached_p = base_dir.join(RMETA_CACHED_LIB_FILENAME);
+                if fs::symlink_metadata(&cached_p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    && sha256_file_hex(&cached_p).ok().as_deref()
+                        == Some(prev.lib_rmeta_sha256.as_str())
+                    && fs::copy(&cached_p, lib_rmeta).is_ok()
+                {
+                    reused_cached_lib = true;
+                    actual_lib_rmeta_sha = Some(prev.lib_rmeta_sha256.clone());
+                }
+            }
+        }
+
+        let mut ok = if reused_cached_lib {
+            true
+        } else {
+            let mut lib_cmd = Command::new("rustc");
             lib_cmd
-                .arg("-C")
-                .arg(format!("incremental={}", idir.display()));
-        }
-        let lib_out = lib_cmd
-            .arg("-o")
-            .arg(lib_rmeta)
-            .arg("src/lib.rs")
-            .output()
-            .map_err(|e| format!("failed to run `rustc` on lib.rs: {e}"))?;
-
-        let mut ok = lib_out.status.success();
-        for l in String::from_utf8_lossy(&lib_out.stderr).lines() {
-            diag_lines.push(l.to_string());
-        }
-
-        if ok && cleanroom_dir.join("src/main.rs").is_file() {
-            let extern_arg = format!("{pkg_name}={}", lib_rmeta.display());
-            let mut bin_cmd = Command::new("rustc");
-            bin_cmd
                 .current_dir(cleanroom_dir)
                 .env("CARGO_PKG_VERSION", &pkg_ver)
                 .env("CARGO_PKG_NAME", &pkg_name)
@@ -3801,28 +4768,107 @@ fn verify_cleanroom(
                     "--edition",
                     &pkg_edition,
                     "--crate-type",
-                    "bin",
+                    "lib",
                     "-C",
                     "debuginfo=0",
                     "--emit=metadata",
                     "--error-format=json",
-                    "--extern",
-                    &extern_arg,
                 ]);
             if let Some(idir) = incr_ready {
-                bin_cmd
+                lib_cmd
                     .arg("-C")
                     .arg(format!("incremental={}", idir.display()));
             }
-            let bin_out = bin_cmd
+            let lib_out = lib_cmd
                 .arg("-o")
-                .arg(bin_rmeta)
-                .arg("src/main.rs")
+                .arg(lib_rmeta)
+                .arg("src/lib.rs")
                 .output()
-                .map_err(|e| format!("failed to run `rustc` on main.rs: {e}"))?;
-            ok = bin_out.status.success();
-            for l in String::from_utf8_lossy(&bin_out.stderr).lines() {
+                .map_err(|e| format!("failed to run `rustc` on lib.rs: {e}"))?;
+
+            let lib_passed = lib_out.status.success();
+            for l in String::from_utf8_lossy(&lib_out.stderr).lines() {
                 diag_lines.push(l.to_string());
+            }
+            if lib_passed {
+                actual_lib_rmeta_sha = sha256_file_hex(lib_rmeta).ok();
+            }
+            lib_passed
+        };
+
+        let has_main_rs = cleanroom_dir.join("src/main.rs").is_file();
+        if ok && has_main_rs {
+            let skip_bin = match (
+                &rmeta_snap,
+                &saved_rmeta_state,
+                actual_lib_rmeta_sha.as_deref(),
+            ) {
+                (Some(snap), Some(prev), Some(cur_lib_sha)) => {
+                    snap.main_self_contained
+                        && cur_lib_sha == prev.bin_verified_lib_rmeta_sha256
+                        && snap.main_sha256.as_deref()
+                            == Some(prev.bin_verified_main_sha256.as_str())
+                }
+                _ => false,
+            };
+
+            if !skip_bin {
+                let extern_arg = format!("{pkg_name}={}", lib_rmeta.display());
+                let mut bin_cmd = Command::new("rustc");
+                bin_cmd
+                    .current_dir(cleanroom_dir)
+                    .env("CARGO_PKG_VERSION", &pkg_ver)
+                    .env("CARGO_PKG_NAME", &pkg_name)
+                    .args([
+                        "--edition",
+                        &pkg_edition,
+                        "--crate-type",
+                        "bin",
+                        "-C",
+                        "debuginfo=0",
+                        "--emit=metadata",
+                        "--error-format=json",
+                        "--extern",
+                        &extern_arg,
+                    ]);
+                if let Some(idir) = incr_ready {
+                    bin_cmd
+                        .arg("-C")
+                        .arg(format!("incremental={}", idir.display()));
+                }
+                let bin_out = bin_cmd
+                    .arg("-o")
+                    .arg(bin_rmeta)
+                    .arg("src/main.rs")
+                    .output()
+                    .map_err(|e| format!("failed to run `rustc` on main.rs: {e}"))?;
+                ok = bin_out.status.success();
+                for l in String::from_utf8_lossy(&bin_out.stderr).lines() {
+                    diag_lines.push(l.to_string());
+                }
+            }
+        }
+
+        if ok {
+            if let (Some(base_dir), Some(ref snap), Some(ref lib_sha)) =
+                (cache_base, &rmeta_snap, &actual_lib_rmeta_sha)
+            {
+                if snap.can_cache_lib {
+                    let (b_lib, b_main) = if has_main_rs {
+                        (lib_sha.as_str(), snap.main_sha256.as_deref().unwrap_or("-"))
+                    } else {
+                        ("-", "-")
+                    };
+                    save_fast_rmeta_state(
+                        base_dir,
+                        lib_rmeta,
+                        reused_cached_lib,
+                        &snap.non_main_digest,
+                        lib_sha,
+                        b_lib,
+                        b_main,
+                    );
+                }
             }
         }
 
@@ -5350,13 +6396,61 @@ pub fn run_blitz(
     })
 }
 
-/// Serialize a [`PackReport`] to JSON.
-pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
+/// Serialize a [`SymbolListReport`] (`lunasense pack --list`) to JSON.
+pub fn symbol_list_report_to_json(rep: &SymbolListReport) -> JsonVal {
+    let syms = rep
+        .symbols
+        .iter()
+        .map(|s| {
+            JsonVal::Obj(vec![
+                ("file_path".to_string(), JsonVal::Str(s.file_path.clone())),
+                (
+                    "qualified_symbol".to_string(),
+                    JsonVal::Str(s.qualified_symbol.clone()),
+                ),
+                ("start_line".to_string(), JsonVal::Num(s.start_line as f64)),
+                ("end_line".to_string(), JsonVal::Num(s.end_line as f64)),
+                ("signature".to_string(), JsonVal::Str(s.signature.clone())),
+            ])
+        })
+        .collect();
+    JsonVal::Obj(vec![
+        ("ok".to_string(), JsonVal::Bool(true)),
+        (
+            "scanned_files".to_string(),
+            JsonVal::Num(rep.scanned_files as f64),
+        ),
+        (
+            "total_symbols".to_string(),
+            JsonVal::Num(rep.total_symbols as f64),
+        ),
+        (
+            "matched_symbols".to_string(),
+            JsonVal::Num(rep.matched_symbols as f64),
+        ),
+        ("elapsed_ms".to_string(), JsonVal::Num(rep.elapsed_ms)),
+        ("symbols".to_string(), JsonVal::Arr(syms)),
+    ])
+}
+
+/// Format a compact JSON string from [`SymbolListReport`] for CLI stdout.
+pub fn format_symbol_list_report_json_string(rep: &SymbolListReport) -> String {
+    symbol_list_report_to_json(rep).to_json_string()
+}
+
+/// Serialize a [`PackReport`] to JSON, optionally omitting redundant `zero_tool_prompt`
+/// (`compact == true`, saving ~55-65% LLM context tokens) and `contract_context`
+/// (`include_contracts == false`).
+pub fn pack_report_to_json_with_options(
+    rep: &PackReport,
+    compact: bool,
+    include_contracts: bool,
+) -> JsonVal {
     let pkts = rep
         .packets
         .iter()
         .map(|p| {
-            JsonVal::Obj(vec![
+            let mut fields = vec![
                 ("agent_id".to_string(), JsonVal::Str(p.agent_id.clone())),
                 ("file_path".to_string(), JsonVal::Str(p.file_path.clone())),
                 (
@@ -5369,7 +6463,9 @@ pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
                     "current_source".to_string(),
                     JsonVal::Str(p.current_source.clone()),
                 ),
-                (
+            ];
+            if include_contracts {
+                fields.push((
                     "contract_context".to_string(),
                     JsonVal::Arr(
                         p.contract_context
@@ -5377,12 +6473,15 @@ pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
                             .map(|s| JsonVal::Str(s.clone()))
                             .collect(),
                     ),
-                ),
-                (
+                ));
+            }
+            if !compact {
+                fields.push((
                     "zero_tool_prompt".to_string(),
                     JsonVal::Str(p.zero_tool_prompt.clone()),
-                ),
-            ])
+                ));
+            }
+            JsonVal::Obj(fields)
         })
         .collect();
 
@@ -5411,6 +6510,11 @@ pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
         ("elapsed_ms".to_string(), JsonVal::Num(rep.elapsed_ms)),
         ("packets".to_string(), JsonVal::Arr(pkts)),
     ])
+}
+
+/// Serialize a [`PackReport`] to full JSON (preserving `zero_tool_prompt` and `contract_context`).
+pub fn pack_report_to_json(rep: &PackReport) -> JsonVal {
+    pack_report_to_json_with_options(rep, false, true)
 }
 
 /// Serialize a [`BlitzReport`] to JSON.
@@ -5485,9 +6589,18 @@ pub fn blitz_report_to_json(rep: &BlitzReport) -> JsonVal {
     ])
 }
 
-/// Format a compact JSON string from [`PackReport`] for CLI stdout.
+/// Format a JSON string from [`PackReport`] for CLI stdout.
 pub fn format_pack_report_json_string(rep: &PackReport) -> String {
     pack_report_to_json(rep).to_json_string()
+}
+
+/// Format a deduplicated `--compact` JSON string from [`PackReport`] (omitting `zero_tool_prompt`).
+pub fn format_pack_report_json_string_with_options(
+    rep: &PackReport,
+    compact: bool,
+    include_contracts: bool,
+) -> String {
+    pack_report_to_json_with_options(rep, compact, include_contracts).to_json_string()
 }
 
 /// Format a compact JSON string from [`BlitzReport`] for CLI stdout.
@@ -5607,5 +6720,36 @@ mod pass2_target_cleanup_tests {
         assert!(outside_victim.join("keep.txt").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmeta_cache_lexical_scanner_accepts_lunasense_own_sources_and_rejects_aliased_env() {
+        assert!(is_clean_lib_rs_for_rmeta_cache(include_str!("blitz.rs")));
+        assert!(is_clean_lib_rs_for_rmeta_cache(include_str!("lib.rs")));
+        let main_src = std::fs::read_to_string("src/main.rs").unwrap();
+        assert!(is_self_contained_bin_root(&main_src));
+        for entry in std::fs::read_dir("src").unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && path.file_name().and_then(|s| s.to_str()) != Some("main.rs")
+            {
+                let s = std::fs::read_to_string(&path).unwrap();
+                assert!(is_clean_lib_rs_for_rmeta_cache(&s), "failed on {:?}", path);
+            }
+        }
+        assert!(!uses_only_pkg_meta_env_macros(
+            "use std::env as e; fn f() { let _ = e!(\"HOME\"); }"
+        ));
+        assert!(!uses_only_pkg_meta_env_macros(
+            "use std::{env /* c */ as e};"
+        ));
+        assert!(uses_only_pkg_meta_env_macros(
+            "fn f() -> &'static str { \"env as x\" }"
+        ));
     }
 }

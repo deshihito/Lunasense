@@ -1,0 +1,122 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.6.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-binaries:
+    name: Build Release Binary (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            bin_name: lunasense
+            asset_name: lunasense-linux-x86_64
+          - os: macos-latest
+            target_label: macos-arm64
+            rust_target: aarch64-apple-darwin
+            bin_name: lunasense
+            asset_name: lunasense-macos-arm64
+          - os: windows-latest
+            target_label: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            bin_name: lunasense.exe
+            asset_name: lunasense-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Verify zero external dependencies & build stripped release
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ASSET_NAME: ${{ matrix.asset_name }}
+        run: |
+          set -euo pipefail
+          LINES=$(cargo tree --prefix none | wc -l | tr -d ' ')
+          test "$LINES" = "1"
+          CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked --target "${RUST_TARGET}" --bin lunasense
+          mkdir -p dist
+          cp "target/${RUST_TARGET}/release/${BIN_NAME}" "dist/${ASSET_NAME}"
+          test -s "dist/${ASSET_NAME}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.target_label }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Compute SHA-256 checksums and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag format: $RAW_TAG" >&2
+            exit 1
+          fi
+          git fetch --tags --force --quiet
+          EXISTING_TAG_SHA=$(git rev-parse -q --verify "refs/tags/${RAW_TAG}^{commit}" || true)
+          if [[ -n "$EXISTING_TAG_SHA" && "$EXISTING_TAG_SHA" != "$TARGET_COMMIT" ]]; then
+            echo "Tag $RAW_TAG already points to $EXISTING_TAG_SHA (expected $TARGET_COMMIT)" >&2
+            exit 1
+          fi
+          cd artifacts
+          for f in lunasense-linux-x86_64 lunasense-macos-arm64 lunasense-windows-x86_64.exe; do
+            test -s "$f"
+          done
+          chmod +x lunasense-linux-x86_64 lunasense-macos-arm64
+          sha256sum lunasense-linux-x86_64 lunasense-macos-arm64 lunasense-windows-x86_64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$RAW_TAG" >/dev/null 2>&1; then
+            gh release upload "$RAW_TAG" \
+              lunasense-linux-x86_64 \
+              lunasense-macos-arm64 \
+              lunasense-windows-x86_64.exe \
+              SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$RAW_TAG" \
+              lunasense-linux-x86_64 \
+              lunasense-macos-arm64 \
+              lunasense-windows-x86_64.exe \
+              SHA256SUMS.txt \
+              --target "$TARGET_COMMIT" \
+              --title "Lunasense ${RAW_TAG}" \
+              --generate-notes
+          fi
