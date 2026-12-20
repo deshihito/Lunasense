@@ -3,7 +3,7 @@
 //! multi-process Stigmergic Space across concurrent coding agents).
 
 use crate::blast::{HypotheticalChange, WhatIfConfig};
-use crate::dfa::{ContractDfaState, VocabBitmask200k, DEFAULT_BAN_ANTI_ETA, VOCAB_200K_SIZE};
+use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::{GateConfig, GateDecision};
 use crate::graft::{AdaptiveSessionStore, GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
 use crate::json::JsonVal;
@@ -420,8 +420,15 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                     Some(JsonVal::Num(n)) => Some(*n as f32),
                     _ => None,
                 });
-            let blast_files = parsed_opt.as_ref().and_then(|v| v.get_u64("blast_files"));
-            let blast_symbols = parsed_opt.as_ref().and_then(|v| v.get_u64("blast_symbols"));
+            let blast_files = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_u64("blast_files").map(|x| x as usize));
+            let blast_symbols = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_u64("blast_symbols").map(|x| x as usize));
+            let touches_suspect_opt = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_bool("touches_suspect_span"));
             let fb_prop = parsed_opt
                 .as_ref()
                 .and_then(|v| v.get_u64("feedback_proposed_gamma"));
@@ -432,6 +439,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 || logit_margin.is_some()
                 || blast_files.is_some()
                 || blast_symbols.is_some()
+                || touches_suspect_opt.is_some()
                 || fb_prop.is_some();
             let agent_id = parsed_opt
                 .as_ref()
@@ -444,12 +452,11 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 let bb = state.blackboard.read().expect("blackboard read");
                 let mut sessions = state.adaptive_sessions.write().expect("adaptive write");
                 let (dec, step) = sessions.with_session(agent_id, |ctrl| {
-                    if blast_files.is_some() || blast_symbols.is_some() {
-                        ctrl.set_blast_context(
-                            blast_symbols.unwrap_or(0) as usize,
-                            blast_files.unwrap_or(0) as usize,
-                            false,
-                        );
+                    if blast_files.is_some()
+                        || blast_symbols.is_some()
+                        || touches_suspect_opt.is_some()
+                    {
+                        ctrl.update_blast_context(blast_symbols, blast_files, touches_suspect_opt);
                     }
                     if let Some(pg) = fb_prop {
                         ctrl.record_acceptance(pg as usize, fb_acc.unwrap_or(0) as usize);
@@ -467,17 +474,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
             } else {
                 let g = state.engine.read().expect("engine read");
                 let bb = state.blackboard.read().expect("blackboard read");
-                let mut dec = g.draft_for_prefix(&prompt, &prefix, &filter);
-                if let GateDecision::Fire {
-                    ref continuation, ..
-                } = dec
-                {
-                    if bb.is_pattern_quarantined(&prefix, continuation, DEFAULT_BAN_ANTI_ETA) {
-                        dec = GateDecision::Passthrough {
-                            reason: "suspect_pattern_quarantined",
-                        };
-                    }
-                }
+                let dec = g.draft_for_prefix_with_blackboard(&prompt, &prefix, &filter, Some(&*bb));
                 (dec, None)
             };
             let engine_us = t0.elapsed().as_nanos() as f64 / 1000.0;
@@ -577,17 +574,13 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
             let agent_id = parsed.get_str("agent_id").unwrap_or("default");
             let prop = parsed.get_u64("proposed_gamma").unwrap_or(0) as usize;
             let acc = parsed.get_u64("accepted_tokens").unwrap_or(0) as usize;
-            let b_files = parsed.get_u64("blast_files");
-            let b_syms = parsed.get_u64("blast_symbols");
-            let suspect = parsed.get_bool("touches_suspect_span").unwrap_or(false);
+            let b_files = parsed.get_u64("blast_files").map(|x| x as usize);
+            let b_syms = parsed.get_u64("blast_symbols").map(|x| x as usize);
+            let suspect_opt = parsed.get_bool("touches_suspect_span");
             let mut sessions = state.adaptive_sessions.write().expect("adaptive write");
             let (ewma, gamma) = sessions.with_session(agent_id, |ctrl| {
-                if b_files.is_some() || b_syms.is_some() || suspect {
-                    ctrl.set_blast_context(
-                        b_syms.unwrap_or(0) as usize,
-                        b_files.unwrap_or(0) as usize,
-                        suspect,
-                    );
+                if b_files.is_some() || b_syms.is_some() || suspect_opt.is_some() {
+                    ctrl.update_blast_context(b_syms, b_files, suspect_opt);
                 }
                 if prop > 0 {
                     ctrl.record_acceptance(prop, acc);
@@ -599,16 +592,40 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
             let _ = write_json_response(stream, 200, &resp);
         }
         ("POST", "/augment") => {
-            let prompt = json_extract_string(&body, "prompt").unwrap_or_default();
-            let prefixes = json_extract_string_array(&body, "prefixes").unwrap_or_default();
-            let epoch = json_extract_i64(&body, "epoch").unwrap_or(0);
+            let parsed_opt = JsonVal::parse(&body).ok();
+            let prompt = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_str("prompt").map(ToOwned::to_owned))
+                .or_else(|| json_extract_string(&body, "prompt"))
+                .unwrap_or_default();
+            let prefixes = parsed_opt
+                .as_ref()
+                .map(|v| v.get_str_vec("prefixes"))
+                .filter(|v| !v.is_empty())
+                .or_else(|| json_extract_string_array(&body, "prefixes"))
+                .unwrap_or_default();
+            let epoch = parsed_opt
+                .as_ref()
+                .and_then(|v| v.get_i64("epoch"))
+                .or_else(|| json_extract_i64(&body, "epoch"))
+                .unwrap_or(0);
             let filter = EpochFilter::new(epoch);
+            if let Some(ref parsed) = parsed_opt {
+                let qpats = parsed.get_str_vec("quarantine_patterns");
+                if !qpats.is_empty() {
+                    let mut bb = state.blackboard.write().expect("blackboard write");
+                    for pat in &qpats {
+                        let _ = bb.quarantine_pattern(pat, 2.5);
+                    }
+                }
+            }
 
             let probe_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
             let t0 = Instant::now();
             let (augmented, decisions) = {
                 let g = state.engine.read().expect("engine read");
-                g.augment_user_prompt(&prompt, &probe_refs, &filter)
+                let bb = state.blackboard.read().expect("blackboard read");
+                g.augment_user_prompt_with_blackboard(&prompt, &probe_refs, &filter, Some(&*bb))
             };
             let engine_us = t0.elapsed().as_nanos() as f64 / 1000.0;
             let fired_count = decisions
@@ -656,8 +673,11 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                     let spans = new_engine.index().num_spans();
                     *state.engine.write().expect("engine write") = new_engine;
                     *state.index_path.write().expect("path write") = target_path.clone();
-                    *state.blackboard.write().expect("blackboard write") =
-                        StigmergicBlackboard::new();
+                    state
+                        .blackboard
+                        .write()
+                        .expect("blackboard write")
+                        .reset_for_index_reload();
                     let resp = format!(
                         "{{\"ok\":true,\"tokens\":{tokens},\"spans\":{spans},\"index_path\":\"{}\"}}",
                         escape_json(&target_path.display().to_string())
@@ -733,14 +753,16 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                 Some(JsonVal::Num(n)) => Some(*n as f32),
                 _ => None,
             };
-            let blast_files = parsed.get_u64("blast_files");
-            let blast_symbols = parsed.get_u64("blast_symbols");
+            let blast_files = parsed.get_u64("blast_files").map(|x| x as usize);
+            let blast_symbols = parsed.get_u64("blast_symbols").map(|x| x as usize);
+            let touches_suspect_opt = parsed.get_bool("touches_suspect_span");
             let fb_prop = parsed.get_u64("feedback_proposed_gamma");
             let fb_acc = parsed.get_u64("feedback_accepted_tokens");
             let use_adaptive = adaptive_flag
                 || logit_margin.is_some()
                 || blast_files.is_some()
                 || blast_symbols.is_some()
+                || touches_suspect_opt.is_some()
                 || fb_prop.is_some();
             let agent_id = parsed.get_str("agent_id").unwrap_or("default");
 
@@ -756,11 +778,14 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) {
                     };
                     let mut sessions = state.adaptive_sessions.write().expect("adaptive write");
                     let step = sessions.with_session(agent_id, |ctrl| {
-                        if blast_files.is_some() || blast_symbols.is_some() {
-                            ctrl.set_blast_context(
-                                blast_symbols.unwrap_or(0) as usize,
-                                blast_files.unwrap_or(0) as usize,
-                                false,
+                        if blast_files.is_some()
+                            || blast_symbols.is_some()
+                            || touches_suspect_opt.is_some()
+                        {
+                            ctrl.update_blast_context(
+                                blast_symbols,
+                                blast_files,
+                                touches_suspect_opt,
                             );
                         }
                         if let Some(pg) = fb_prop {

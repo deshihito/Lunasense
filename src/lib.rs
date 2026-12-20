@@ -222,6 +222,18 @@ impl<T: Tokenizer> LunasenseEngine<T> {
         prefix_text: &str,
         oracle: &O,
     ) -> GateDecision {
+        self.draft_for_prefix_with_blackboard(user_prompt, prefix_text, oracle, None)
+    }
+
+    /// Propose a single safety-gated Push-MTP continuation consulting an optional
+    /// [`StigmergicBlackboard`] for span-level and canonical pattern-hash `anti_eta` quarantine.
+    pub fn draft_for_prefix_with_blackboard<O: ValidityOracle>(
+        &self,
+        user_prompt: &str,
+        prefix_text: &str,
+        oracle: &O,
+        blackboard: Option<&StigmergicBlackboard>,
+    ) -> GateDecision {
         let gcfg = self.gate.config();
         if gcfg.enable_override_intent_guard && detect_override_intent(user_prompt) {
             return GateDecision::Passthrough {
@@ -253,7 +265,31 @@ impl<T: Tokenizer> LunasenseEngine<T> {
             None => self.tokenizer.decode(&raw.tokens),
         };
 
-        self.gate.evaluate(user_prompt, prefix_text, &raw, &decoded)
+        let suspect_span = blackboard.is_some_and(|bb| {
+            bb.pheromone_entry(raw.primary_span_id)
+                .is_some_and(|e| e.anti_eta >= DEFAULT_BAN_ANTI_ETA)
+        });
+        if suspect_span {
+            return GateDecision::Passthrough {
+                reason: "suspect_pattern_quarantined",
+            };
+        }
+
+        let mut dec = self.gate.evaluate(user_prompt, prefix_text, &raw, &decoded);
+        if let (
+            Some(bb),
+            GateDecision::Fire {
+                ref continuation, ..
+            },
+        ) = (blackboard, &dec)
+        {
+            if bb.is_pattern_quarantined(prefix_text, continuation, DEFAULT_BAN_ANTI_ETA) {
+                dec = GateDecision::Passthrough {
+                    reason: "suspect_pattern_quarantined",
+                };
+            }
+        }
+        dec
     }
 
     /// Propose a closed-loop adaptive Push-MTP continuation governed by [`AdaptiveMtpController`]
@@ -284,10 +320,13 @@ impl<T: Tokenizer> LunasenseEngine<T> {
             let span_bad = bb
                 .pheromone_entry(raw.primary_span_id)
                 .is_some_and(|e| e.anti_eta >= DEFAULT_BAN_ANTI_ETA);
-            let pat_bad = bb.is_pattern_quarantined(prefix_text, &decoded, DEFAULT_BAN_ANTI_ETA);
-            let closed_bad = truncate_to_syntactic_boundary(prefix_text, &decoded)
-                .is_some_and(|c| bb.is_pattern_quarantined(prefix_text, &c, DEFAULT_BAN_ANTI_ETA));
-            span_bad || pat_bad || closed_bad
+            let pat_bad = match truncate_to_syntactic_boundary(prefix_text, &decoded) {
+                Some(closed) => {
+                    bb.is_pattern_quarantined(prefix_text, &closed, DEFAULT_BAN_ANTI_ETA)
+                }
+                None => bb.is_pattern_quarantined(prefix_text, &decoded, DEFAULT_BAN_ANTI_ETA),
+            };
+            span_bad || pat_bad
         });
 
         let sig = AdaptiveMtpSignals::from_prefix(
@@ -402,10 +441,13 @@ impl<T: Tokenizer> LunasenseEngine<T> {
             let span_bad = bb
                 .pheromone_entry(raw.primary_span_id)
                 .is_some_and(|e| e.anti_eta >= DEFAULT_BAN_ANTI_ETA);
-            let pat_bad = bb.is_pattern_quarantined(prefix_text, &decoded, DEFAULT_BAN_ANTI_ETA);
-            let closed_bad = truncate_to_syntactic_boundary(prefix_text, &decoded)
-                .is_some_and(|c| bb.is_pattern_quarantined(prefix_text, &c, DEFAULT_BAN_ANTI_ETA));
-            span_bad || pat_bad || closed_bad
+            let pat_bad = match truncate_to_syntactic_boundary(prefix_text, &decoded) {
+                Some(closed) => {
+                    bb.is_pattern_quarantined(prefix_text, &closed, DEFAULT_BAN_ANTI_ETA)
+                }
+                None => bb.is_pattern_quarantined(prefix_text, &decoded, DEFAULT_BAN_ANTI_ETA),
+            };
+            span_bad || pat_bad
         });
         let sig = AdaptiveMtpSignals::from_prefix(
             prefix_text,
@@ -434,10 +476,22 @@ impl<T: Tokenizer> LunasenseEngine<T> {
         probe_prefixes: &[&str],
         oracle: &O,
     ) -> (String, Vec<GateDecision>) {
+        self.augment_user_prompt_with_blackboard(user_prompt, probe_prefixes, oracle, None)
+    }
+
+    /// Transform a user prompt by appending verified continuations while enforcing span-level and
+    /// canonical pattern-hash quarantine from an optional [`StigmergicBlackboard`].
+    pub fn augment_user_prompt_with_blackboard<O: ValidityOracle>(
+        &self,
+        user_prompt: &str,
+        probe_prefixes: &[&str],
+        oracle: &O,
+        blackboard: Option<&StigmergicBlackboard>,
+    ) -> (String, Vec<GateDecision>) {
         let mut decisions = Vec::with_capacity(probe_prefixes.len());
         let mut refs = Vec::new();
         for &pfx in probe_prefixes {
-            let dec = self.draft_for_prefix(user_prompt, pfx, oracle);
+            let dec = self.draft_for_prefix_with_blackboard(user_prompt, pfx, oracle, blackboard);
             if let GateDecision::Fire {
                 ref full_reference, ..
             } = dec

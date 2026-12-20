@@ -8088,7 +8088,10 @@ fn daemon_and_mcp_expose_adaptive_mtp_control_and_pattern_quarantine_end_to_end(
     )
     .unwrap();
     assert_eq!(q_code, 200, "{q_body}");
-    assert!(q_body.contains("\"quarantined_patterns\":1"));
+    assert!(
+        q_body.contains("\"accepted_patterns\":1")
+            && !q_body.contains("\"quarantined_patterns\":0")
+    );
 
     let (d_code, d_body) = send_daemon_request(
         &addr,
@@ -8164,4 +8167,242 @@ fn daemon_and_mcp_expose_adaptive_mtp_control_and_pattern_quarantine_end_to_end(
         "unexpected MCP adaptive graft payload: {inner_txt}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn devin_pr13_all_8_findings_augment_reload_sameline_dedup_suspect_closed_think_generic_and_comment(
+) {
+    use lunasense::{
+        detect_reasoning_pivot_tail, send_daemon_request, truncate_to_syntactic_boundary,
+        AdaptiveMtpController, DaemonServer, EpochFilter, GateConfig, GraftedDraftTree,
+        LunasenseEngine, MtpControlRegime, MtpGraftConfig, MtpLookaheadBranch, SpanMeta,
+        StigmergicBlackboard, Tokenizer, DEFAULT_BAN_ANTI_ETA,
+    };
+    use std::thread;
+
+    // --- Finding _0007: Cross-boundary `<` in `Vec<` + `Result<u8, Error>\n` vs `if a <` + `= b {\n` ---
+    assert_eq!(
+        truncate_to_syntactic_boundary("pub type Items = Vec<", "Result<u8, Error>\n"),
+        None,
+        "outer Vec< must remain unclosed when draft only closes inner Result<u8, Error>"
+    );
+    assert_eq!(
+        truncate_to_syntactic_boundary("pub type Items = Vec<", "Result<u8, Error>>;\n"),
+        Some("Result<u8, Error>>;".to_string())
+    );
+    assert_eq!(
+        truncate_to_syntactic_boundary("if req_idx <", "= pool.cap && check_ok(req_idx) {\n"),
+        Some("= pool.cap && check_ok(req_idx)".to_string())
+    );
+
+    // --- Finding _0006: Closed `</think>` with `"Wait,"` inside must NOT poison post-thinking code emission ---
+    let closed_think_code = "<think>Wait, inspect the order.</think>\npub fn build_packet(";
+    assert!(!detect_reasoning_pivot_tail(closed_think_code));
+    assert!(detect_reasoning_pivot_tail(
+        "<think>Wait, inspect the order."
+    ));
+    assert!(detect_reasoning_pivot_tail("Wait, inspect the order."));
+
+    // --- Findings _0003, _0004, _0008: Lexical statement splitting, semicolon dedup, and comment immunity ---
+    let mut bb = StigmergicBlackboard::new();
+    // _0004: Registering `"let result = compute(input);"` with `anti_eta: 1.0` MUST add exactly `1.0` (not `2.0` < `1.5` ban threshold!)
+    bb.quarantine_pattern("let result = compute(input);", 1.0);
+    let eta_once = bb.pattern_anti_eta("let result = compute(input);");
+    assert!(
+        (eta_once - 1.0).abs() < 1e-9,
+        "trailing semicolon must not double-add anti_eta, got {eta_once}"
+    );
+    assert!(
+        !bb.is_pattern_quarantined("", "let result = compute(input);", DEFAULT_BAN_ANTI_ETA),
+        "1.0 < 1.5 ban threshold must not hard-ban after a single registration"
+    );
+    // Second separate report brings total to `2.0 >= 1.5` (hard ban)
+    bb.quarantine_pattern("let result = compute(input)", 1.0);
+    assert!(bb.is_pattern_quarantined("", "let result = compute(input);", DEFAULT_BAN_ANTI_ETA));
+
+    // _0003: Same-line preceding statement before cursor (`let ready = check(); let result = ` + `compute(input);`)
+    assert!(
+        bb.is_pattern_quarantined(
+            "let ready = check(); let result = ",
+            "compute(input);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "cursor-straddling statement after same-line semicolon must match quarantined clause"
+    );
+
+    // _0008: Quarantined code appearing ONLY inside a trailing `//` or `/* ... */` comment must NOT reject valid code!
+    assert!(
+        !bb.is_pattern_quarantined(
+            "",
+            "let ok = check_frame(); // legacy example; let result = compute(input);",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "quarantined code inside trailing line comment must not trigger false rejection"
+    );
+    assert!(
+        !bb.is_pattern_quarantined(
+            "",
+            "/* old; let result = compute(input); */ let ok = check_frame();",
+            DEFAULT_BAN_ANTI_ETA
+        ),
+        "quarantined code inside block comment must not trigger false rejection"
+    );
+    // Registration side of _0008: registering a snippet with comment example must NOT quarantine the comment example
+    let mut bb_reg = StigmergicBlackboard::new();
+    bb_reg.quarantine_pattern(
+        "let bad = broken_call(x); // note; let clean = healthy_helper(x);",
+        2.5,
+    );
+    assert!(bb_reg.is_pattern_quarantined("", "let bad = broken_call(x);", DEFAULT_BAN_ANTI_ETA));
+    assert!(!bb_reg.is_pattern_quarantined(
+        "",
+        "let clean = healthy_helper(x);",
+        DEFAULT_BAN_ANTI_ETA
+    ));
+
+    // Verify `/graft` with closed `<think>Wait,...</think>` emits full tree (`_0006` end-to-end)
+    let corpus = [
+        (
+            "pub fn build_packet(seq: u64, flags: u8) -> u64 { seq }\n",
+            SpanMeta::active_verified(1),
+        ),
+        (
+            "pub fn build_packet(seq: u64, flags: u8) -> u64 { seq }\n",
+            SpanMeta::active_verified(2),
+        ),
+        (
+            "pub const BAD_LIMIT_BYTES: usize = 4096;\n",
+            SpanMeta::active_verified(3),
+        ),
+        (
+            "pub const BAD_LIMIT_BYTES: usize = 4096;\n",
+            SpanMeta::active_verified(4),
+        ),
+    ];
+    let engine = LunasenseEngine::from_texts(&corpus, GateConfig::default());
+    let mut ctrl = AdaptiveMtpController::new();
+    let pfx_toks = engine.tokenizer().encode(closed_think_code);
+    let mtp_toks = engine.tokenizer().encode("seq: u64");
+    let branch = MtpLookaheadBranch::new(&mtp_toks[..mtp_toks.len().min(4)], 56_000);
+    let mut tree = GraftedDraftTree::empty();
+    let step = engine.graft_for_prefix_adaptive(
+        "Implement packet builder",
+        closed_think_code,
+        &pfx_toks,
+        &[branch],
+        &EpochFilter::new(0),
+        None,
+        &mut ctrl,
+        Some(3.2),
+        &mut tree,
+    );
+    assert_eq!(step.regime, MtpControlRegime::CommitEmit);
+    assert!(
+        !tree.is_empty(),
+        "closed </think> must not suppress post-think tree"
+    );
+    let _ = MtpGraftConfig::default();
+
+    // --- Findings _0001 (/augment quarantine), _0002 (/reload persistence), & _0005 (`touches_suspect_span: false`) ---
+    let tmp_idx = std::env::temp_dir().join(format!(
+        "lunasense_pr13_reload_{}.lsidx",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_idx, engine.to_lsidx_bytes()).unwrap();
+
+    let srv = DaemonServer::bind(
+        "127.0.0.1:0",
+        LunasenseEngine::from_texts(&corpus, GateConfig::default()),
+        tmp_idx.clone(),
+        false,
+    )
+    .unwrap();
+    let addr = srv.local_addr().to_string();
+    let handle = thread::spawn(move || {
+        let _ = srv.run_blocking();
+    });
+
+    // Quarantine `pub const BAD_LIMIT_BYTES: usize = 4096;`
+    let (qc, _) = send_daemon_request(
+        &addr,
+        "POST",
+        "/quarantine-pattern",
+        Some(r#"{"pattern":"pub const BAD_LIMIT_BYTES: usize = 4096;","anti_eta":2.5}"#),
+    )
+    .unwrap();
+    assert_eq!(qc, 200);
+
+    // _0001: `/augment` MUST exclude quarantined candidate from both `augmented_prompt` and `fired_count`!
+    let (ac, abody) = send_daemon_request(
+        &addr,
+        "POST",
+        "/augment",
+        Some(r#"{"prompt":"Check constants","prefixes":["pub const BAD_LIMIT_BYTES:"]}"#),
+    )
+    .unwrap();
+    assert_eq!(ac, 200, "{abody}");
+    assert!(
+        abody.contains("\"fired_count\":0") && !abody.contains("4096"),
+        "quarantined declaration leaked into /augment: {abody}"
+    );
+
+    // _0002: `/reload` MUST preserve registered `quarantined_patterns`!
+    let (rc, rbody) = send_daemon_request(&addr, "POST", "/reload", Some("{}")).unwrap();
+    assert_eq!(rc, 200, "{rbody}");
+    let (ac2, abody2) = send_daemon_request(
+        &addr,
+        "POST",
+        "/augment",
+        Some(r#"{"prompt":"Check constants","prefixes":["pub const BAD_LIMIT_BYTES:"]}"#),
+    )
+    .unwrap();
+    assert_eq!(ac2, 200);
+    assert!(
+        abody2.contains("\"fired_count\":0") && !abody2.contains("4096"),
+        "quarantined pattern vanished after /reload: {abody2}"
+    );
+
+    // _0005: Setting `touches_suspect_span: true` then clearing with `{"touches_suspect_span": false}` alone MUST restore CommitEmit!
+    let _ = send_daemon_request(
+        &addr,
+        "POST",
+        "/mtp-feedback",
+        Some(r#"{"agent_id":"ag-5","touches_suspect_span":true}"#),
+    )
+    .unwrap();
+    let (_, g_quar) = send_daemon_request(
+        &addr,
+        "POST",
+        "/graft",
+        Some(r#"{"agent_id":"ag-5","prefix":"pub fn build_packet(","adaptive":true,"logit_margin":3.0}"#),
+    )
+    .unwrap();
+    assert!(
+        g_quar.contains("\"regime\":\"suspect_quarantine\""),
+        "expected suspect_quarantine while flag true: {g_quar}"
+    );
+
+    // Clear with ONLY `touches_suspect_span: false` (no blast_files/blast_symbols)
+    let _ = send_daemon_request(
+        &addr,
+        "POST",
+        "/mtp-feedback",
+        Some(r#"{"agent_id":"ag-5","touches_suspect_span":false}"#),
+    )
+    .unwrap();
+    let (_, g_clean) = send_daemon_request(
+        &addr,
+        "POST",
+        "/graft",
+        Some(r#"{"agent_id":"ag-5","prefix":"pub fn build_packet(","adaptive":true,"logit_margin":3.0}"#),
+    )
+    .unwrap();
+    assert!(
+        g_clean.contains("\"regime\":\"commit_emit\""),
+        "explicit touches_suspect_span: false failed to clear quarantine: {g_clean}"
+    );
+
+    let _ = send_daemon_request(&addr, "POST", "/shutdown", Some("{}"));
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&tmp_idx);
 }

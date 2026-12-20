@@ -426,32 +426,35 @@ impl<T: Tokenizer, O: ValidityOracle> SuffixContinuationSource for LunasenseSuff
             let take_depth = cand.chain.len().min(limits.max_depth);
             let raw_chain = &cand.chain[..take_depth];
             let decoded_cand = self.engine.tokenizer().decode(raw_chain);
-            let mut pat_eta = self.blackboard.map_or(0.0, |bb| {
-                bb.pattern_anti_eta_with_prefix(&prefix_decoded, &decoded_cand)
-            });
-
-            let final_tokens: Vec<TokenId> = if gcfg.require_syntactic_boundary_in_graft() {
+            let (final_tokens, pat_eta): (Vec<TokenId>, f64) = if gcfg
+                .require_syntactic_boundary_in_graft()
+            {
                 if let Some(closed) = truncate_to_syntactic_boundary(&prefix_decoded, &decoded_cand)
                 {
-                    if let Some(bb) = self.blackboard {
-                        pat_eta =
-                            pat_eta.max(bb.pattern_anti_eta_with_prefix(&prefix_decoded, &closed));
-                    }
-                    if pat_eta >= DEFAULT_BAN_ANTI_ETA {
+                    let eta = self.blackboard.map_or(0.0, |bb| {
+                        bb.pattern_anti_eta_with_prefix(&prefix_decoded, &closed)
+                    });
+                    if eta >= DEFAULT_BAN_ANTI_ETA {
                         continue;
                     }
-                    self.engine.tokenizer().encode(&closed)
+                    (self.engine.tokenizer().encode(&closed), eta)
                 } else {
-                    if pat_eta >= DEFAULT_BAN_ANTI_ETA {
+                    let eta = self.blackboard.map_or(0.0, |bb| {
+                        bb.pattern_anti_eta_with_prefix(&prefix_decoded, &decoded_cand)
+                    });
+                    if eta >= DEFAULT_BAN_ANTI_ETA {
                         continue;
                     }
-                    raw_chain.to_vec()
+                    (raw_chain.to_vec(), eta)
                 }
             } else {
-                if pat_eta >= DEFAULT_BAN_ANTI_ETA {
+                let eta = self.blackboard.map_or(0.0, |bb| {
+                    bb.pattern_anti_eta_with_prefix(&prefix_decoded, &decoded_cand)
+                });
+                if eta >= DEFAULT_BAN_ANTI_ETA {
                     continue;
                 }
-                raw_chain.to_vec()
+                (raw_chain.to_vec(), eta)
             };
             if !final_tokens.is_empty() {
                 let supp = cand.support_count.min(u16::MAX as u32) as u16;
@@ -691,9 +694,30 @@ impl AdaptiveMtpController {
         affected_files: usize,
         touches_suspect_span: bool,
     ) {
-        self.blast_affected_symbols = affected_symbols;
-        self.blast_affected_files = affected_files;
-        self.touches_suspect_span = touches_suspect_span;
+        self.update_blast_context(
+            Some(affected_symbols),
+            Some(affected_files),
+            Some(touches_suspect_span),
+        );
+    }
+
+    /// Partially update macro Blast-Radius caller/file counts and/or `touches_suspect_span`,
+    /// preserving any field passed as `None` and honoring explicit `Some(false)` suspect resets.
+    pub fn update_blast_context(
+        &mut self,
+        affected_symbols: Option<usize>,
+        affected_files: Option<usize>,
+        touches_suspect_span: Option<bool>,
+    ) {
+        if let Some(s) = affected_symbols {
+            self.blast_affected_symbols = s;
+        }
+        if let Some(f) = affected_files {
+            self.blast_affected_files = f;
+        }
+        if let Some(t) = touches_suspect_span {
+            self.touches_suspect_span = t;
+        }
         if self.is_high_blast_risk() && self.current_gamma > 2 {
             self.current_gamma = 0;
             self.ewma_alpha = self.ewma_alpha.min(0.50);

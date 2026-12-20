@@ -12,7 +12,7 @@ use lunasense::{
     GateConfig, GateDecision, GraftedDraftTree, HypotheticalChange, JsonVal, LunasenseEngine,
     McpServer, MtpGraftConfig, MtpLookaheadBranch, PackTarget, SpanMeta, StigmergicBlackboard,
     SubwordTokenizer, SwarmConfig, SwarmCoordinator, Tokenizer, VerificationTier, VocabBitmask200k,
-    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_BAN_ANTI_ETA, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
+    WhatIfConfig, AGH_COMPAT_STATE_REF, DEFAULT_DAEMON_ADDR, VOCAB_200K_SIZE,
 };
 use std::env;
 use std::fs;
@@ -740,19 +740,16 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
         );
         (d, Some(s))
     } else {
-        let mut d = engine.draft_for_prefix(&prompt, &pfx, &filter);
-        if !quarantine_patterns.is_empty() {
-            if let GateDecision::Fire {
-                ref continuation, ..
-            } = d
-            {
-                if bb.is_pattern_quarantined(&pfx, continuation, DEFAULT_BAN_ANTI_ETA) {
-                    d = GateDecision::Passthrough {
-                        reason: "suspect_pattern_quarantined",
-                    };
-                }
-            }
-        }
+        let d = engine.draft_for_prefix_with_blackboard(
+            &prompt,
+            &pfx,
+            &filter,
+            if quarantine_patterns.is_empty() {
+                None
+            } else {
+                Some(&bb)
+            },
+        );
         (d, None)
     };
     let us = t0.elapsed().as_nanos() as f64 / 1000.0;

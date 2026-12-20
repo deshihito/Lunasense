@@ -11,7 +11,7 @@ use crate::blitz::{
     parse_luna_response_stream, resolve_default_sync_worktree, run_blitz, run_list_symbols,
     run_pack, symbol_list_report_to_json, BlitzConfig, BlitzResponseInput, PackTarget,
 };
-use crate::dfa::{ContractDfaState, VocabBitmask200k, DEFAULT_BAN_ANTI_ETA, VOCAB_200K_SIZE};
+use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::GateDecision;
 use crate::graft::{AdaptiveSessionStore, GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
 use crate::json::JsonVal;
@@ -758,14 +758,16 @@ impl McpServer {
                     Some(JsonVal::Num(n)) => Some(*n as f32),
                     _ => None,
                 };
-                let blast_files = args.get_u64("blast_files");
-                let blast_symbols = args.get_u64("blast_symbols");
+                let blast_files = args.get_u64("blast_files").map(|x| x as usize);
+                let blast_symbols = args.get_u64("blast_symbols").map(|x| x as usize);
+                let touches_suspect_opt = args.get_bool("touches_suspect_span");
                 let fb_prop = args.get_u64("feedback_proposed_gamma");
                 let fb_acc = args.get_u64("feedback_accepted_tokens");
                 let use_adaptive = adaptive_flag
                     || logit_margin.is_some()
                     || blast_files.is_some()
                     || blast_symbols.is_some()
+                    || touches_suspect_opt.is_some()
                     || fb_prop.is_some();
                 let agent_id = args.get_str("agent_id").unwrap_or("default");
 
@@ -774,11 +776,14 @@ impl McpServer {
                 let (dec, adaptive_step) = if use_adaptive {
                     let mut sessions = self.adaptive_sessions.write().expect("adaptive write");
                     let (d, step) = sessions.with_session(agent_id, |ctrl| {
-                        if blast_files.is_some() || blast_symbols.is_some() {
-                            ctrl.set_blast_context(
-                                blast_symbols.unwrap_or(0) as usize,
-                                blast_files.unwrap_or(0) as usize,
-                                false,
+                        if blast_files.is_some()
+                            || blast_symbols.is_some()
+                            || touches_suspect_opt.is_some()
+                        {
+                            ctrl.update_blast_context(
+                                blast_symbols,
+                                blast_files,
+                                touches_suspect_opt,
                             );
                         }
                         if let Some(pg) = fb_prop {
@@ -795,20 +800,12 @@ impl McpServer {
                     });
                     (d, Some(step))
                 } else {
-                    let mut d = g.draft_for_prefix(prompt, prefix, &filter);
-                    if let (
-                        Some(bb),
-                        GateDecision::Fire {
-                            ref continuation, ..
-                        },
-                    ) = (bb_guard.as_ref(), &d)
-                    {
-                        if bb.is_pattern_quarantined(prefix, continuation, DEFAULT_BAN_ANTI_ETA) {
-                            d = GateDecision::Passthrough {
-                                reason: "suspect_pattern_quarantined",
-                            };
-                        }
-                    }
+                    let d = g.draft_for_prefix_with_blackboard(
+                        prompt,
+                        prefix,
+                        &filter,
+                        bb_guard.as_ref(),
+                    );
                     (d, None)
                 };
 
@@ -878,14 +875,16 @@ impl McpServer {
                     Some(JsonVal::Num(n)) => Some(*n as f32),
                     _ => None,
                 };
-                let blast_files = args.get_u64("blast_files");
-                let blast_symbols = args.get_u64("blast_symbols");
+                let blast_files = args.get_u64("blast_files").map(|x| x as usize);
+                let blast_symbols = args.get_u64("blast_symbols").map(|x| x as usize);
+                let touches_suspect_opt = args.get_bool("touches_suspect_span");
                 let fb_prop = args.get_u64("feedback_proposed_gamma");
                 let fb_acc = args.get_u64("feedback_accepted_tokens");
                 let use_adaptive = adaptive_flag
                     || logit_margin.is_some()
                     || blast_files.is_some()
                     || blast_symbols.is_some()
+                    || touches_suspect_opt.is_some()
                     || fb_prop.is_some();
                 let agent_id = args.get_str("agent_id").unwrap_or("default");
 
@@ -926,11 +925,14 @@ impl McpServer {
                     };
                     let mut sessions = self.adaptive_sessions.write().expect("adaptive write");
                     let step = sessions.with_session(agent_id, |ctrl| {
-                        if blast_files.is_some() || blast_symbols.is_some() {
-                            ctrl.set_blast_context(
-                                blast_symbols.unwrap_or(0) as usize,
-                                blast_files.unwrap_or(0) as usize,
-                                false,
+                        if blast_files.is_some()
+                            || blast_symbols.is_some()
+                            || touches_suspect_opt.is_some()
+                        {
+                            ctrl.update_blast_context(
+                                blast_symbols,
+                                blast_files,
+                                touches_suspect_opt,
                             );
                         }
                         if let Some(pg) = fb_prop {

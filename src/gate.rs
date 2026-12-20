@@ -341,30 +341,36 @@ fn match_ascii_tag_at(bytes: &[u8], pos: usize, tag_lower: &[u8]) -> Option<usiz
     Some(end)
 }
 
-/// Returns `true` if `prefix_text` is currently inside an unclosed line-leading `<think>` or
-/// `<thinking>` reasoning block (`0` heap allocations).
+/// Scan sequential line-leading `<think>` / `<thinking>` blocks and return
+/// `(in_unclosed_thinking_block, active_segment_start_byte)`.
 ///
-/// Requires opening `<think>` / `<thinking>` tags to appear at start-of-input or after line-leading
-/// horizontal whitespace so string literals in code (such as `let s = "<think>";`) never false-fire.
-pub fn is_unclosed_thinking_prefix(prefix_text: &str) -> bool {
+/// Once an open `<think>` block is closed by `</think>` / `</thinking>`, `active_segment_start_byte`
+/// advances strictly past that closing tag so words inside finished thinking blocks never leak into
+/// post-thinking code emission pivot checks.
+fn thinking_tag_state(prefix_text: &str) -> (bool, usize) {
     let bytes = prefix_text.as_bytes();
-    let mut last_open_end: Option<usize> = None;
-    let mut last_close_end: Option<usize> = None;
+    let mut in_think = false;
+    let mut active_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if let Some(end) = match_ascii_tag_at(bytes, i, b"</thinking>")
-                .or_else(|| match_ascii_tag_at(bytes, i, b"</think>"))
-            {
-                last_close_end = Some(end);
-                i = end;
-                continue;
+            let quoted_literal = i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'');
+            if !quoted_literal {
+                if let Some(end) = match_ascii_tag_at(bytes, i, b"</thinking>")
+                    .or_else(|| match_ascii_tag_at(bytes, i, b"</think>"))
+                {
+                    in_think = false;
+                    active_start = end;
+                    i = end;
+                    continue;
+                }
             }
-            if is_line_start_whitespace_only(bytes, i) {
+            if !in_think && is_line_start_whitespace_only(bytes, i) {
                 if let Some(end) = match_ascii_tag_at(bytes, i, b"<thinking>")
                     .or_else(|| match_ascii_tag_at(bytes, i, b"<think>"))
                 {
-                    last_open_end = Some(end);
+                    in_think = true;
+                    active_start = end;
                     i = end;
                     continue;
                 }
@@ -372,22 +378,38 @@ pub fn is_unclosed_thinking_prefix(prefix_text: &str) -> bool {
         }
         i += 1;
     }
-    match (last_open_end, last_close_end) {
-        (Some(open_pos), Some(close_pos)) => open_pos > close_pos,
-        (Some(_), None) => true,
-        _ => false,
-    }
+    (in_think, active_start)
 }
 
-/// Returns `true` when the trailing window of `prefix_text` exhibits a high-entropy hypothesis
-/// pivot or open question (`Wait,`, `However,`, `Actually,`, `待てよ`, `しかし、`, `仮説`, `?`).
+/// Returns `true` if `prefix_text` is currently inside an unclosed line-leading `<think>` or
+/// `<thinking>` reasoning block (`0` heap allocations).
+///
+/// Requires opening `<think>` / `<thinking>` tags to appear at start-of-input or after line-leading
+/// horizontal whitespace so string literals in code (such as `let s = "<think>";`) never false-fire.
+pub fn is_unclosed_thinking_prefix(prefix_text: &str) -> bool {
+    thinking_tag_state(prefix_text).0
+}
+
+/// Returns `true` when the active trailing segment of `prefix_text` (excluding any already-closed
+/// `<think>...</think>` blocks) exhibits a high-entropy hypothesis pivot or open question.
 pub fn detect_reasoning_pivot_tail(prefix_text: &str) -> bool {
-    let trimmed = prefix_text.trim_end();
+    let (in_think, active_start) = thinking_tag_state(prefix_text);
+    let trimmed = prefix_text[active_start..].trim_end();
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+    if trimmed.ends_with('？') {
         return true;
+    }
+    if let Some(before_q) = trimmed.strip_suffix('?') {
+        if in_think
+            || (!before_q.ends_with(')')
+                && !before_q.ends_with(']')
+                && !before_q.ends_with('\'')
+                && !before_q.ends_with('"'))
+        {
+            return true;
+        }
     }
     let mut tail_start = trimmed.len().saturating_sub(128);
     while tail_start < trimmed.len() && !trimmed.is_char_boundary(tail_start) {
@@ -453,8 +475,9 @@ pub fn truncate_to_syntactic_boundary(prefix_str: &str, draft_str: &str) -> Opti
     };
 
     let mut p_iter = prefix_str.chars().peekable();
+    let draft_first = draft_str.chars().next();
     while let Some(ch) = p_iter.next() {
-        let next_ch = p_iter.peek().copied();
+        let next_ch = p_iter.peek().copied().or(draft_first);
         match ch {
             '(' => paren += 1,
             ')' => paren = (paren - 1).max(0),

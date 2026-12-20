@@ -46,16 +46,33 @@ fn scan_rust_char_literal_end(raw: &str, pos: usize) -> Option<usize> {
         return None;
     }
     if bytes[pos + 1] == b'\\' {
-        let mut j = pos + 2;
-        let cap = (pos + 14).min(bytes.len());
-        while j < cap {
-            if bytes[j] == b'\n' || bytes[j] == b'\r' {
-                return None;
+        let esc_ch = *bytes.get(pos + 2)?;
+        if esc_ch == b'\n' || esc_ch == b'\r' {
+            return None;
+        }
+        if esc_ch == b'x' {
+            if pos + 5 < bytes.len()
+                && bytes[pos + 3].is_ascii_hexdigit()
+                && bytes[pos + 4].is_ascii_hexdigit()
+                && bytes[pos + 5] == b'\''
+            {
+                return Some(pos + 6);
             }
-            if bytes[j] == b'\'' {
-                return Some(j + 1);
+            return None;
+        }
+        if esc_ch == b'u' && bytes.get(pos + 3) == Some(&b'{') {
+            let mut j = pos + 4;
+            let cap = (pos + 12).min(bytes.len());
+            while j < cap && bytes[j].is_ascii_hexdigit() {
+                j += 1;
             }
-            j += 1;
+            if j > pos + 4 && bytes.get(j) == Some(&b'}') && bytes.get(j + 1) == Some(&b'\'') {
+                return Some(j + 2);
+            }
+            return None;
+        }
+        if bytes.get(pos + 3) == Some(&b'\'') {
+            return Some(pos + 4);
         }
         None
     } else {
@@ -72,53 +89,249 @@ fn scan_rust_char_literal_end(raw: &str, pos: usize) -> Option<usize> {
     }
 }
 
-fn strip_line_comment_and_trailing_delim(raw: &str) -> &str {
+fn scan_rust_raw_string_end(raw: &str, pos: usize) -> Option<usize> {
     let bytes = raw.as_bytes();
-    let mut in_str = false;
-    let mut esc = false;
-    let mut end = bytes.len();
+    if bytes.get(pos) != Some(&b'r') {
+        return None;
+    }
+    let valid_boundary = if pos == 0 {
+        true
+    } else {
+        let prev = bytes[pos - 1];
+        if !is_ident_or_utf8_byte(prev) {
+            true
+        } else if prev == b'b' || prev == b'c' {
+            pos == 1 || !is_ident_or_utf8_byte(bytes[pos - 2])
+        } else {
+            false
+        }
+    };
+    if !valid_boundary {
+        return None;
+    }
+    let mut j = pos + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    let n_hashes = j - (pos + 1);
+    if n_hashes > 16 || bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'"' {
+            let close_end = k + 1 + n_hashes;
+            if close_end <= bytes.len() && bytes[k + 1..close_end].iter().all(|&b| b == b'#') {
+                return Some(close_end);
+            }
+        }
+        k += 1;
+    }
+    Some(bytes.len())
+}
+
+fn split_executable_clauses_with_spans(src: &str) -> Vec<(usize, usize, String)> {
+    let bytes = src.as_bytes();
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_last_end: usize = 0;
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+
+    let flush = |cur: &mut String,
+                 cur_start: &mut Option<usize>,
+                 cur_last_end: &mut usize,
+                 out: &mut Vec<(usize, usize, String)>| {
+        if let Some(st) = *cur_start {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push((st, *cur_last_end, trimmed.to_string()));
+            }
+        }
+        cur.clear();
+        *cur_start = None;
+        *cur_last_end = 0;
+    };
+
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
-            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+                if paren_depth == 0 && bracket_depth == 0 {
+                    flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
+                } else if !cur.ends_with(' ') {
+                    cur.push(' ');
+                }
+            }
             continue;
         }
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            let mut saw_nl = false;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\n' {
+                    saw_nl = true;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth == 0 {
+                if saw_nl && paren_depth == 0 && bracket_depth == 0 {
+                    flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
+                } else if !cur.is_empty() && !cur.ends_with(' ') {
+                    cur.push(' ');
+                }
+            }
+            continue;
+        }
+
+        if b == b'r' {
+            if let Some(raw_end) = scan_rust_raw_string_end(src, i) {
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push_str(&src[i..raw_end]);
+                cur_last_end = raw_end;
+                i = raw_end;
+                continue;
+            }
+        }
+
         if b == b'"' {
-            in_str = true;
+            let start_q = i;
             i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let qb = bytes[i];
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if qb == b'\\' {
+                    esc = true;
+                } else if qb == b'"' {
+                    break;
+                }
+            }
+            if cur_start.is_none() {
+                cur_start = Some(start_q);
+            }
+            cur.push_str(&src[start_q..i]);
+            cur_last_end = i;
             continue;
         }
+
         if b == b'\'' {
-            if let Some(lit_end) = scan_rust_char_literal_end(raw, i) {
+            if let Some(lit_end) = scan_rust_char_literal_end(src, i) {
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push_str(&src[i..lit_end]);
+                cur_last_end = lit_end;
                 i = lit_end;
                 continue;
             }
-            i += 1;
-            continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            end = i;
-            break;
+
+        match b {
+            b'(' => {
+                paren_depth += 1;
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push('(');
+                cur_last_end = i + 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = (paren_depth - 1).max(0);
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push(')');
+                cur_last_end = i + 1;
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push('[');
+                cur_last_end = i + 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = (bracket_depth - 1).max(0);
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push(']');
+                cur_last_end = i + 1;
+                i += 1;
+            }
+            b';' | b'{' | b'}' => {
+                paren_depth = 0;
+                bracket_depth = 0;
+                flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
+                i += 1;
+            }
+            b'\n' | b'\r' => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
+                } else if !cur.is_empty() && !cur.ends_with(' ') {
+                    cur.push(' ');
+                }
+                i += 1;
+            }
+            ws if ws.is_ascii_whitespace() => {
+                if !cur.is_empty() && !cur.ends_with(' ') {
+                    cur.push(' ');
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or(' ');
+                let clen = ch.len_utf8();
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                cur.push(ch);
+                cur_last_end = i + clen;
+                i += clen;
+            }
         }
-        i += 1;
     }
-    let mut slice = raw[..end].trim();
-    while let Some(stripped) = slice
-        .strip_suffix(';')
-        .or_else(|| slice.strip_suffix('{'))
-        .map(str::trim_end)
-    {
-        slice = stripped;
+    flush(&mut cur, &mut cur_start, &mut cur_last_end, &mut out);
+    out
+}
+
+fn strip_line_comment_and_trailing_delim(raw: &str) -> String {
+    let clauses = split_executable_clauses_with_spans(raw);
+    let mut joined = String::new();
+    for (idx, (_, _, c)) in clauses.iter().enumerate() {
+        if idx > 0 {
+            joined.push(';');
+        }
+        joined.push_str(c);
     }
-    slice
+    joined
 }
 
 fn is_import_or_attr_header(trimmed: &str) -> bool {
@@ -137,7 +350,8 @@ fn is_import_or_attr_header(trimmed: &str) -> bool {
 /// non-whitespace bytes or fewer than `2` identifier/literal runs) so short boilerplate tokens
 /// such as `else {` or `Ok(())` can never over-quarantine unrelated code.
 pub fn normalize_code_pattern_hash(snippet: &str) -> Option<u64> {
-    let cleaned = strip_line_comment_and_trailing_delim(snippet);
+    let cleaned_owned = strip_line_comment_and_trailing_delim(snippet);
+    let cleaned = cleaned_owned.as_str();
     if cleaned.len() < 12 || is_import_or_attr_header(cleaned) {
         return None;
     }
@@ -265,7 +479,8 @@ fn is_common_rust_keyword(tok: &str) -> bool {
 }
 
 fn has_substantive_domain_identifiers(clause: &str) -> bool {
-    let cleaned = strip_line_comment_and_trailing_delim(clause);
+    let cleaned_owned = strip_line_comment_and_trailing_delim(clause);
+    let cleaned = cleaned_owned.as_str();
     if cleaned.len() < 18 || is_import_or_attr_header(cleaned) {
         return false;
     }
@@ -486,8 +701,8 @@ impl StigmergicBlackboard {
     }
 
     /// Deposit repellent `anti_eta_delta` against a normalized code pattern (and any substantive
-    /// clauses within a multi-line span) so identical buggy idioms duplicated across other files
-    /// or `span_id`s are simultaneously quarantined in `O(1)`.
+    /// executable clauses within a multi-statement span), deduplicating hashes within a single call
+    /// so trailing semicolons never double-add `anti_eta_delta` and comments/strings never pollute hashes.
     pub fn quarantine_pattern(
         &mut self,
         pattern_snippet: &str,
@@ -496,8 +711,38 @@ impl StigmergicBlackboard {
         if !anti_eta_delta.is_finite() || anti_eta_delta <= 0.0 {
             return None;
         }
-        let mut insert_bounded = |hash: u64, delta: f64| {
-            if !self.quarantined_patterns.contains_key(&hash)
+        let clauses = split_executable_clauses_with_spans(pattern_snippet);
+        if clauses.is_empty() {
+            return None;
+        }
+
+        let mut unique_hashes: Vec<u64> = Vec::new();
+        let mut push_unique = |h: u64| {
+            if !unique_hashes.contains(&h) {
+                unique_hashes.push(h);
+            }
+        };
+
+        if clauses.len() == 1 {
+            if let Some(h) = normalize_code_pattern_hash(&clauses[0].2) {
+                push_unique(h);
+            }
+        } else {
+            if let Some(whole_h) = normalize_code_pattern_hash(pattern_snippet) {
+                push_unique(whole_h);
+            }
+            for (_, _, clause) in &clauses {
+                if has_substantive_domain_identifiers(clause) {
+                    if let Some(ch) = normalize_code_pattern_hash(clause) {
+                        push_unique(ch);
+                    }
+                }
+            }
+        }
+
+        let primary = unique_hashes.first().copied();
+        for h in unique_hashes {
+            if !self.quarantined_patterns.contains_key(&h)
                 && self.quarantined_patterns.len() >= MAX_QUARANTINED_PATTERNS
             {
                 if let Some((&evict_k, _)) = self
@@ -508,27 +753,16 @@ impl StigmergicBlackboard {
                     self.quarantined_patterns.remove(&evict_k);
                 }
             }
-            *self.quarantined_patterns.entry(hash).or_insert(0.0) += delta;
-        };
-        let mut primary = normalize_code_pattern_hash(pattern_snippet);
-        if let Some(h) = primary {
-            insert_bounded(h, anti_eta_delta);
-        }
-        if pattern_snippet.contains('\n') || pattern_snippet.contains(';') {
-            for line in pattern_snippet.lines() {
-                for clause in line.split(';') {
-                    if has_substantive_domain_identifiers(clause) {
-                        if let Some(ch) = normalize_code_pattern_hash(clause) {
-                            insert_bounded(ch, anti_eta_delta);
-                            if primary.is_none() {
-                                primary = Some(ch);
-                            }
-                        }
-                    }
-                }
-            }
+            *self.quarantined_patterns.entry(h).or_insert(0.0) += anti_eta_delta;
         }
         primary
+    }
+
+    /// Reset span-ID pheromones and crystallized contracts on `.lsidx` reload while preserving
+    /// source-level canonical `quarantined_patterns`.
+    pub fn reset_for_index_reload(&mut self) {
+        self.clear_crystals();
+        self.pheromones.clear();
     }
 
     /// Number of distinct canonical code-pattern hashes currently carrying repellent `anti_eta`.
@@ -548,40 +782,49 @@ impl StigmergicBlackboard {
         self.pattern_anti_eta_with_prefix("", candidate_text)
     }
 
-    /// Return the maximum repellent `anti_eta` matching `candidate_text` or the reconstructed
-    /// current line `(prefix_last_line + first_candidate_clause)` (`0.0` if unquarantined).
+    /// Return the maximum repellent `anti_eta` matching executable clauses contributed by
+    /// `candidate_text` (including clauses that start in `prefix_text` after an earlier `;` or `{`
+    /// on the same line and continue across the cursor into `candidate_text`, while ignoring comments).
     pub fn pattern_anti_eta_with_prefix(&self, prefix_text: &str, candidate_text: &str) -> f64 {
         if self.quarantined_patterns.is_empty() || candidate_text.trim().is_empty() {
             return 0.0;
         }
         let mut max_eta = 0.0_f64;
-        if let Some(h) = normalize_code_pattern_hash(candidate_text) {
-            if let Some(&eta) = self.quarantined_patterns.get(&h) {
-                max_eta = max_eta.max(eta);
-            }
-        }
-        for line in candidate_text.lines() {
-            for clause in line.split(';') {
-                if let Some(ch) = normalize_code_pattern_hash(clause) {
-                    if let Some(&eta) = self.quarantined_patterns.get(&ch) {
-                        max_eta = max_eta.max(eta);
-                    }
+
+        let cand_clauses = split_executable_clauses_with_spans(candidate_text);
+        if cand_clauses.len() > 1 {
+            if let Some(h) = normalize_code_pattern_hash(candidate_text) {
+                if let Some(&eta) = self.quarantined_patterns.get(&h) {
+                    max_eta = max_eta.max(eta);
                 }
             }
         }
-        let prefix_tail = prefix_text.rsplit('\n').next().unwrap_or(prefix_text);
-        if !prefix_tail.trim().is_empty() {
-            let cand_head = candidate_text
-                .lines()
-                .next()
-                .unwrap_or(candidate_text)
-                .split(';')
-                .next()
-                .unwrap_or(candidate_text);
-            let combined = format!("{prefix_tail}{cand_head}");
-            if let Some(ch) = normalize_code_pattern_hash(&combined) {
-                if let Some(&eta) = self.quarantined_patterns.get(&ch) {
-                    max_eta = max_eta.max(eta);
+
+        let pfx_window = if prefix_text.len() > 8_192 {
+            let mut cut = prefix_text.len() - 8_192;
+            while cut < prefix_text.len() && !prefix_text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(nl) = prefix_text[cut..].find('\n') {
+                &prefix_text[cut + nl + 1..]
+            } else {
+                &prefix_text[cut..]
+            }
+        } else {
+            prefix_text
+        };
+
+        let pfx_len = pfx_window.len();
+        let mut combined = String::with_capacity(pfx_len + candidate_text.len());
+        combined.push_str(pfx_window);
+        combined.push_str(candidate_text);
+
+        for (_, last_token_end, clause) in split_executable_clauses_with_spans(&combined) {
+            if last_token_end > pfx_len {
+                if let Some(ch) = normalize_code_pattern_hash(&clause) {
+                    if let Some(&eta) = self.quarantined_patterns.get(&ch) {
+                        max_eta = max_eta.max(eta);
+                    }
                 }
             }
         }
