@@ -5769,3 +5769,114 @@ fn blitz_partial_rollback_with_custom_verify_rejects_dependent_patch_on_reverted
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blitz_preserves_caller_cargo_target_dir_and_seeded_host_deps_for_custom_verify() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "lunasense_preserve_ctarget_seed_{}_{}",
+        std::process::id(),
+        ts
+    ));
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"seed_check_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn val() -> i32 {\n    1\n}\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@lunasense.local"]);
+    run_git(&["config", "user.name", "Lunasense Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // 1. Seed a pre-built helper artifact in `repo/target/debug/deps/prebuilt_test_helper.bin`
+    //    and verify `blitz --no-fast-rmeta` with a custom `--verify` still sees it in Cleanroom!
+    std::fs::create_dir_all(repo.join("target/debug/deps")).unwrap();
+    std::fs::write(
+        repo.join("target/debug/deps/prebuilt_test_helper.bin"),
+        b"helper",
+    )
+    .unwrap();
+
+    let custom_seed_verify = if cfg!(windows) {
+        "if exist target\\debug\\deps\\prebuilt_test_helper.bin (exit 0) else (exit 1)"
+    } else {
+        "test -f target/debug/deps/prebuilt_test_helper.bin"
+    };
+    let r_seed = lunasense::run_blitz(
+        &repo,
+        &[lunasense::BlitzResponseInput {
+            agent_id: "w_seed".to_string(),
+            raw_text: "@replace src/lib.rs::val {\npub fn val() -> i32 {\n    2\n}\n}".to_string(),
+        }],
+        &lunasense::BlitzConfig {
+            branch: "HEAD".to_string(),
+            partial: false,
+            fast_rmeta: false,
+            verify_cmd: Some(custom_seed_verify.to_string()),
+            sync_worktree: true,
+            strict_clean_worktree: false,
+            commit_message: Some("custom verify sees seeded host deps".to_string()),
+        },
+    )
+    .expect("seeded host target/debug/deps must remain intact for custom --verify");
+    assert!(r_seed.ok);
+
+    // 2. Verify running `lunasense blitz --no-fast-rmeta` CLI with `CARGO_TARGET_DIR` pointing to a
+    //    shared caller target directory NEVER deletes pre-existing caller files in `<dir>/debug/deps`!
+    let caller_tgt = base.join("caller_shared_target");
+    std::fs::create_dir_all(caller_tgt.join("debug/deps")).unwrap();
+    let foreign_bin = caller_tgt.join("debug/deps/project_a_test_binary");
+    std::fs::write(&foreign_bin, b"do_not_delete").unwrap();
+    let resp_file = base.join("patch.luna");
+    std::fs::write(
+        &resp_file,
+        "@replace src/lib.rs::val {\npub fn val() -> i32 {\n    3\n}\n}\n",
+    )
+    .unwrap();
+
+    let cli_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_tgt)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--no-partial",
+            "--response",
+            &format!("w_cli={}", resp_file.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "CLI blitz failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(
+        foreign_bin.is_file(),
+        "caller's pre-existing CARGO_TARGET_DIR/debug/deps artifacts must NEVER be deleted by blitz"
+    );
+    assert!(
+        caller_tgt.join("lunasense_blitz_target").is_dir(),
+        "blitz must isolate its managed cache inside <CARGO_TARGET_DIR>/lunasense_blitz_target"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
