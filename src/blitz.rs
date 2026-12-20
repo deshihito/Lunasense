@@ -2226,10 +2226,197 @@ struct MergedCargoSourceDef {
     has_other_backing: bool,
 }
 
+/// Find the first top-level `=` outside quotes and outside `[...]` / `{...}` brackets.
+fn split_toml_top_level_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut depth: usize = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                b'=' if depth == 0 => return Some((&line[..i], &line[i + 1..])),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advance multi-line array/inline-table bracket depth across `fragment` (already comment-stripped).
+/// Fails closed (`Err(())`) on unclosed single-line quotes or unmatched closing brackets.
+fn update_toml_value_bracket_depth(fragment: &str, depth: &mut usize) -> Result<(), ()> {
+    let bytes = fragment.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    if i > bytes.len() {
+                        return Err(());
+                    }
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'[' | b'{' => *depth += 1,
+                b']' | b'}' => {
+                    if *depth == 0 {
+                        return Err(());
+                    }
+                    *depth -= 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Resolve the Cleanroom-internal fallback target directory for built-in `cargo check` and custom
+/// `--verify` commands. Honors a safe relative `[build] target-dir = "<subpath>"` inside
+/// `cleanroom_dir/.cargo/config*` (`32652f1d_0002`) while confining any missing or external target
+/// setting to `cleanroom_dir/target`.
+fn resolve_cleanroom_fallback_target_dir(cleanroom_dir: &Path) -> PathBuf {
+    let default_tgt = cleanroom_dir.join("target");
+    let dot_cargo = cleanroom_dir.join(".cargo");
+    let legacy_cfg = dot_cargo.join("config");
+    let toml_cfg = dot_cargo.join("config.toml");
+    let cfg_path = if fs::symlink_metadata(&legacy_cfg)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        legacy_cfg
+    } else if fs::symlink_metadata(&toml_cfg)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        toml_cfg
+    } else {
+        return default_tgt;
+    };
+
+    let Ok(txt) = fs::read_to_string(&cfg_path) else {
+        return default_tgt;
+    };
+    if txt.contains("\"\"\"") || txt.contains("'''") {
+        return default_tgt;
+    }
+
+    let mut in_build = false;
+    let mut in_other = false;
+    let mut val_depth = 0usize;
+    let mut configured_rel: Option<String> = None;
+
+    for line in txt.lines() {
+        let cleaned = strip_toml_unquoted_comment(line).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if val_depth > 0 {
+            if update_toml_value_bracket_depth(cleaned, &mut val_depth).is_err() {
+                return default_tgt;
+            }
+            continue;
+        }
+        if cleaned.starts_with('[') {
+            if cleaned.starts_with("[[") {
+                in_build = false;
+                in_other = true;
+                continue;
+            }
+            let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return default_tgt;
+            };
+            let Ok(segs) = split_toml_dotted_keys(inner) else {
+                return default_tgt;
+            };
+            in_build = segs.len() == 1 && segs[0].eq_ignore_ascii_case("build");
+            in_other = !in_build;
+            continue;
+        }
+        let Some((k, val)) = split_toml_top_level_assignment(cleaned) else {
+            return default_tgt;
+        };
+        let Ok(key_segs) = split_toml_dotted_keys(k) else {
+            return default_tgt;
+        };
+        let is_build_target_dir =
+            (in_build && key_segs.len() == 1 && key_segs[0].eq_ignore_ascii_case("target-dir"))
+                || (!in_build
+                    && !in_other
+                    && key_segs.len() == 2
+                    && key_segs[0].eq_ignore_ascii_case("build")
+                    && key_segs[1].eq_ignore_ascii_case("target-dir"));
+        if is_build_target_dir {
+            let Some(parsed) = parse_toml_string_value(val) else {
+                return default_tgt;
+            };
+            configured_rel = Some(parsed);
+        } else if update_toml_value_bracket_depth(val, &mut val_depth).is_err() {
+            return default_tgt;
+        }
+    }
+
+    let Some(raw_rel) = configured_rel else {
+        return default_tgt;
+    };
+    let rel_p = Path::new(&raw_rel);
+    if raw_rel.is_empty() || rel_p.is_absolute() {
+        return default_tgt;
+    }
+    let mut resolved = cleanroom_dir.to_path_buf();
+    let mut pushed_any = false;
+    for comp in rel_p.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                if seg == ".git" {
+                    return default_tgt;
+                }
+                resolved.push(seg);
+                if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return default_tgt;
+                }
+                pushed_any = true;
+            }
+            std::path::Component::CurDir => {}
+            _ => return default_tgt,
+        }
+    }
+    if pushed_any && resolved.starts_with(cleanroom_dir) {
+        resolved
+    } else {
+        default_tgt
+    }
+}
+
 /// Merge a single `.cargo/config*` file into `merged` using Cargo's closest-wins rule (`defining_root`
-/// is the parent of `.cargo`, or `$HOME` for `$CARGO_HOME/config*`). Tokenizes TOML dotted keys
-/// (`[source . crates-io]`, `["source".mirror]`, `source . crates-io . replace-with = ...`) and
-/// fails closed (`Err(())`) on any unrecognized or inline-table `source`/`patch`/`replace`/`paths` syntax.
+/// is the parent of `.cargo`, or `$HOME` for `$CARGO_HOME/config*`). Tracks multi-line array/table
+/// continuations (e.g. multi-line `rustflags = [ "-C", "target-cpu=native" ]`) and dotted keys
+/// (`[source . crates-io]`, `["source".mirror]`), failing closed (`Err(())`) on ambiguous syntax.
 fn merge_cargo_config_sources_closest_wins(
     config_path: &Path,
     defining_root: &Path,
@@ -2241,6 +2428,7 @@ fn merge_cargo_config_sources_closest_wins(
     }
     let mut current_source: Option<String> = None;
     let mut in_other_section = false;
+    let mut val_bracket_depth: usize = 0;
 
     let apply_source_kv = |merged: &mut BTreeMap<String, MergedCargoSourceDef>,
                            src_name: &str,
@@ -2273,6 +2461,10 @@ fn merge_cargo_config_sources_closest_wins(
     for line in txt.lines() {
         let cleaned = strip_toml_unquoted_comment(line).trim();
         if cleaned.is_empty() {
+            continue;
+        }
+        if val_bracket_depth > 0 {
+            update_toml_value_bracket_depth(cleaned, &mut val_bracket_depth)?;
             continue;
         }
         if cleaned.starts_with('[') {
@@ -2313,9 +2505,7 @@ fn merge_cargo_config_sources_closest_wins(
             continue;
         }
 
-        let Some((k, val)) = cleaned.split_once('=') else {
-            continue;
-        };
+        let (k, val) = split_toml_top_level_assignment(cleaned).ok_or(())?;
         let key_segs = split_toml_dotted_keys(k)?;
         let first_lower = key_segs[0].to_ascii_lowercase();
 
@@ -2337,8 +2527,13 @@ fn merge_cargo_config_sources_closest_wins(
                 } else {
                     return Err(());
                 }
+            } else {
+                update_toml_value_bracket_depth(val, &mut val_bracket_depth)?;
             }
         }
+    }
+    if val_bracket_depth != 0 {
+        return Err(());
     }
     Ok(())
 }
@@ -2416,9 +2611,14 @@ fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
     let Ok(txt) = fs::read_to_string(path) else {
         return true;
     };
+    let mut val_depth = 0usize;
     for line in txt.lines() {
         let cleaned = strip_toml_unquoted_comment(line).trim();
         if cleaned.is_empty() {
+            continue;
+        }
+        if val_depth > 0 {
+            let _ = update_toml_value_bracket_depth(cleaned, &mut val_depth);
             continue;
         }
         if cleaned.starts_with('[') && !cleaned.starts_with("[[") {
@@ -2432,13 +2632,14 @@ fn manifest_has_patch_or_replace_section(path: &Path) -> bool {
             if root == "patch" || root == "replace" {
                 return true;
             }
-        } else if let Some((k, _)) = cleaned.split_once('=') {
+        } else if let Some((k, val)) = split_toml_top_level_assignment(cleaned) {
             if let Ok(segs) = split_toml_dotted_keys(k) {
                 let root = segs[0].to_ascii_lowercase();
                 if root == "patch" || root == "replace" {
                     return true;
                 }
             }
+            let _ = update_toml_value_bracket_depth(val, &mut val_depth);
         }
     }
     false
@@ -3294,15 +3495,16 @@ fn verify_cleanroom(
             "--message-format=json",
             "--quiet",
         ]);
+        let fallback_target = resolve_cleanroom_fallback_target_dir(cleanroom_dir);
         if let Some((ref ctarget, _, _)) = active_shared_target {
             cargo_cmd
                 .env("CARGO_TARGET_DIR", ctarget)
-                .env("CARGO_INCREMENTAL", "1");
+                .env("CARGO_INCREMENTAL", "1")
+                .env_remove("CARGO_BUILD_TARGET_DIR");
         } else {
-            // Explicitly pin built-in `cargo check` fallback output to `cleanroom_dir/target`
-            // (overriding `CARGO_BUILD_TARGET_DIR` and `[build] target-dir` so outputs always land
-            // inside Cleanroom alongside seeded `target/debug/deps`).
-            cargo_cmd.env("CARGO_TARGET_DIR", cleanroom_dir.join("target"));
+            cargo_cmd
+                .env("CARGO_TARGET_DIR", &fallback_target)
+                .env_remove("CARGO_BUILD_TARGET_DIR");
         }
         let out = cargo_cmd
             .output()
@@ -3331,12 +3533,19 @@ fn verify_cleanroom(
                 c.current_dir(cleanroom_dir).args(["-c", trimmed]);
                 c
             };
+            let fallback_target = resolve_cleanroom_fallback_target_dir(cleanroom_dir);
+            if let Some(orig_ct) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+                sh_cmd.env("LUNASENSE_CALLER_CARGO_TARGET_DIR", orig_ct);
+            }
             if let Some((ref ctarget, _, _)) = active_shared_target {
                 sh_cmd
                     .env("CARGO_TARGET_DIR", ctarget)
-                    .env("CARGO_INCREMENTAL", "1");
-            } else if verify_cmd_compatible {
-                sh_cmd.env("CARGO_TARGET_DIR", cleanroom_dir.join("target"));
+                    .env("CARGO_INCREMENTAL", "1")
+                    .env_remove("CARGO_BUILD_TARGET_DIR");
+            } else {
+                sh_cmd
+                    .env("CARGO_TARGET_DIR", &fallback_target)
+                    .env_remove("CARGO_BUILD_TARGET_DIR");
             }
             let out = sh_cmd
                 .output()
@@ -4199,8 +4408,12 @@ fn prepare_isolated_cleanroom(
     // Only walk & hardlink host `target/debug/deps` when a custom `--verify` command or an
     // unlocked fallback cleanroom might read `./target/debug/deps` directly.
     if has_custom_verify_cmd || guard.cargo_target_dir.is_none() {
-        let host_deps = repo_root.join("target/debug/deps");
-        let clean_deps = guard.path().join("target/debug/deps");
+        let fb_tgt = resolve_cleanroom_fallback_target_dir(guard.path());
+        let rel_fb = fb_tgt
+            .strip_prefix(guard.path())
+            .unwrap_or_else(|_| Path::new("target"));
+        let host_deps = repo_root.join(rel_fb).join("debug/deps");
+        let clean_deps = fb_tgt.join("debug/deps");
         if host_deps.is_dir() && !clean_deps.is_dir() {
             let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
         }
@@ -4643,16 +4856,22 @@ pub fn run_blitz(
                 dir_index.prune_empty_parents(cleanroom.path(), rel);
             }
         }
-        let local_cr_target = cleanroom.path().join("target");
+        let local_cr_target = resolve_cleanroom_fallback_target_dir(cleanroom.path());
+        let rel_cr_target = local_cr_target
+            .strip_prefix(cleanroom.path())
+            .unwrap_or_else(|_| Path::new("target"))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rel_cr_prefix = format!("{rel_cr_target}/");
         if !tree_paths
             .iter()
-            .any(|p| p == b"target" || p.starts_with(b"target/"))
+            .any(|p| p == rel_cr_target.as_bytes() || p.starts_with(rel_cr_prefix.as_bytes()))
             && fs::symlink_metadata(&local_cr_target).is_ok()
         {
             let _ = remove_dir_all_strict(&local_cr_target);
             if needs_local_target_seed || cleanroom.cargo_target_dir.is_none() {
-                let host_deps = repo_root.join("target/debug/deps");
-                let clean_deps = cleanroom.path().join("target/debug/deps");
+                let host_deps = repo_root.join(&rel_cr_target).join("debug/deps");
+                let clean_deps = local_cr_target.join("debug/deps");
                 if host_deps.is_dir() && !clean_deps.is_dir() {
                     let _ = hardlink_dir_recursive(&host_deps, &clean_deps);
                 }

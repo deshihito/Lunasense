@@ -5147,7 +5147,7 @@ fn blitz_shared_cargo_target_stale_mtime_soundness_vendored_deps_and_batched_git
     .unwrap();
     std::fs::write(
         dir.join(".cargo/config.toml"),
-        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
+        "[build]\nrustflags = [\n    \"-C\",\n    \"debug-assertions=yes\",\n]\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
     )
     .unwrap();
 
@@ -6223,10 +6223,10 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
         "@replace src/lib.rs::f {\npub fn f() -> i32 {\n    20\n}\n}\n",
     )
     .unwrap();
-    let custom_both_check = if cfg!(windows) {
-        "if exist target\\debug (if exist \"%CARGO_TARGET_DIR%\\debug\\helper.bin\" (exit 0) else (exit 1)) else (exit 1)"
+    let custom_clean_and_helper_check = if cfg!(windows) {
+        "dir target\\debug >nul && dir %LUNASENSE_CALLER_CARGO_TARGET_DIR%\\debug\\helper.bin >nul && cargo clean"
     } else {
-        "test -d target/debug && test -f \"$CARGO_TARGET_DIR/debug/helper.bin\""
+        "test -d target/debug && test -f \"$LUNASENSE_CALLER_CARGO_TARGET_DIR/debug/helper.bin\" && cargo clean"
     };
 
     let cli_env_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
@@ -6239,7 +6239,7 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
             "--no-fast-rmeta",
             "--no-partial",
             "--verify",
-            custom_both_check,
+            custom_clean_and_helper_check,
             "--response",
             &format!("w1={}", patch_env.display()),
         ])
@@ -6247,14 +6247,72 @@ fn blitz_spaced_toml_source_headers_cache_lock_fallback_and_custom_verify_env_in
         .unwrap();
     assert!(
         cli_env_out.status.success(),
-        "custom --verify with CARGO_TARGET_DIR + CARGO_BUILD_TARGET_DIR failed: stdout={} stderr={}",
+        "custom --verify with CARGO_TARGET_DIR + CARGO_BUILD_TARGET_DIR + cargo clean failed: stdout={} stderr={}",
         String::from_utf8_lossy(&cli_env_out.stdout),
         String::from_utf8_lossy(&cli_env_out.stderr)
+    );
+    assert!(
+        caller_ct.join("debug/helper.bin").is_file(),
+        "cargo clean inside custom --verify must NEVER wipe caller's shared CARGO_TARGET_DIR"
     );
     assert!(
         !distraction_build_ct.join("debug").exists(),
         "built-in cargo check fallback must NOT leak artifacts into CARGO_BUILD_TARGET_DIR"
     );
+
+    // 3. Project `.cargo/config.toml` with relative `[build] target-dir = "build-out"` inside Cleanroom
+    //    must be preserved so custom `--verify` inspecting `build-out/debug` finds the outputs (`32652f1d_0002`)!
+    std::fs::create_dir_all(repo_env.join(".cargo")).unwrap();
+    std::fs::write(
+        repo_env.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"build-out\"\n",
+    )
+    .unwrap();
+    for args in [
+        &["add", "."][..],
+        &["commit", "-q", "-m", "add build-out target-dir"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_env)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let patch_build_out = base.join("patch_build_out.luna");
+    std::fs::write(
+        &patch_build_out,
+        "@replace src/lib.rs::f {\npub fn f() -> i32 {\n    30\n}\n}\n",
+    )
+    .unwrap();
+    let check_build_out = if cfg!(windows) {
+        "dir build-out\\debug >nul"
+    } else {
+        "test -d build-out/debug"
+    };
+    let cli_bo_out = std::process::Command::new(env!("CARGO_BIN_EXE_lunasense"))
+        .env("CARGO_TARGET_DIR", &caller_ct)
+        .args([
+            "blitz",
+            "--repo",
+            repo_env.to_str().unwrap(),
+            "--no-fast-rmeta",
+            "--no-partial",
+            "--verify",
+            check_build_out,
+            "--response",
+            &format!("w1={}", patch_build_out.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_bo_out.status.success(),
+        "custom --verify inspecting configured [build] target-dir = build-out failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_bo_out.stdout),
+        String::from_utf8_lossy(&cli_bo_out.stderr)
+    );
+    assert!(caller_ct.join("debug/helper.bin").is_file());
 
     let _ = std::fs::remove_dir_all(&base);
 }
