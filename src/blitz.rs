@@ -1602,6 +1602,7 @@ fn section_evidences_stolen_delimiter(
         return false;
     }
     let mut p = 0usize;
+    let mut slice_brace_depth = 0usize;
     let mut matched_stolen_role = false;
     while p < n {
         if b[p] == b'/' && p + 1 < n && b[p + 1] == b'/' {
@@ -1610,10 +1611,6 @@ fn section_evidences_stolen_delimiter(
             while p < n && b[p] != b'\n' {
                 p += 1;
             }
-            // Note: inside an outer Rust `/* ... */` block comment, `// ... */` closes the outer
-            // block comment (handled inside `{ ... }` by the brace-containment check), whereas for
-            // `QuotedString` / `RawString` an unclosed quote can land on `"` inside a subsequent
-            // agent's `// The "ready" state` comment!
             if kind != StreamLiteralKind::BlockComment && line_cmt_start < rel_end && rel_end <= p {
                 matched_stolen_role = true;
             }
@@ -1667,28 +1664,83 @@ fn section_evidences_stolen_delimiter(
             let Some(end) = try_skip_closed_quoted_string(b, p) else {
                 return false;
             };
+            let post_q2 = b.get(end).copied();
+            let q2_glued_to_payload = post_q2.is_some_and(|ch| {
+                ch == b'"' || ch == b'_' || ch.is_ascii_alphanumeric() || ch >= 0x80
+            });
             if kind == StreamLiteralKind::QuotedString && q_open + 1 == rel_end {
                 let inner_q = &b[rel_end..end - 1];
-                // Single-line stolen string in `slice` (e.g. `Patch "ready".`, `Use ";" here.`,
-                // `Separated by ", " in output.`), excluding only a line-start `"; ... "` outer
-                // statement-close bridge into a second unclosed quote on the same line.
-                let is_outer_stmt_close_bridge = (inner_q.starts_with(b";")
-                    && inner_q.trim_ascii_end().len() > 1)
-                    || (is_horizontal_line_start(b, q_open) && inner_q.starts_with(b","));
+                let trimmed_iq = inner_q.trim_ascii_start();
+                let starts_with_rust_continuation = trimmed_iq.first().is_some_and(|&ch| {
+                    matches!(
+                        ch,
+                        b';' | b','
+                            | b'.'
+                            | b')'
+                            | b']'
+                            | b'}'
+                            | b'?'
+                            | b'+'
+                            | b'='
+                            | b'!'
+                            | b'&'
+                            | b'|'
+                            | b'/'
+                    )
+                }) || trimmed_iq.starts_with(b"as ");
+                let q1_at_close_pos = is_horizontal_line_start(b, q_open)
+                    || (b[p] == b'"' && q_open > 0 && !matches!(b[q_open - 1], b' ' | b'\t'));
+                let is_outer_stmt_close_bridge = q2_glued_to_payload
+                    || (inner_q.starts_with(b";") && inner_q.trim_ascii_end().len() > 1)
+                    || (slice_brace_depth == 0 && q1_at_close_pos && starts_with_rust_continuation);
                 if !inner_q.contains(&b'\n') && !is_outer_stmt_close_bridge {
                     matched_stolen_role = true;
                 }
             }
             if kind != StreamLiteralKind::QuotedString && q_open < rel_end && rel_end < end {
                 let inner_q = &b[q_open + 1..end - 1];
-                let is_raw_close_bridge = inner_q.starts_with(b"#;")
-                    || inner_q.starts_with(b"#\n")
-                    || inner_q.starts_with(b"#\r");
+                let raw_hash_span = &b[q_open + 1..rel_end];
+                let all_hashes =
+                    !raw_hash_span.is_empty() && raw_hash_span.iter().all(|&c| c == b'#');
+                let after_hashes = b.get(rel_end).copied();
+                let is_raw_close_bridge = q2_glued_to_payload
+                    || (all_hashes
+                        && matches!(
+                            after_hashes,
+                            None | Some(
+                                b';' | b','
+                                    | b'.'
+                                    | b')'
+                                    | b']'
+                                    | b'}'
+                                    | b'?'
+                                    | b' '
+                                    | b'\t'
+                                    | b'\n'
+                                    | b'\r'
+                                    | b'+'
+                                    | b'='
+                                    | b'!'
+                                    | b'&'
+                                    | b'|'
+                                    | b'/'
+                            )
+                        ));
                 if !inner_q.contains(&b'\n') && !is_raw_close_bridge {
                     matched_stolen_role = true;
                 }
             }
             p = end;
+            continue;
+        }
+        if b[p] == b'{' {
+            slice_brace_depth += 1;
+            p += 1;
+            continue;
+        }
+        if b[p] == b'}' {
+            slice_brace_depth = slice_brace_depth.saturating_sub(1);
+            p += 1;
             continue;
         }
         p = advance_one_utf8_char(slice, p);
@@ -1780,20 +1832,20 @@ fn raw_string_opening_hashes(b: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+struct PrefixCodeState {
+    saw_any_code: bool,
+    code_brace_depth: usize,
+    prev_non_ws: Option<u8>,
+    last_non_ws: Option<u8>,
+    last_word_is_expr_kw: bool,
+    touches_string_prefix: bool,
+}
+
 enum PrefixLexOutcome {
     InsideInnerConstruct,
-    InLineComment {
-        unclosed_directive_brace: bool,
-    },
+    InLineComment { unclosed_directive_brace: bool },
     InUnclosedQuotedBeforeRawClose,
-    Code {
-        saw_any_code: bool,
-        code_brace_depth: usize,
-        prev_non_ws: Option<u8>,
-        last_non_ws: Option<u8>,
-        last_word_is_expr_kw: bool,
-        touches_string_prefix: bool,
-    },
+    Code(PrefixCodeState),
 }
 
 /// Lex `raw_stream` from the start of `last_agent`'s body up to `delim_pos` (the start of the
@@ -1805,6 +1857,7 @@ fn lex_prefix_before_closing_delim(
     last_agent: usize,
     delim_pos: usize,
     kind: StreamLiteralKind,
+    allow_backslash_escapes: bool,
 ) -> PrefixLexOutcome {
     let Some((_, body_start)) = match_valid_agent_header_at(raw_stream, last_agent) else {
         return PrefixLexOutcome::InsideInnerConstruct;
@@ -1852,7 +1905,7 @@ fn lex_prefix_before_closing_delim(
             p = end;
             continue;
         }
-        if kind == StreamLiteralKind::QuotedString && b[p] == b'\\' {
+        if allow_backslash_escapes && b[p] == b'\\' {
             if p + 1 >= m {
                 return PrefixLexOutcome::InsideInnerConstruct;
             }
@@ -1864,11 +1917,12 @@ fn lex_prefix_before_closing_delim(
                 p += 3;
                 continue;
             }
+            let next_p = advance_one_utf8_char(sub, p + 1);
             saw_any_code = true;
             prev_non_ws = last_non_ws;
-            last_non_ws = Some(b[p + 1]);
+            last_non_ws = Some(b[next_p - 1]);
             last_word_is_expr_kw = false;
-            p += 2;
+            p = next_p;
             continue;
         }
         let full_pos = body_start + p;
@@ -1982,13 +2036,97 @@ fn lex_prefix_before_closing_delim(
         p = next_p;
     }
 
-    PrefixLexOutcome::Code {
+    PrefixLexOutcome::Code(PrefixCodeState {
         saw_any_code,
         code_brace_depth,
         prev_non_ws,
         last_non_ws,
         last_word_is_expr_kw,
         touches_string_prefix,
+    })
+}
+
+fn is_valid_post_string_close_byte(b_opt: Option<u8>) -> bool {
+    match b_opt {
+        None => true,
+        Some(ch) => {
+            !matches!(ch, b'"' | b'\'' | b'_' | b'\\') && !ch.is_ascii_alphanumeric() && ch < 0x80
+        }
+    }
+}
+
+fn has_rust_continuation_on_same_line(bytes: &[u8], mut k: usize) -> bool {
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    let Some(&ch) = bytes.get(k) else {
+        return false;
+    };
+    if matches!(
+        ch,
+        b';' | b','
+            | b')'
+            | b']'
+            | b'}'
+            | b'.'
+            | b'?'
+            | b'+'
+            | b'='
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'/'
+            | b':'
+            | b'<'
+            | b'>'
+    ) {
+        return true;
+    }
+    bytes[k..].starts_with(b"as ") || bytes[k..].starts_with(b"as\t")
+}
+
+fn evaluate_string_close_in_code_state(
+    raw_stream: &str,
+    delim_pos: usize,
+    end: usize,
+    sec_end: usize,
+    is_hashed_raw: bool,
+    st: &PrefixCodeState,
+) -> bool {
+    let bytes = raw_stream.as_bytes();
+    let post_byte = bytes.get(end).copied();
+    if st.touches_string_prefix || !is_valid_post_string_close_byte(post_byte) {
+        return false;
+    }
+    let is_line_start = is_horizontal_line_start(bytes, delim_pos);
+    if is_hashed_raw && is_line_start {
+        return true;
+    }
+    if is_line_start
+        && matches!(
+            post_byte,
+            Some(b';' | b',' | b')' | b']' | b'}' | b'.' | b'?')
+        )
+    {
+        return true;
+    }
+    let is_single_colon = st.last_non_ws == Some(b':') && st.prev_non_ws != Some(b':');
+    let is_expr_open = st.last_word_is_expr_kw
+        || is_single_colon
+        || matches!(
+            st.last_non_ws,
+            Some(b'=' | b'(' | b'[' | b',' | b'>' | b'<' | b'+' | b'|' | b'&' | b'!' | b'?')
+        )
+        || (st.last_non_ws == Some(b'{') && st.code_brace_depth >= 2);
+    if is_expr_open || (!is_hashed_raw && st.code_brace_depth >= 2) {
+        return false;
+    }
+    if is_line_start {
+        st.saw_any_code || sec_end < bytes.len() || !raw_stream[end..sec_end].trim().is_empty()
+    } else if delim_pos > 0 && matches!(bytes[delim_pos - 1], b' ' | b'\t') {
+        has_rust_continuation_on_same_line(bytes, end)
+    } else {
+        !(delim_pos > 0 && bytes[delim_pos - 1] == b'{' && st.code_brace_depth >= 1)
     }
 }
 
@@ -2009,97 +2147,46 @@ fn span_closes_outer_literal(
             if end < last_agent + 2 || bytes[end - 2] != b'*' || bytes[end - 1] != b'/' {
                 return false;
             }
-            match lex_prefix_before_closing_delim(raw_stream, last_agent, end - 2, kind) {
+            match lex_prefix_before_closing_delim(raw_stream, last_agent, end - 2, kind, false) {
                 PrefixLexOutcome::InsideInnerConstruct
                 | PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
                 PrefixLexOutcome::InLineComment {
                     unclosed_directive_brace,
                 } => !unclosed_directive_brace,
-                PrefixLexOutcome::Code { .. } => true,
+                PrefixLexOutcome::Code(_) => true,
             }
         }
         StreamLiteralKind::RawString => {
             let hashes = raw_string_opening_hashes(bytes, p).unwrap_or(0);
-            if hashes == 0 {
-                return span_closes_outer_literal(
-                    raw_stream,
-                    p,
-                    end,
-                    last_agent,
-                    sec_end,
-                    StreamLiteralKind::QuotedString,
-                );
-            }
             let close_len = 1 + hashes;
             if end < last_agent + close_len {
                 return false;
             }
             let delim_pos = end - close_len;
-            let is_line_start = is_horizontal_line_start(bytes, delim_pos);
-            let post_byte = bytes.get(end).copied();
-            match lex_prefix_before_closing_delim(raw_stream, last_agent, delim_pos, kind) {
+            let lex_kind = if hashes == 0 {
+                StreamLiteralKind::QuotedString
+            } else {
+                StreamLiteralKind::RawString
+            };
+            match lex_prefix_before_closing_delim(
+                raw_stream, last_agent, delim_pos, lex_kind, false,
+            ) {
                 PrefixLexOutcome::InsideInnerConstruct | PrefixLexOutcome::InLineComment { .. } => {
                     false
                 }
                 PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => {
-                    is_line_start
-                        && matches!(
-                            post_byte,
-                            Some(b';' | b',' | b')' | b']' | b'.' | b'\n' | b'\r') | None
-                        )
+                    hashes >= 1
+                        && is_horizontal_line_start(bytes, delim_pos)
+                        && is_valid_post_string_close_byte(bytes.get(end).copied())
                 }
-                PrefixLexOutcome::Code {
-                    code_brace_depth,
-                    prev_non_ws,
-                    last_non_ws,
-                    last_word_is_expr_kw,
-                    touches_string_prefix,
-                    ..
-                } => {
-                    if touches_string_prefix {
-                        return false;
-                    }
-                    if is_line_start {
-                        return matches!(
-                            post_byte,
-                            None | Some(
-                                b';' | b',' | b')' | b']' | b'.' | b'?' | b'}' | b'\n' | b'\r'
-                            )
-                        );
-                    }
-                    let is_single_colon = last_non_ws == Some(b':') && prev_non_ws != Some(b':');
-                    let is_expr_open = last_word_is_expr_kw
-                        || is_single_colon
-                        || matches!(
-                            last_non_ws,
-                            Some(
-                                b'=' | b'('
-                                    | b'['
-                                    | b','
-                                    | b'>'
-                                    | b'<'
-                                    | b'+'
-                                    | b'|'
-                                    | b'&'
-                                    | b'!'
-                                    | b'?'
-                            )
-                        )
-                        || (last_non_ws == Some(b'{') && code_brace_depth >= 2);
-                    match post_byte {
-                        Some(b';' | b',' | b')' | b']' | b'.' | b'?') => {
-                            !is_expr_open
-                                && delim_pos > 0
-                                && !matches!(bytes[delim_pos - 1], b' ' | b'\t')
-                        }
-                        None | Some(b'\n' | b'\r') => {
-                            !is_expr_open
-                                && delim_pos > 0
-                                && matches!(bytes[delim_pos - 1], b'}' | b'.')
-                        }
-                        _ => false,
-                    }
-                }
+                PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
+                    raw_stream,
+                    delim_pos,
+                    end,
+                    sec_end,
+                    hashes >= 1,
+                    st,
+                ),
             }
         }
         StreamLiteralKind::QuotedString => {
@@ -2107,74 +2194,19 @@ fn span_closes_outer_literal(
                 return false;
             }
             let delim_pos = end - 1;
-            let is_line_start = is_horizontal_line_start(bytes, delim_pos);
-            let post_byte = bytes.get(end).copied();
             match lex_prefix_before_closing_delim(
                 raw_stream,
                 last_agent,
                 delim_pos,
                 StreamLiteralKind::QuotedString,
+                true,
             ) {
                 PrefixLexOutcome::InsideInnerConstruct
                 | PrefixLexOutcome::InLineComment { .. }
                 | PrefixLexOutcome::InUnclosedQuotedBeforeRawClose => false,
-                PrefixLexOutcome::Code {
-                    saw_any_code,
-                    code_brace_depth,
-                    prev_non_ws,
-                    last_non_ws,
-                    last_word_is_expr_kw,
-                    touches_string_prefix,
-                } => {
-                    if touches_string_prefix {
-                        return false;
-                    }
-                    let is_single_colon = last_non_ws == Some(b':') && prev_non_ws != Some(b':');
-                    let is_expr_open = last_word_is_expr_kw
-                        || is_single_colon
-                        || matches!(
-                            last_non_ws,
-                            Some(
-                                b'=' | b'('
-                                    | b'['
-                                    | b','
-                                    | b'>'
-                                    | b'<'
-                                    | b'+'
-                                    | b'|'
-                                    | b'&'
-                                    | b'!'
-                                    | b'?'
-                            )
-                        )
-                        || (last_non_ws == Some(b'{') && code_brace_depth >= 2);
-                    match post_byte {
-                        Some(b';' | b',' | b')' | b']' | b'.' | b'?') => {
-                            if is_line_start {
-                                true
-                            } else {
-                                !is_expr_open
-                                    && delim_pos > 0
-                                    && !matches!(bytes[delim_pos - 1], b' ' | b'\t')
-                            }
-                        }
-                        None | Some(b'\n' | b'\r') => {
-                            if is_line_start {
-                                code_brace_depth < 2
-                                    && !is_expr_open
-                                    && (saw_any_code
-                                        || sec_end < bytes.len()
-                                        || !raw_stream[end..sec_end].trim().is_empty())
-                            } else {
-                                code_brace_depth < 2
-                                    && !is_expr_open
-                                    && delim_pos > 0
-                                    && matches!(bytes[delim_pos - 1], b'}' | b'.')
-                            }
-                        }
-                        _ => false,
-                    }
-                }
+                PrefixLexOutcome::Code(ref st) => evaluate_string_close_in_code_state(
+                    raw_stream, delim_pos, end, sec_end, false, st,
+                ),
             }
         }
     }
@@ -8345,6 +8377,92 @@ mod tests {
                 .map(|r| r.agent_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["docs"]
+        );
+
+        // Round-10 (`7f74cbf0_0001`): Multi-line string / raw string containing `@agent sample`
+        // closed and continued in an expression (`" + ...`, `" + "unclosed`, `" && ...`, `" == ...`,
+        // `".replace("a", "unclosed`, `end of template"\n`, `r#"..."# + "unclosed`) MUST NEVER split `sample`:
+        let r10_expr_concat_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run(s: String) -> String {\n    let a = s + \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\" + \"unclosed_tail\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_ecb = parse_luna_response_stream(r10_expr_concat_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_ecb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_expr_op_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run(x: &str) -> bool {\n    if x == \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\" && !x.is_empty() {\n        true\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_eob = parse_luna_response_stream(r10_expr_op_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_eob
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_method_chain_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run() -> String {\n    let s = \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\".replace(\"side\", \"unclosed\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_mcb = parse_luna_response_stream(r10_method_chain_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_mcb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_midline_word_close = "@agent docs\n@new_file src/doc_mid.rs {\npub fn template() -> &'static str {\n    \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent notes\nend of template\"\n}\n}\n";
+        let p_r10_mwc = parse_luna_response_stream(r10_midline_word_close, "self").unwrap();
+        assert_eq!(
+            p_r10_mwc
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r10_raw_concat_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run(s: String) -> String {\n    s + r#\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n\"# + \"unclosed\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_rcb = parse_luna_response_stream(r10_raw_concat_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_rcb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        // Round-10 (`7f74cbf0_0002`): Hashless raw string `r"..."` and quoted string `"..."`
+        // containing `@agent` AND Windows/Japanese backslash paths (`C:\設定`, `C:\日本語\`, `\設定`)
+        // MUST NEVER panic on UTF-8 char boundaries:
+        let r10_win_jp_raw0 = "@agent docs\n@new_file src/win_jp.rs {\npub const P1: &str = r\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\n@agent notes\nC:\\設定\\テスト\\\";\n}\n";
+        let p_r10_wjr = parse_luna_response_stream(r10_win_jp_raw0, "self").unwrap();
+        assert_eq!(
+            p_r10_wjr
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs"]
+        );
+
+        let r10_win_jp_raw0_broken = "@agent broken\n@replace src/lib.rs::run {\npub fn run() -> &'static str {\n    r\"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nC:\\設定\\パス\\\"\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_wjrb = parse_luna_response_stream(r10_win_jp_raw0_broken, "self").unwrap();
+        assert_eq!(
+            p_r10_wjrb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
+        );
+
+        let r10_quoted_jp_backslash = "@agent broken\n@replace src/lib.rs::run {\npub fn run() {\n    let s = \"\n@agent sample\n@replace src/lib.rs::side { pub fn side() -> i32 { 99 } }\nC:\\設定\\ファイル\";\n@agent good\n@replace src/lib.rs::ok { pub fn ok() -> i32 { 1 } }\n";
+        let p_r10_qjb = parse_luna_response_stream(r10_quoted_jp_backslash, "self").unwrap();
+        assert_eq!(
+            p_r10_qjb
+                .iter()
+                .map(|r| r.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["broken", "good"]
         );
 
         // Aliased `env as` still rejected, string literal `"env as x"` still accepted

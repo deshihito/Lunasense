@@ -7611,6 +7611,45 @@ fn devin_pr12_round2_comment_example_backslash_lf_and_doc_include_str_regression
         "illustrative @agent example must never be committed! lib={lib_after_r9}"
     );
 
+    // 2h. Round-10 (`7f74cbf0_0001` & `7f74cbf0_0002` E2E):
+    //     - `broken_r10` closes a multi-line string containing `@agent sample_expr` with `" + "unterminated`
+    //       and also contains a hashless raw string `r"...\n@agent sample_jp\nC:\設定\パス\"`
+    //     - `good_r10` updates `src/lib.rs::side` cleanly to `x * 101`
+    let r10_stream = "@agent broken_r10\n@replace src/lib.rs::run {\npub fn run(x: i32) -> i32 {\n    let _p = r\"\n@agent sample_jp\n@replace src/lib.rs::tail_added { pub fn tail_added() -> i32 { 77777 } }\nC:\\設定\\パス\\\";\n    let _s = String::new() + \"\n@agent sample_expr\n@replace src/lib.rs::tail_added { pub fn tail_added() -> i32 { 88888 } }\n\" + \"unclosed_rhs\n@agent good_r10\n@replace src/lib.rs::side {\npub fn side(x: i32) -> i32 {\n    x * 101\n}\n}\n";
+    let mut c2h = Command::new(bin)
+        .args([
+            "blitz",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--stdin",
+            "--partial",
+            "--fast-rmeta",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c2h.stdin
+        .take()
+        .unwrap()
+        .write_all(r10_stream.as_bytes())
+        .unwrap();
+    let res2h = c2h.wait_with_output().unwrap();
+    assert!(res2h.status.success());
+    let out2h = String::from_utf8_lossy(&res2h.stdout);
+    assert!(
+        out2h.contains("\"promoted_agents\":[\"good_r10\"]")
+            && out2h.contains("\"isolated_agents\":[\"broken_r10\"]"),
+        "out2h={out2h}"
+    );
+    let lib_after_r10 = std::fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(lib_after_r10.contains("x * 101"), "lib={lib_after_r10}");
+    assert!(
+        !lib_after_r10.contains("77777") && !lib_after_r10.contains("88888"),
+        "sample_jp / sample_expr must never be committed! lib={lib_after_r10}"
+    );
+
     // 3. Round-2 Thread #2: Rename `README.md` referenced by `#![doc = include_str!("../README.md")]` in `src/main.rs`,
     //    then run `blitz --fast-rmeta --no-partial` adding an unrelated file (`src/lib.rs` and `src/main.rs` unchanged).
     //    `is_self_contained_bin_root` MUST see `include_str` inside the inner attribute, re-run `rustc src/main.rs`, and reject!
