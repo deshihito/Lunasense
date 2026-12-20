@@ -13,10 +13,11 @@ use crate::blitz::{
 };
 use crate::dfa::{ContractDfaState, VocabBitmask200k, VOCAB_200K_SIZE};
 use crate::gate::GateDecision;
-use crate::graft::{GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
+use crate::graft::{AdaptiveSessionStore, GraftedDraftTree, MtpGraftConfig, MtpLookaheadBranch};
 use crate::json::JsonVal;
 use crate::oracle::EpochFilter;
 use crate::space::{AgentGitSpace, FileArtifact};
+use crate::swarm::StigmergicBlackboard;
 use crate::tokenizer::{SubwordTokenizer, Tokenizer};
 use crate::verify::verify_multiplexed_rust_candidates;
 use crate::LunasenseEngine;
@@ -30,6 +31,8 @@ use std::sync::{Arc, RwLock};
 pub struct McpServer {
     space: Arc<AgentGitSpace>,
     engine: Option<Arc<RwLock<LunasenseEngine<SubwordTokenizer>>>>,
+    adaptive_sessions: RwLock<AdaptiveSessionStore>,
+    blackboard: RwLock<Option<StigmergicBlackboard>>,
 }
 
 impl McpServer {
@@ -38,7 +41,12 @@ impl McpServer {
         space: Arc<AgentGitSpace>,
         engine: Option<Arc<RwLock<LunasenseEngine<SubwordTokenizer>>>>,
     ) -> Self {
-        Self { space, engine }
+        Self {
+            space,
+            engine,
+            adaptive_sessions: RwLock::new(AdaptiveSessionStore::new()),
+            blackboard: RwLock::new(None),
+        }
     }
 
     /// Borrow the underlying [`AgentGitSpace`].
@@ -735,10 +743,72 @@ impl McpServer {
                 let prompt = args.get_str("prompt").unwrap_or("");
                 let epoch = args.get_i64("epoch").unwrap_or(0);
                 let filter = EpochFilter::new(epoch);
-                let dec = eng_lock
-                    .read()
-                    .expect("engine read")
-                    .draft_for_prefix(prompt, prefix, &filter);
+
+                let qpats = args.get_str_vec("quarantine_patterns");
+                if !qpats.is_empty() {
+                    let mut bb_opt = self.blackboard.write().expect("blackboard write");
+                    let bb = bb_opt.get_or_insert_with(StigmergicBlackboard::new);
+                    for pat in &qpats {
+                        let _ = bb.quarantine_pattern(pat, 2.5);
+                    }
+                }
+
+                let adaptive_flag = args.get_bool("adaptive").unwrap_or(false);
+                let logit_margin = match args.get("logit_margin") {
+                    Some(JsonVal::Num(n)) => Some(*n as f32),
+                    _ => None,
+                };
+                let blast_files = args.get_u64("blast_files").map(|x| x as usize);
+                let blast_symbols = args.get_u64("blast_symbols").map(|x| x as usize);
+                let touches_suspect_opt = args.get_bool("touches_suspect_span");
+                let fb_prop = args.get_u64("feedback_proposed_gamma");
+                let fb_acc = args.get_u64("feedback_accepted_tokens");
+                let use_adaptive = adaptive_flag
+                    || logit_margin.is_some()
+                    || blast_files.is_some()
+                    || blast_symbols.is_some()
+                    || touches_suspect_opt.is_some()
+                    || fb_prop.is_some();
+                let agent_id = args.get_str("agent_id").unwrap_or("default");
+
+                let g = eng_lock.read().expect("engine read");
+                let bb_guard = self.blackboard.read().expect("blackboard read");
+                let (dec, adaptive_step) = if use_adaptive {
+                    let mut sessions = self.adaptive_sessions.write().expect("adaptive write");
+                    let (d, step) = sessions.with_session(agent_id, |ctrl| {
+                        if blast_files.is_some()
+                            || blast_symbols.is_some()
+                            || touches_suspect_opt.is_some()
+                        {
+                            ctrl.update_blast_context(
+                                blast_symbols,
+                                blast_files,
+                                touches_suspect_opt,
+                            );
+                        }
+                        if let Some(pg) = fb_prop {
+                            ctrl.record_acceptance(pg as usize, fb_acc.unwrap_or(0) as usize);
+                        }
+                        g.draft_for_prefix_adaptive(
+                            prompt,
+                            prefix,
+                            &filter,
+                            bb_guard.as_ref(),
+                            ctrl,
+                            logit_margin,
+                        )
+                    });
+                    (d, Some(step))
+                } else {
+                    let d = g.draft_for_prefix_with_blackboard(
+                        prompt,
+                        prefix,
+                        &filter,
+                        bb_guard.as_ref(),
+                    );
+                    (d, None)
+                };
+
                 match dec {
                     GateDecision::Fire {
                         continuation,
@@ -746,29 +816,41 @@ impl McpServer {
                         bayesian_lcb,
                         matched_suffix_len,
                         used_bpe_healing,
-                    } => Ok(JsonVal::Obj(vec![
-                        ("ok".to_string(), JsonVal::Bool(true)),
-                        ("status".to_string(), JsonVal::Str("fire".to_string())),
-                        ("continuation".to_string(), JsonVal::Str(continuation)),
-                        ("full_reference".to_string(), JsonVal::Str(full_reference)),
-                        ("bayesian_lcb".to_string(), JsonVal::Num(bayesian_lcb)),
-                        (
-                            "matched_suffix_len".to_string(),
-                            JsonVal::Num(matched_suffix_len as f64),
-                        ),
-                        (
-                            "used_bpe_healing".to_string(),
-                            JsonVal::Bool(used_bpe_healing),
-                        ),
-                    ])),
-                    GateDecision::Passthrough { reason } => Ok(JsonVal::Obj(vec![
-                        ("ok".to_string(), JsonVal::Bool(true)),
-                        (
-                            "status".to_string(),
-                            JsonVal::Str("passthrough".to_string()),
-                        ),
-                        ("reason".to_string(), JsonVal::Str(reason.to_string())),
-                    ])),
+                    } => {
+                        let mut fields = vec![
+                            ("ok".to_string(), JsonVal::Bool(true)),
+                            ("status".to_string(), JsonVal::Str("fire".to_string())),
+                            ("continuation".to_string(), JsonVal::Str(continuation)),
+                            ("full_reference".to_string(), JsonVal::Str(full_reference)),
+                            ("bayesian_lcb".to_string(), JsonVal::Num(bayesian_lcb)),
+                            (
+                                "matched_suffix_len".to_string(),
+                                JsonVal::Num(matched_suffix_len as f64),
+                            ),
+                            (
+                                "used_bpe_healing".to_string(),
+                                JsonVal::Bool(used_bpe_healing),
+                            ),
+                        ];
+                        if let Some(step) = adaptive_step {
+                            fields.push(("adaptive".to_string(), step.to_json_val()));
+                        }
+                        Ok(JsonVal::Obj(fields))
+                    }
+                    GateDecision::Passthrough { reason } => {
+                        let mut fields = vec![
+                            ("ok".to_string(), JsonVal::Bool(true)),
+                            (
+                                "status".to_string(),
+                                JsonVal::Str("passthrough".to_string()),
+                            ),
+                            ("reason".to_string(), JsonVal::Str(reason.to_string())),
+                        ];
+                        if let Some(step) = adaptive_step {
+                            fields.push(("adaptive".to_string(), step.to_json_val()));
+                        }
+                        Ok(JsonVal::Obj(fields))
+                    }
                 }
             }
             "lunasense_graft" => {
@@ -778,6 +860,33 @@ impl McpServer {
                 let prompt = args.get_str("prompt").unwrap_or("");
                 let epoch = args.get_i64("epoch").unwrap_or(0);
                 let filter = EpochFilter::new(epoch);
+
+                let qpats = args.get_str_vec("quarantine_patterns");
+                if !qpats.is_empty() {
+                    let mut bb_opt = self.blackboard.write().expect("blackboard write");
+                    let bb = bb_opt.get_or_insert_with(StigmergicBlackboard::new);
+                    for pat in &qpats {
+                        let _ = bb.quarantine_pattern(pat, 2.5);
+                    }
+                }
+
+                let adaptive_flag = args.get_bool("adaptive").unwrap_or(false);
+                let logit_margin = match args.get("logit_margin") {
+                    Some(JsonVal::Num(n)) => Some(*n as f32),
+                    _ => None,
+                };
+                let blast_files = args.get_u64("blast_files").map(|x| x as usize);
+                let blast_symbols = args.get_u64("blast_symbols").map(|x| x as usize);
+                let touches_suspect_opt = args.get_bool("touches_suspect_span");
+                let fb_prop = args.get_u64("feedback_proposed_gamma");
+                let fb_acc = args.get_u64("feedback_accepted_tokens");
+                let use_adaptive = adaptive_flag
+                    || logit_margin.is_some()
+                    || blast_files.is_some()
+                    || blast_symbols.is_some()
+                    || touches_suspect_opt.is_some()
+                    || fb_prop.is_some();
+                let agent_id = args.get_str("agent_id").unwrap_or("default");
 
                 let g = eng_lock.read().expect("engine read");
                 let prefix_tokens: Vec<u32> =
@@ -807,20 +916,62 @@ impl McpServer {
                     }
                 }
 
+                let bb_guard = self.blackboard.read().expect("blackboard read");
                 let mut tree = GraftedDraftTree::empty();
-                g.graft_for_prefix(
-                    prompt,
-                    &prefix_tokens,
-                    &mtp_branches,
-                    &filter,
-                    None,
-                    &MtpGraftConfig::default(),
-                    &mut tree,
-                );
-                Ok(JsonVal::Obj(vec![
+                let adaptive_step = if use_adaptive {
+                    let decoded_pfx = match args.get_str("prefix") {
+                        Some(p) => p.to_string(),
+                        None => g.tokenizer().decode(&prefix_tokens),
+                    };
+                    let mut sessions = self.adaptive_sessions.write().expect("adaptive write");
+                    let step = sessions.with_session(agent_id, |ctrl| {
+                        if blast_files.is_some()
+                            || blast_symbols.is_some()
+                            || touches_suspect_opt.is_some()
+                        {
+                            ctrl.update_blast_context(
+                                blast_symbols,
+                                blast_files,
+                                touches_suspect_opt,
+                            );
+                        }
+                        if let Some(pg) = fb_prop {
+                            ctrl.record_acceptance(pg as usize, fb_acc.unwrap_or(0) as usize);
+                        }
+                        g.graft_for_prefix_adaptive(
+                            prompt,
+                            &decoded_pfx,
+                            &prefix_tokens,
+                            &mtp_branches,
+                            &filter,
+                            bb_guard.as_ref(),
+                            ctrl,
+                            logit_margin,
+                            &mut tree,
+                        )
+                    });
+                    Some(step)
+                } else {
+                    g.graft_for_prefix(
+                        prompt,
+                        &prefix_tokens,
+                        &mtp_branches,
+                        &filter,
+                        bb_guard.as_ref(),
+                        &MtpGraftConfig::default(),
+                        &mut tree,
+                    );
+                    None
+                };
+
+                let mut fields = vec![
                     ("ok".to_string(), JsonVal::Bool(true)),
                     ("tree".to_string(), tree.to_json_val()),
-                ]))
+                ];
+                if let Some(step) = adaptive_step {
+                    fields.push(("adaptive".to_string(), step.to_json_val()));
+                }
+                Ok(JsonVal::Obj(fields))
             }
             "lunasense_dfa_mask" => {
                 let agent_id = args.get_str("agent_id").ok_or("missing `agent_id`")?;
@@ -1103,12 +1254,12 @@ fn build_tools_list() -> JsonVal {
             ),
             tool_descriptor(
                 "lunasense_draft",
-                "Query < 5us G4 safety-gated Epistemic Push-MTP continuation from the loaded .lsidx index.",
+                "Query < 5us G4 safety-gated Epistemic Push-MTP continuation (supporting `adaptive: true`, `logit_margin`, `blast_files`, `blast_symbols`, `feedback_*`, and `quarantine_patterns`).",
                 &["prefix"],
             ),
             tool_descriptor(
                 "lunasense_graft",
-                "Synthesize a <= 128-node MTP x Lunasense Healed Lookahead GraftedDraftTree with 128-bit causal tree-attention masks in < 20us.",
+                "Synthesize a <= 128-node MTP x Lunasense Healed Lookahead GraftedDraftTree with closed-loop dynamic Thinking-MTP control (`adaptive: true`, `logit_margin`, `blast_files`, `quarantine_patterns`).",
                 &[],
             ),
             tool_descriptor(
