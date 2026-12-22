@@ -1,4 +1,4 @@
-# AGENTS.md — Lunasense `v0.6.0` Universal Multi-Agent Contract
+# AGENTS.md — Lunasense `v0.7.1` Universal Multi-Agent Contract
 
 > **100% Runtime-Agnostic CLI Design**: Works identically across **Claude Code** (`CLAUDE.md` + `.mcp.json`), **OpenAI Codex CLI** (`AGENTS.md`), **Cursor** (`.mcp.json` + `AGENTS.md`), and **Gemini CLI** (`.gemini/settings.json` + `AGENTS.md`) via the local `lunasense` CLI and MCP stdio server (`19` tools).
 
@@ -60,7 +60,7 @@ lunasense space integrate --repo . --branch <branch> \
 ## Repository Invariants
 
 1. `#![forbid(unsafe_code)]` on core `lunasense` crate.
-2. `0` external Cargo dependencies (`cargo tree --prefix none` outputs exactly 1 line: `lunasense v0.6.0 ...`).
+2. `0` external Cargo dependencies (`cargo tree --prefix none` outputs exactly 1 line: `lunasense v0.7.1 ...`).
 3. Clean verification gate before merge:
    ```bash
    cargo fmt --check

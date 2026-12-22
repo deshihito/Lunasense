@@ -1,8 +1,8 @@
 @AGENTS.md
 
-# CLAUDE.md — Lunasense `v0.6.0` Claude Code Entrypoint
+# CLAUDE.md — Lunasense `v0.7.1` Claude Code Entrypoint
 
-The `@AGENTS.md` import above loads the universal `v0.6.0` contract on Turn 0.
+The `@AGENTS.md` import above loads the universal `v0.7.1` contract on Turn 0.
 
 ## Claude Code Execution Recipe
 
@@ -31,5 +31,5 @@ The `@AGENTS.md` import above loads the universal `v0.6.0` contract on Turn 0.
 ## Repository Invariants
 
 - `#![forbid(unsafe_code)]` on core `lunasense` crate
-- `0` external Cargo dependencies (`cargo tree --prefix none` outputs 1 line: `lunasense v0.6.0 ...`)
+- `0` external Cargo dependencies (`cargo tree --prefix none` outputs 1 line: `lunasense v0.7.1 ...`)
 - `cargo fmt --check && cargo test --all-targets && cargo clippy --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`

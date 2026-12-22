@@ -220,9 +220,9 @@ impl ExactDyadic {
     pub(crate) fn add(&self, rhs: &Self) -> Self {
         let mut out = [0u64; DYADIC_LIMBS];
         let mut carry = 0u128;
-        for i in 0..DYADIC_LIMBS {
-            let s = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
-            out[i] = s as u64;
+        for (slot, (&a, &b)) in out.iter_mut().zip(self.0.iter().zip(rhs.0.iter())) {
+            let s = (a as u128) + (b as u128) + carry;
+            *slot = s as u64;
             carry = s >> 64;
         }
         Self(out)

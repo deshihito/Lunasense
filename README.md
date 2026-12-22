@@ -1,6 +1,6 @@
 # Lunasense
 
-Lunasense `v0.7.0` — 外部依存ゼロの Pure Rust (`#![forbid(unsafe_code)]`, MSRV `1.80`) マルチエージェント並列実装・検証・コンテキスト最適化 CLI / MCP サーバー。
+Lunasense `v0.7.1` — 外部依存ゼロの Pure Rust (`#![forbid(unsafe_code)]`, MSRV `1.80`) マルチエージェント並列実装・検証・コンテキスト最適化 CLI / MCP サーバー。
 
 ## 実測結果
 
@@ -47,10 +47,30 @@ Lunasense `v0.7.0` — 外部依存ゼロの Pure Rust (`#![forbid(unsafe_code)]
 
 ### 前提環境
 
-- Rust `1.80` 以上（外部クレート依存 `0`）
 - Git
+- Rust `1.80` 以上（ソースからのビルドと、`cargo` / `rustc` を使う検証機能に必要。外部クレート依存 `0`）
 
-### ビルドとインストール
+### ビルド済みバイナリのインストール
+
+[Releases](https://github.com/deshihito/Lunasense/releases/latest) で次のバイナリと `SHA256SUMS.txt` を配布しています。
+
+| 環境 | ファイル名 |
+| :--- | :--- |
+| Linux x86_64 (glibc) | `lunasense-linux-x86_64` |
+| macOS (Apple Silicon) | `lunasense-macos-arm64` |
+| Windows x86_64 | `lunasense-windows-x86_64.exe` |
+
+Linux x86_64 の例:
+
+```bash
+BASE=https://github.com/deshihito/Lunasense/releases/latest/download
+curl -fLO "$BASE/lunasense-linux-x86_64"
+curl -fLO "$BASE/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt
+install -Dm755 lunasense-linux-x86_64 ~/.local/bin/lunasense
+```
+
+### ソースからビルド
 
 ```bash
 git clone https://github.com/deshihito/Lunasense.git
@@ -65,8 +85,16 @@ install -Dm755 target/release/lunasense ~/.local/bin/lunasense
 
 ```bash
 lunasense --version
-cargo tree --prefix none   # lunasense v0.7.0 の 1 行のみ出力
+```
+
+ソースツリーでの検証:
+
+```bash
+cargo fmt --check
+cargo tree --prefix none   # lunasense v0.7.1 の 1 行のみ出力
 cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 ### プロジェクトへの初期設定（任意）
@@ -145,7 +173,7 @@ lunasense space what-if --repo . --change "sig:run_a=pub fn run_a(id: u64) -> Re
 
 # 外部確定値の遅延バインド
 lunasense space register-oracle --repo . --slot ver --module cfg --path src/cfg.rs --placeholder VER_SLOT
-lunasense space bind-oracle --repo . --slot ver --value v0.7.0
+lunasense space bind-oracle --repo . --slot ver --value v0.7.1
 ```
 
 ### 3. 並列コンパイル検証・インデックス・MCP サーバー・ベンチマーク

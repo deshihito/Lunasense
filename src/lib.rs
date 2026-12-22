@@ -1,4 +1,4 @@
-//! **Lunasense (`v0.7.0`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
+//! **Lunasense (`v0.7.1`)** — Zero-dependency client-side Epistemic Push-MTP, Stigmergic Swarm,
 //! Integrated **AgentGit Native Shared Space**, **`MTP × Lunasense` Healed Lookahead Tree Grafting**,
 //! **Closed-Loop Dynamic Thinking-MTP Control (`AdaptiveMtpController`)**, **`25,000B` Contract Bitmask DFA**,
 //! and **`< 150 µs` Counterfactual What-If + `< 10 µs` UNSAT** engine.
