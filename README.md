@@ -43,6 +43,8 @@ Lunasense `v0.7.1` — 外部依存ゼロの Pure Rust (`#![forbid(unsafe_code)]
 | 破壊的再設計（意図的な仕様変更） | `18.5 s` | **`18.5 s`** | **`1.00×`** (旧仕様汚染 `0` 件) |
 | 8 結合モジュール Wave-0 並列 (`pulse_mesh`) | コンテキスト `13,274 B`/worker | 平均 **`1,801 B`** (`86.4%` 削減)・平均 **`18.88 s`** | 一発コンパイル合格 (`1/1`, 手動修正 `0` 回) |
 
+この表はクラウド LLM のセッション単位の実測値で、Thinking-MTP によるデコード高速化の値ではありません（[Thinking-MTP の適用範囲](#thinking-mtp-の適用範囲)）。
+
 ## 導入手順
 
 ### 前提環境
@@ -198,3 +200,12 @@ lunasense serve --index /tmp/repo.lsidx --repo . --addr 127.0.0.1:18765
 lunasense swarm-bench --tokens 2000000 --queries 100000 --shards 8 --threads 8
 lunasense space-bench --agents 32
 ```
+
+#### Thinking-MTP の適用範囲
+
+`draft` / `graft` の `--adaptive` が返すのは、先読みトークン数の推奨値（`recommended_gamma`）と候補です。Lunasense 自体はモデルのデコードを実行しません。
+
+| 利用環境 | 使える機能 | デコード高速化 |
+| :--- | :--- | :--- |
+| 自前の推論エンジン（vLLM・SGLang・llama.cpp など） | デコードループに組み込み、ステップごとに `logit_margin` を渡して推奨値と候補ツリーを適用 | 対象（エンジン側の統合実装が必要） |
+| クラウド LLM（Claude Code などの CLI エージェントを含む） | `augment` による検証済みコードのプロンプト追記、`pack` によるコンテキスト削減 | 対象外（デコード処理に介入できないため） |
